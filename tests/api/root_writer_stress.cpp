@@ -21,6 +21,9 @@
 //    still in use and released again later ("reference count was already
 //    zero").
 //
+// 4. One thread and a model: single-key publications of a root with a dense
+//    top, snapshots taken and dropped at random, every key compared.
+//
 // Sizes by environment, for long runs:
 //   PSITRI_ROOT_STRESS_ROUNDS   repetitions of case 1           (default 1)
 //   PSITRI_ROOT_STRESS_THREADS  storing threads                 (default 12)
@@ -637,6 +640,120 @@ TEST_CASE("A window of versions slides past the range counter's ceiling", "[vers
          bad += got != value(i, last);
       }
       CHECK(bad == 0);
+   }
+   std::filesystem::remove_all(dir);
+}
+
+// One thread, no timing: single-key publications of a root whose top is
+// dense, with snapshots taken and let go at random and the release thread's
+// work either waited for or not. After every few changes every key is
+// compared with a model, through a fresh snapshot and through the held ones.
+//   PSITRI_MODEL_CHANGES  changes made    (default 4000)
+//   PSITRI_MODEL_SEED     random seed     (default 1)
+TEST_CASE("Single-key publications of a dense root agree with a model", "[model]")
+{
+   const unsigned changes = env("PSITRI_MODEL_CHANGES", 4000);
+   const unsigned seed    = env("PSITRI_MODEL_SEED", 1);
+   const auto     dir     = std::filesystem::temp_directory_path() /
+                            ("psitri_model_" + std::to_string(::getpid()));
+   std::filesystem::remove_all(dir);
+   {
+      engine::config cfg;
+      cfg.enable_read_cache        = false;
+      cfg.max_pinned_cache_size_mb = 0;
+      auto db     = engine::database::open(dir, psitri::open_mode::create_only, cfg);
+      auto writer = db->start_write_session();
+      auto reader = db->start_read_session();
+
+      uint64_t state = 0x9E3779B97F4A7C15ull * (seed + 1);
+      auto     next  = [&]
+      {
+         state ^= state << 13;
+         state ^= state >> 7;
+         state ^= state << 17;
+         return state;
+      };
+      constexpr unsigned ids = 700;
+      // id -> version of its value (0 = absent)
+      std::vector<unsigned> model(ids, 0);
+      auto size_of = [](unsigned id, unsigned version)
+      { return id < 16 ? 300000u : 2000u + 997u * ((id + version) % 40); };
+      auto value_of = [&](unsigned id, unsigned version)
+      { return artifact(id * 31 + version, size_of(id, version)); };
+      struct held
+      {
+         engine::shared_tree   tree;
+         std::vector<unsigned> model;
+      };
+      std::vector<held> snapshots;
+      auto compare = [&](engine::cursor cursor, const std::vector<unsigned>& expect)
+      {
+         unsigned bad = 0;
+         for (unsigned id = 0; id < ids; ++id)
+         {
+            std::optional<std::string> got;
+            cursor.get(key(id < 16 ? id : 1000 + id), [&](std::string_view s) { got.emplace(s); });
+            if (expect[id] == 0)
+               bad += got.has_value();
+            else
+               bad += got != value_of(id, expect[id]);
+         }
+         return bad;
+      };
+      unsigned bad = 0;
+      for (unsigned change = 1; change <= changes && bad == 0; ++change)
+      {
+         const auto     roll = next();
+         const unsigned id   = unsigned(roll % 100 < 15 ? (roll >> 8) % 16 : (roll >> 8) % ids);
+         const auto     k    = key(id < 16 ? id : 1000 + id);
+         if ((roll >> 40) % 10 == 0 && model[id])
+         {
+            auto edit = writer->start_write_transaction(writer->get_root(cache_root));
+            edit.remove(k);
+            writer->set_root(cache_root, edit.get_tree());
+            model[id] = 0;
+         }
+         else if ((roll >> 40) % 400 == 1)
+         {
+            writer->set_root(cache_root, writer->create_temporary_tree());
+            std::fill(model.begin(), model.end(), 0);
+         }
+         else
+         {
+            auto edit = writer->start_write_transaction(writer->get_root(cache_root));
+            edit.upsert(k, value_of(id, change));
+            writer->set_root(cache_root, edit.get_tree());
+            model[id] = change;
+         }
+         // A reader looks at what was just published, sometimes keeps it.
+         {
+            auto cursor = reader->create_cursor(cache_root);
+            std::optional<std::string> got;
+            cursor.get(k, [&](std::string_view s) { got.emplace(s); });
+            bad += model[id] ? got != value_of(id, model[id]) : got.has_value();
+            if ((roll >> 20) % 3 == 0)
+               snapshots.push_back({reader->get_root(cache_root), model});
+         }
+         if (!snapshots.empty() && (roll >> 24) % 2 == 0)
+         {
+            const auto at = (roll >> 28) % snapshots.size();
+            snapshots.erase(snapshots.begin() + long(at));
+         }
+         if (snapshots.size() > 40)
+            snapshots.erase(snapshots.begin(), snapshots.begin() + 20);
+         if ((roll >> 50) % 7 == 0)
+            REQUIRE(db->wait_for_compactor(std::chrono::milliseconds(30000)));
+         if (change % 50 == 0)
+         {
+            bad += compare(reader->create_cursor(cache_root), model);
+            for (auto& snapshot : snapshots)
+               bad += compare(reader->create_cursor(snapshot.tree), snapshot.model);
+            INFO("change " << change);
+            CHECK(bad == 0);
+         }
+      }
+      CHECK(bad == 0);
+      snapshots.clear();
    }
    std::filesystem::remove_all(dir);
 }

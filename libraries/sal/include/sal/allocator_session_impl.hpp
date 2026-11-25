@@ -368,7 +368,7 @@ namespace sal
    {
       return _sega.iref().alloc_in_region(h);
    }
-   inline void    allocator_session::rr_retain(ptr_address a) { _sega.iref().retain(a); }
+   inline bool    allocator_session::rr_try_retain(ptr_address a) { return _sega.iref().try_retain(a); }
    inline bool    allocator_session::rr_release(ptr_address a) { return _sega.iref().release(a); }
    inline uint8_t allocator_session::rr_count(ptr_address a) { return _sega.iref().count(a); }
    // Inline-destroy node budget per top-level release before the cascade spills to the background
@@ -376,9 +376,6 @@ namespace sal
    // can't stall the writer unboundedly). A COW-to-root path is a handful of nodes, so the common
    // drop is always fully inline; only a rare large drop spills the remainder.
    inline constexpr uint32_t inline_destroy_budget = 256;
-   // EXPERIMENT (gofractally/psibase#2268), to be removed: 0 = normal, 1 = never spill a
-   // release to the release thread, 2 = spill every last release.
-   inline std::atomic<int> g_sal_experiment_release_mode{0};
 
 #ifdef SAL_RELEASE_DEBUG_COUNTERS
    // Opt-in flow accounting for the bounded-inline release / background-release pipeline
@@ -417,8 +414,7 @@ namespace sal
       // background release thread so a huge drop can't stall this thread unboundedly. A session
       // marked defer_destroy (read sessions: dropping a pinned snapshot must never run the dead
       // lineage's destroy cascade on the reader thread) spills EVERY last-ref release.
-      if ((g_sal_experiment_release_mode != 1 && (_defer_destroy || _destroy_budget == 0)) ||
-          g_sal_experiment_release_mode == 2)
+      if (_defer_destroy || _destroy_budget == 0)
       {
          cb.set_ref(1);
          if (_release_queue.try_push(adr)) [[likely]]
@@ -452,8 +448,7 @@ namespace sal
          _destroy_budget = inline_destroy_budget;
          retain_read_lock();  // block the compactor from recycling/relocating segments we read
       }
-      if (_destroy_budget != UINT32_MAX && _destroy_budget != 0 &&
-          g_sal_experiment_release_mode != 1)
+      if (_destroy_budget != UINT32_MAX && _destroy_budget != 0)
          --_destroy_budget;
 
       // Destroy `adr` via the fast templated per-tier destroy (NOT the std::function vtable
@@ -462,8 +457,6 @@ namespace sal
       this->retain_session();
       allocator_session_ptr ses_ptr(this);
       const alloc_header*   node = get<alloc_header>(prev.loc());
-      if (node->address() != adr) [[unlikely]]
-         sal_stale_destroy_abort("release", *adr, *node->address(), prev.to_int());
       _sega.type_ops(node).destroy(node, ses_ptr);
       record_freed_space(node, "release_destroy");
 #ifdef SAL_RELEASE_DEBUG_COUNTERS
@@ -502,8 +495,6 @@ namespace sal
             allocator_session_ptr ptr(this);
 
             const alloc_header* nptr = get<alloc_header>(loc);
-            if (nptr->address() != adr) [[unlikely]]
-               sal_stale_destroy_abort("final_release", *adr, *nptr->address(), prev.to_int());
             _sega.type_ops(nptr).destroy(nptr, ptr);
             record_freed_space(nptr, "release_destroy");
 #ifdef SAL_RELEASE_DEBUG_COUNTERS

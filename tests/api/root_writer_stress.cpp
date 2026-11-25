@@ -1,14 +1,28 @@
-// A second root with its own writer thread, the way an embedder keeps
-// rebuildable data beside the chain's root (gofractally/psibase#2268): every
-// change continues from the published root (get_root), edits ONE key in a
-// detached write transaction and publishes the result (set_root), with no
-// flush; now and then the root is replaced by an empty tree. Other threads
-// hand the writer their changes and read the root through their own read
-// sessions while it runs. Because the writer's handle and the root table both
-// own the tree, every edit takes the engine's shared (copy-on-write) path.
+// More than one writer, more than one root, more versions than usual
+// (gofractally/psibase#2268).
+//
+// 1. A second root with its own writer thread, the way an embedder keeps
+//    rebuildable data beside the chain's root: every change continues from the
+//    published root (get_root), edits ONE key in a detached write transaction
+//    and publishes the result (set_root), with no flush; now and then the root
+//    is replaced by an empty tree. Other threads hand the writer their changes
+//    and read the root through their own read sessions; another write session
+//    publishes root 0 the whole time.
+// 2. The same with large values on one side and, on the other, a chain's way of
+//    publishing: trees built detached, handed around as shared references,
+//    stored as subtrees of a dense top tree under consecutive keys, published
+//    in a transaction, the previous version's reference dropped for the
+//    engine's release thread to finish.
+// 3. One writer, one tree, more live versions of it than a dense node's
+//    per-range share counter (one byte) can count. This is the deterministic
+//    form of what 2 runs into whenever versions are dropped faster than the
+//    release thread finishes them: before the counter refused to pass its
+//    ceiling it wrapped to zero, the range's branches were released while
+//    still in use and released again later ("reference count was already
+//    zero").
 //
 // Sizes by environment, for long runs:
-//   PSITRI_ROOT_STRESS_ROUNDS   repetitions of the whole case   (default 1)
+//   PSITRI_ROOT_STRESS_ROUNDS   repetitions of case 1           (default 1)
 //   PSITRI_ROOT_STRESS_THREADS  storing threads                 (default 12)
 //   PSITRI_ROOT_STRESS_OWN      keys each thread stores         (default 40)
 //   PSITRI_ROOT_STRESS_BIG_MB   size of the occasional large value, MiB (default 3)
@@ -33,7 +47,6 @@
 #include <unistd.h>
 
 #include <psitri/engines/big.hpp>
-#include <sal/allocator_session_impl.hpp>
 
 namespace
 {
@@ -265,15 +278,14 @@ TEST_CASE("A second root is written key by key by its own thread while others re
    }
 }
 
-// The shape that fails fastest (gofractally/psibase#2268): one write session
-// stores values of about a megabyte, one key per publication of root 2; another
-// write session publishes small changes of root 0 the whole time.
+// Case 2. Before the fix this aborted in about half of the runs on an idle
+// machine and in every run when the release thread was slowed down.
 //   PSITRI_TWO_ROOTS_ROUNDS   repetitions            (default 1)
 //   PSITRI_TWO_ROOTS_STORES   stores per storer      (default 50)
 //   PSITRI_TWO_ROOTS_STORERS  storing threads        (default 4)
 //   PSITRI_TWO_ROOTS_BYTES    size of a stored value (default 1 MiB)
 //   PSITRI_TWO_ROOTS_READ     1 = read back each store (default 1)
-//   PSITRI_TWO_ROOTS_RELEASE  experiment: 1 = never spill a release, 2 = spill all
+//   PSITRI_TWO_ROOTS_SHARED   0 = root 0 is published with get_root / set_root instead
 TEST_CASE("Two write sessions publish two roots at the same time", "[two_roots]")
 {
    const unsigned rounds  = env("PSITRI_TWO_ROOTS_ROUNDS", 1);
@@ -282,7 +294,6 @@ TEST_CASE("Two write sessions publish two roots at the same time", "[two_roots]"
    const unsigned bytes   = env("PSITRI_TWO_ROOTS_BYTES", 1u << 20);
    const bool     read    = env("PSITRI_TWO_ROOTS_READ", 1) != 0;
    const bool     shared_chain = env("PSITRI_TWO_ROOTS_SHARED", 1) != 0;
-   sal::g_sal_experiment_release_mode = int(env("PSITRI_TWO_ROOTS_RELEASE", 0));
 
    for (unsigned round = 0; round < rounds; ++round)
    {
@@ -309,6 +320,28 @@ TEST_CASE("Two write sessions publish two roots at the same time", "[two_roots]"
                 // engine's release thread finishes).
                 auto&               cs = *chain_session;
                 engine::shared_tree top;
+                if (shared_chain)
+                {
+                   // A top tree wide enough for a dense root, as a chain's is.
+                   auto edit = cs.start_write_transaction(cs.create_temporary_tree());
+                   for (unsigned i = 0; i < 256 * 4; ++i)
+                   {
+                      std::string k(12, 'b');
+                      k[0] = char(uint8_t(i));
+                      k[1] = char('a' + i / 256);
+                      edit.upsert(k, artifact(i, 300));
+                   }
+                   top = cs.share(edit.get_tree());
+                }
+                // Revisions are stored under a few neighbouring branches of the root,
+                // as consecutive block numbers are.
+                auto revision_key = [](uint32_t n)
+                {
+                   std::string k = "\x01revision-";
+                   k += std::to_string(n);
+                   k[0] = char(1 + n % 4);
+                   return k;
+                };
                 for (uint32_t n = 0; !done; ++n)
                 {
                    if (!shared_chain)
@@ -331,10 +364,10 @@ TEST_CASE("Two write sessions publish two roots at the same time", "[two_roots]"
                    list.upsert_subtree("1", cs.adopt(native_root));
                    auto edit = cs.start_write_transaction(top ? cs.adopt(top)
                                                               : cs.create_temporary_tree());
-                   edit.upsert_subtree("revision-" + std::to_string(n), list.get_tree());
+                   edit.upsert_subtree(revision_key(n), list.get_tree());
                    edit.upsert("head", std::to_string(n));
                    if (n >= 8)
-                      edit.remove("revision-" + std::to_string(n - 8));
+                      edit.remove(revision_key(n - 8));
                    auto updated = cs.share(edit.get_tree());
                    {
                       auto tx = cs.start_transaction(0);
@@ -372,5 +405,96 @@ TEST_CASE("Two write sessions publish two roots at the same time", "[two_roots]"
       }
       std::filesystem::remove_all(dir);
    }
-   sal::g_sal_experiment_release_mode = 0;
+}
+
+// More live versions of one tree than a dense node's per-range share counter
+// can count (it is one byte). Every version is a small change to the same
+// tree, kept alive by a shared reference, as an embedder keeps revisions or
+// as happens by itself when references are dropped faster than the engine's
+// release thread finishes them.
+//   PSITRI_VERSIONS  how many versions are alive at once (default 600)
+TEST_CASE("More versions of a dense tree are alive than a range counter can count", "[versions]")
+{
+   const unsigned versions = env("PSITRI_VERSIONS", 600);
+   const auto     dir      = std::filesystem::temp_directory_path() /
+                             ("psitri_versions_" + std::to_string(::getpid()));
+   std::filesystem::remove_all(dir);
+   {
+      engine::config cfg;
+      cfg.enable_read_cache        = false;
+      cfg.max_pinned_cache_size_mb = 0;
+      auto db     = engine::database::open(dir, psitri::open_mode::create_only, cfg);
+      auto writer = db->start_write_session();
+      auto reader = db->start_read_session();
+      // Keys that differ in their first byte across all 256 values, several
+      // per value: the root is a dense node, with leaf pages under it.
+      constexpr unsigned keys = 256 * 6;
+      auto               name = [](unsigned i)
+      {
+         std::string k(16, 'k');
+         k[0] = char(uint8_t(i));
+         k[1] = char('a' + i / 256);
+         return k;
+      };
+      auto value = [](unsigned i, unsigned version)
+      { return artifact(i * 7919 + version, 600 + (i + version) % 900); };
+      {
+         auto edit = writer->start_write_transaction(writer->create_temporary_tree());
+         for (unsigned i = 0; i < keys; ++i)
+            edit.upsert(name(i), value(i, 0));
+         writer->set_root(0, edit.get_tree());
+      }
+      std::vector<engine::shared_tree> alive;
+      std::vector<unsigned>            changed;  // key changed by version v+1
+      alive.push_back(writer->share(writer->get_root(0)));
+      for (unsigned v = 1; v <= versions; ++v)
+      {
+         // Always under the same few branches of the root, so the other
+         // branches stay shared by every version.
+         const unsigned i    = ((v / 32) % 6) * 256 + (v * 5) % 32;
+         auto           edit = writer->start_write_transaction(writer->adopt(alive.back()));
+         edit.upsert(name(i), value(i, v));
+         changed.push_back(i);
+         alive.push_back(writer->share(edit.get_tree()));
+      }
+      // Every version still reads as itself.
+      auto check = [&](unsigned v)
+      {
+         std::vector<unsigned> at(keys, 0);
+         for (unsigned u = 1; u <= v; ++u)
+            at[changed[u - 1]] = u;
+         auto     cursor = reader->create_cursor(alive[v]);
+         unsigned wrong  = 0;
+         for (unsigned i = 0; i < keys; ++i)
+         {
+            std::optional<std::string> got;
+            cursor.get(name(i), [&](std::string_view s) { got.emplace(s); });
+            wrong += got != value(i, at[i]);
+         }
+         return wrong;
+      };
+      for (unsigned v : {0u, 1u, versions / 2, versions})
+         CHECK(check(v) == 0);
+      // Let go of every other version, oldest first, and look again.
+      for (unsigned v = 0; v + 1 < alive.size(); v += 2)
+         alive[v].reset();
+      REQUIRE(db->wait_for_compactor(std::chrono::milliseconds(20000)));
+      for (unsigned v = 1; v < alive.size(); v += 2)
+         CHECK(check(v) == 0);
+      // And the rest.
+      const auto last = alive.size() - 1;
+      for (unsigned v = 1; v < last; ++v)
+         alive[v].reset();
+      REQUIRE(db->wait_for_compactor(std::chrono::milliseconds(20000)));
+      CHECK(check(unsigned(last)) == 0);
+      writer->set_root(0, writer->adopt(alive[last]));
+      alive.clear();
+      REQUIRE(db->wait_for_compactor(std::chrono::milliseconds(20000)));
+      auto     cursor = reader->create_cursor(0);
+      unsigned found  = 0;
+      for (unsigned i = 0; i < keys; ++i)
+         found += cursor.get(name(i), [](std::string_view) {});
+      CHECK(found == keys);
+   }
+   std::filesystem::remove_all(dir);
 }

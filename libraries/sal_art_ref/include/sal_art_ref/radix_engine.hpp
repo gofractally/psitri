@@ -1317,7 +1317,28 @@ namespace sal_art_ref::radix
          {
             if (nn->rc_has_ctrs())  // share the 8 per-range counters (blit copied region+offsets)
             {
-               for (int r = 0; r < range_count; ++r) _ses->rr_retain(nn->rc_ctr(r));
+               // A counter is one byte: it can stand for 255 versions of a range's branch
+               // set. When this clone would be one more (many versions kept alive at once,
+               // or dropped faster than the release thread finishes them), it does not
+               // share: it owns its branches the way a newly built node does, with a
+               // reference of its own on every child and fresh counters. The versions it
+               // was cloned from are untouched.
+               int r = 0;
+               while (r < range_count && _ses->rr_try_retain(nn->rc_ctr(r)))
+                  ++r;
+               if (r < range_count) [[unlikely]]
+               {
+                  // Give back the shares already taken. None can be the last: `src`
+                  // holds every one of these counters for as long as this runs.
+                  for (int j = 0; j < r; ++j)
+                  {
+                     [[maybe_unused]] const bool last = _ses->rr_release(nn->rc_ctr(j));
+                     assert(!last);
+                  }
+                  nn->for_each_entry([&](uint8_t, smart_address sa)
+                                     { if (sa.is_pointer()) _ses->retain(sa.as_pointer()); });
+                  rr_birth<N>(nn);
+               }
                smart_address tv = nn->term_value();
                if (tv.is_pointer()) _ses->retain(tv.as_pointer());  // term held directly
             }

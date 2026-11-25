@@ -498,3 +498,145 @@ TEST_CASE("More versions of a dense tree are alive than a range counter can coun
    }
    std::filesystem::remove_all(dir);
 }
+
+// The same ceiling met while versions are being dropped: a window of live
+// versions slides forward, so the release thread destroys old versions (giving
+// their shares back, and releasing a range's branches when it is the last
+// owner) at the same time as the writer clones the dense node, is refused on
+// the ranges every version shares after taking shares on the range it has
+// just renewed, and gives those back. Readers check versions inside the window.
+//   PSITRI_WINDOW          live versions kept           (default 300)
+//   PSITRI_WINDOW_VERSIONS versions written in all      (default 3000)
+TEST_CASE("A window of versions slides past the range counter's ceiling", "[versions]")
+{
+   const unsigned window   = env("PSITRI_WINDOW", 300);
+   const unsigned versions = env("PSITRI_WINDOW_VERSIONS", 3000);
+   const auto     dir      = std::filesystem::temp_directory_path() /
+                             ("psitri_window_" + std::to_string(::getpid()));
+   std::filesystem::remove_all(dir);
+   {
+      engine::config cfg;
+      cfg.enable_read_cache        = false;
+      cfg.max_pinned_cache_size_mb = 0;
+      auto               db     = engine::database::open(dir, psitri::open_mode::create_only, cfg);
+      auto               writer = db->start_write_session();
+      constexpr unsigned keys   = 256 * 4;
+      auto               name   = [](unsigned i)
+      {
+         std::string k(16, 'k');
+         k[0] = char(uint8_t(i));
+         k[1] = char('a' + i / 256);
+         return k;
+      };
+      // What key i holds in version v: the last version up to v that wrote it.
+      // Version u writes key (u % 4) * 256 + (u * 5) % 32: always under the
+      // first 32 branches of the root.
+      auto written = [](unsigned u) { return (u % 4) * 256 + (u * 5) % 32; };
+      auto value   = [](unsigned i, unsigned version)
+      { return artifact(i * 7919 + version, 300 + (i + version) % 500); };
+
+      std::mutex                                             mutex;
+      std::deque<std::pair<unsigned, engine::shared_tree>>   alive;
+      {
+         auto edit = writer->start_write_transaction(writer->create_temporary_tree());
+         for (unsigned i = 0; i < keys; ++i)
+            edit.upsert(name(i), value(i, 0));
+         alive.emplace_back(0, writer->share(edit.get_tree()));
+      }
+      std::atomic<bool>     done{false};
+      std::atomic<uint32_t> wrong{0}, checked{0};
+      std::vector<std::thread> readers;
+      for (unsigned t = 0; t < 3; ++t)
+         readers.emplace_back(
+             [&, t]
+             {
+                auto reader = db->start_read_session();
+                for (unsigned n = t; !done; n += 7)
+                {
+                   unsigned            v;
+                   engine::shared_tree tree;
+                   {
+                      std::lock_guard lock(mutex);
+                      auto& entry = alive[n % alive.size()];
+                      v           = entry.first;
+                      tree        = entry.second;
+                   }
+                   auto cursor = reader->create_cursor(tree);
+                   // The keys the last few versions wrote, and some never written.
+                   for (unsigned back = 0; back < 40 && back <= v; ++back)
+                   {
+                      const unsigned i = written(v - back);
+                      unsigned       last = 0;
+                      for (unsigned u = v; u >= 1; --u)
+                         if (written(u) == i)
+                         {
+                            last = u;
+                            break;
+                         }
+                      std::optional<std::string> got;
+                      cursor.get(name(i), [&](std::string_view s) { got.emplace(s); });
+                      wrong += got != value(i, last);
+                   }
+                   for (unsigned i = 40 + (n % 200); i < keys; i += 211)
+                   {
+                      if (i % 256 < 32)
+                         continue;  // a key some version writes
+                      std::optional<std::string> got;
+                      cursor.get(name(i), [&](std::string_view s) { got.emplace(s); });
+                      wrong += got != value(i, 0);
+                   }
+                   ++checked;
+                }
+             });
+      for (unsigned v = 1; v <= versions; ++v)
+      {
+         engine::shared_tree base;
+         {
+            std::lock_guard lock(mutex);
+            base = alive.back().second;
+         }
+         auto edit = writer->start_write_transaction(writer->adopt(base));
+         edit.upsert(name(written(v)), value(written(v), v));
+         auto                next = writer->share(edit.get_tree());
+         engine::shared_tree dropped;
+         {
+            std::lock_guard lock(mutex);
+            alive.emplace_back(v, std::move(next));
+            if (alive.size() > window)
+            {
+               dropped = std::move(alive.front().second);
+               alive.pop_front();
+            }
+         }
+         // `dropped` and `base` let go here, outside the lock: the release
+         // thread finishes them.
+      }
+      done = true;
+      for (auto& reader : readers)
+         reader.join();
+      CHECK(wrong == 0);
+      CHECK(checked > 0);
+      // Publish the newest, let go of everything else, and read it all.
+      writer->set_root(0, writer->adopt(alive.back().second));
+      alive.clear();
+      REQUIRE(db->wait_for_compactor(std::chrono::milliseconds(30000)));
+      auto     reader = db->start_read_session();
+      auto     cursor = reader->create_cursor(0);
+      unsigned bad    = 0;
+      for (unsigned i = 0; i < keys; ++i)
+      {
+         unsigned last = 0;
+         for (unsigned u = versions; u >= 1; --u)
+            if (written(u) == i)
+            {
+               last = u;
+               break;
+            }
+         std::optional<std::string> got;
+         cursor.get(name(i), [&](std::string_view s) { got.emplace(s); });
+         bad += got != value(i, last);
+      }
+      CHECK(bad == 0);
+   }
+   std::filesystem::remove_all(dir);
+}

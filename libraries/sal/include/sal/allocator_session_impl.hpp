@@ -457,6 +457,8 @@ namespace sal
       this->retain_session();
       allocator_session_ptr ses_ptr(this);
       const alloc_header*   node = get<alloc_header>(prev.loc());
+      if (node->address() != adr) [[unlikely]]
+         sal_stale_destroy_abort("release", *adr, *node->address(), prev.to_int());
       _sega.type_ops(node).destroy(node, ses_ptr);
       record_freed_space(node, "release_destroy");
 #ifdef SAL_RELEASE_DEBUG_COUNTERS
@@ -495,6 +497,8 @@ namespace sal
             allocator_session_ptr ptr(this);
 
             const alloc_header* nptr = get<alloc_header>(loc);
+            if (nptr->address() != adr) [[unlikely]]
+               sal_stale_destroy_abort("final_release", *adr, *nptr->address(), prev.to_int());
             _sega.type_ops(nptr).destroy(nptr, ptr);
             record_freed_space(nptr, "release_destroy");
 #ifdef SAL_RELEASE_DEBUG_COUNTERS

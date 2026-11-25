@@ -27,6 +27,21 @@ namespace sal
       ::abort();
    }
 
+   /// The bytes a control block points at do not belong to it: the object was
+   /// about to be destroyed from a location that has since been reused.
+   [[noreturn, gnu::cold, gnu::noinline]] inline void sal_stale_destroy_abort(
+       const char* where,
+       uint32_t    address,
+       uint32_t    found,
+       uint64_t    word)
+   {
+      fprintf(stderr,
+              "sal: %s would destroy object %u from a location that now holds object %u "
+              "(control word 0x%llx): the location was reused while the object was dying\n",
+              where, address, found, (unsigned long long)word);
+      ::abort();
+   }
+
 #if PSITRI_DEEP_INVARIANTS
    [[noreturn]] inline void sal_debug_resurrection_abort(const void* cb, uint64_t prior_word)
    {

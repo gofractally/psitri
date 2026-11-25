@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include <psitri/engines/big.hpp>
+#include <sal/allocator_session_impl.hpp>
 
 namespace
 {
@@ -262,4 +263,79 @@ TEST_CASE("A second root is written key by key by its own thread while others re
       }
       std::filesystem::remove_all(dir);
    }
+}
+
+// The shape that fails fastest (gofractally/psibase#2268): one write session
+// stores values of about a megabyte, one key per publication of root 2; another
+// write session publishes small changes of root 0 the whole time.
+//   PSITRI_TWO_ROOTS_ROUNDS   repetitions            (default 1)
+//   PSITRI_TWO_ROOTS_STORES   stores per storer      (default 50)
+//   PSITRI_TWO_ROOTS_STORERS  storing threads        (default 4)
+//   PSITRI_TWO_ROOTS_BYTES    size of a stored value (default 1 MiB)
+//   PSITRI_TWO_ROOTS_READ     1 = read back each store (default 1)
+//   PSITRI_TWO_ROOTS_RELEASE  experiment: 1 = never spill a release, 2 = spill all
+TEST_CASE("Two write sessions publish two roots at the same time", "[two_roots]")
+{
+   const unsigned rounds  = env("PSITRI_TWO_ROOTS_ROUNDS", 1);
+   const unsigned stores  = env("PSITRI_TWO_ROOTS_STORES", 50);
+   const unsigned storers = env("PSITRI_TWO_ROOTS_STORERS", 4);
+   const unsigned bytes   = env("PSITRI_TWO_ROOTS_BYTES", 1u << 20);
+   const bool     read    = env("PSITRI_TWO_ROOTS_READ", 1) != 0;
+   sal::g_sal_experiment_release_mode = int(env("PSITRI_TWO_ROOTS_RELEASE", 0));
+
+   for (unsigned round = 0; round < rounds; ++round)
+   {
+      const auto dir = std::filesystem::temp_directory_path() /
+                       ("psitri_two_roots_" + std::to_string(::getpid()));
+      std::filesystem::remove_all(dir);
+      std::atomic<uint32_t> wrong{0};
+      const auto            module = artifact(1, bytes);
+      {
+         engine::config cfg;
+         cfg.enable_read_cache        = false;
+         cfg.max_pinned_cache_size_mb = 0;
+         auto db            = engine::database::open(dir, psitri::open_mode::create_only, cfg);
+         auto chain_session = db->start_write_session();
+         root_writer       writer(*db);
+         std::atomic<bool> done{false};
+         std::thread       chain(
+             [&]
+             {
+                for (uint32_t n = 0; !done; ++n)
+                {
+                   auto edit = chain_session->start_write_transaction(chain_session->get_root(0));
+                   edit.upsert("contract", "block");
+                   edit.upsert("status-" + std::to_string(n % 256), artifact(n, 200));
+                   chain_session->set_root(0, edit.get_tree());
+                }
+             });
+         std::vector<std::thread> workers;
+         for (uint32_t t = 0; t < storers; ++t)
+            workers.emplace_back(
+                [&, t]
+                {
+                   auto reader = db->start_read_session();
+                   for (uint32_t i = 0; i < stores; ++i)
+                   {
+                      const auto id = 200000 + 1000 * t + i;
+                      writer.put(key(id), module);
+                      if (read)
+                         wrong += load(*reader, key(id)) != module;
+                   }
+                });
+         for (auto& worker : workers)
+            worker.join();
+         done = true;
+         chain.join();
+         CHECK(wrong == 0);
+         auto     reader = db->start_read_session();
+         uint32_t found  = 0;
+         for (uint32_t t = 0; t < storers; ++t)
+            for (uint32_t i = 0; i < stores; ++i)
+               found += load(*reader, key(200000 + 1000 * t + i)) == module;
+         CHECK(found == storers * stores);
+      }
+      std::filesystem::remove_all(dir);
+   }
+   sal::g_sal_experiment_release_mode = 0;
 }

@@ -376,6 +376,9 @@ namespace sal
    // can't stall the writer unboundedly). A COW-to-root path is a handful of nodes, so the common
    // drop is always fully inline; only a rare large drop spills the remainder.
    inline constexpr uint32_t inline_destroy_budget = 256;
+   // EXPERIMENT (gofractally/psibase#2268), to be removed: 0 = normal, 1 = never spill a
+   // release to the release thread, 2 = spill every last release.
+   inline std::atomic<int> g_sal_experiment_release_mode{0};
 
 #ifdef SAL_RELEASE_DEBUG_COUNTERS
    // Opt-in flow accounting for the bounded-inline release / background-release pipeline
@@ -414,7 +417,8 @@ namespace sal
       // background release thread so a huge drop can't stall this thread unboundedly. A session
       // marked defer_destroy (read sessions: dropping a pinned snapshot must never run the dead
       // lineage's destroy cascade on the reader thread) spills EVERY last-ref release.
-      if (_defer_destroy || _destroy_budget == 0)
+      if ((g_sal_experiment_release_mode != 1 && (_defer_destroy || _destroy_budget == 0)) ||
+          g_sal_experiment_release_mode == 2)
       {
          cb.set_ref(1);
          if (_release_queue.try_push(adr)) [[likely]]
@@ -448,7 +452,8 @@ namespace sal
          _destroy_budget = inline_destroy_budget;
          retain_read_lock();  // block the compactor from recycling/relocating segments we read
       }
-      if (_destroy_budget != UINT32_MAX && _destroy_budget != 0)
+      if (_destroy_budget != UINT32_MAX && _destroy_budget != 0 &&
+          g_sal_experiment_release_mode != 1)
          --_destroy_budget;
 
       // Destroy `adr` via the fast templated per-tier destroy (NOT the std::function vtable

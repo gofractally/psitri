@@ -281,6 +281,7 @@ TEST_CASE("Two write sessions publish two roots at the same time", "[two_roots]"
    const unsigned storers = env("PSITRI_TWO_ROOTS_STORERS", 4);
    const unsigned bytes   = env("PSITRI_TWO_ROOTS_BYTES", 1u << 20);
    const bool     read    = env("PSITRI_TWO_ROOTS_READ", 1) != 0;
+   const bool     shared_chain = env("PSITRI_TWO_ROOTS_SHARED", 1) != 0;
    sal::g_sal_experiment_release_mode = int(env("PSITRI_TWO_ROOTS_RELEASE", 0));
 
    for (unsigned round = 0; round < rounds; ++round)
@@ -301,12 +302,46 @@ TEST_CASE("Two write sessions publish two roots at the same time", "[two_roots]"
          std::thread       chain(
              [&]
              {
+                // What an embedder's chain does for a block: build the block's trees
+                // detached, hand them around as shared references, store them as
+                // subtrees of the top tree, publish that in a transaction of root 0,
+                // and let go of the references to the previous ones (which the
+                // engine's release thread finishes).
+                auto&               cs = *chain_session;
+                engine::shared_tree top;
                 for (uint32_t n = 0; !done; ++n)
                 {
-                   auto edit = chain_session->start_write_transaction(chain_session->get_root(0));
-                   edit.upsert("contract", "block");
-                   edit.upsert("status-" + std::to_string(n % 256), artifact(n, 200));
-                   chain_session->set_root(0, edit.get_tree());
+                   if (!shared_chain)
+                   {
+                      auto edit = cs.start_write_transaction(cs.get_root(0));
+                      edit.upsert("contract", "block");
+                      edit.upsert("status-" + std::to_string(n % 256), artifact(n, 200));
+                      cs.set_root(0, edit.get_tree());
+                      continue;
+                   }
+                   auto service = cs.start_write_transaction(cs.create_temporary_tree());
+                   service.upsert("contract", "block");
+                   auto service_root = cs.share(service.get_tree());
+                   auto native = cs.start_write_transaction(cs.create_temporary_tree());
+                   native.upsert("status", artifact(n, 200));
+                   auto native_root = cs.share(native.get_tree());
+                   auto list = cs.start_write_transaction(cs.create_temporary_tree());
+                   list.upsert("count", "2");
+                   list.upsert_subtree("0", cs.adopt(service_root));
+                   list.upsert_subtree("1", cs.adopt(native_root));
+                   auto edit = cs.start_write_transaction(top ? cs.adopt(top)
+                                                              : cs.create_temporary_tree());
+                   edit.upsert_subtree("revision-" + std::to_string(n), list.get_tree());
+                   edit.upsert("head", std::to_string(n));
+                   if (n >= 8)
+                      edit.remove("revision-" + std::to_string(n - 8));
+                   auto updated = cs.share(edit.get_tree());
+                   {
+                      auto tx = cs.start_transaction(0);
+                      tx.primary().set_root(cs.adopt(updated));
+                      tx.commit();
+                   }
+                   top = std::move(updated);
                 }
              });
          std::vector<std::thread> workers;

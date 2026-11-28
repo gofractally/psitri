@@ -14,6 +14,13 @@ namespace sal_art_ref::radix
       using cursor        = sal_art_ref::radix::cursor;
       using shared_tree   = sal_art_ref::radix::shared_tree;
       using config        = sal_art_ref::radix::runtime_config;
+      /// Thrown by a write that needs storage the store cannot take: it reached
+      /// config::max_database_size, or its filesystem has no more than
+      /// config::min_free_disk_space free (`which` says which, with the numbers).
+      /// Abort the transaction; the database remains usable. The same type as the
+      /// Small Engine's (psitri::storage_full).
+      using storage_full  = sal::storage_full;
+      using usage         = sal::storage_usage;
    };
    static_assert(adb::openable_engine<engine, sal::open_mode>);
 }

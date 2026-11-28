@@ -116,47 +116,85 @@ namespace sal
       /// Abandon the active tail. Normal finalization/sync credits it exactly once.
       void next_allocation_segment() { finalize_active_segment(); }
 
+      /**
+       * Called by a writer BEFORE an operation that will allocate up to `bytes`: makes
+       * sure the store can give them, or throws sal::storage_full while nothing has been
+       * changed yet. Afterwards the operation's allocations do not fail for lack of room
+       * as long as they stay within `bytes`.
+       *
+       * The check is one comparison while the session's segment has the room. When it has
+       * not, the session is promised the segments the operation may open (a count held by
+       * the allocator; no segment is touched) and keeps the promise until it opens them.
+       * Not on the path of a lookup or of a commit.
+       */
+      void ensure_write_space(uint64_t bytes)
+      {
+         if (_alloc_seg_ptr && current_allocation_capacity() >= bytes) [[likely]]
+            return;
+         claim_write_space(bytes);
+      }
+      /// The same for a background thread: false instead of an exception, and only
+      /// segments that exist are promised.
+      bool try_ensure_background_space(uint64_t bytes);
+
+      /**
+       * While one of these lives, the operations of this session may use the part of
+       * the store's reserve that is kept for operations that free more than they take
+       * (a remove copies the path to its key before the old path is freed).
+       */
+      class reserve_use
+      {
+         allocator_session* _s;
+
+        public:
+         explicit reserve_use(allocator_session* s) noexcept : _s(s) { ++_s->_reserve_ok; }
+         reserve_use(const reserve_use&)            = delete;
+         reserve_use& operator=(const reserve_use&) = delete;
+         ~reserve_use() { --_s->_reserve_ok; }
+      };
+      [[nodiscard]] reserve_use use_reserve() noexcept { return reserve_use(this); }
+
 
       /// DEBUG: Call visitor(ptr_address, ref_count, alloc_header*) for each live object
       template <typename Visitor>
       void for_each_live_object(Visitor&& visitor) const noexcept;
 
       template <typename T>
-      [[nodiscard]] ptr_address alloc(auto&&... args) noexcept
+      [[nodiscard]] ptr_address alloc(auto&&... args)
       {
          return this->alloc<T>(T::alloc_size(std::forward<decltype(args)>(args)...), alloc_hint{},
                                std::forward<decltype(args)>(args)...);
       }
       template <typename T>
-      [[nodiscard]] smart_ptr<T> smart_alloc(auto&&... args) noexcept
+      [[nodiscard]] smart_ptr<T> smart_alloc(auto&&... args)
       {
          return this->smart_alloc<T>(T::alloc_size(std::forward<decltype(args)>(args)...),
                                      alloc_hint{}, std::forward<decltype(args)>(args)...);
       }
 
       template <typename T>
-      [[nodiscard]] ptr_address alloc(alloc_hint hint, auto&&... args) noexcept
+      [[nodiscard]] ptr_address alloc(alloc_hint hint, auto&&... args)
       {
          return this->alloc<T>(T::alloc_size(std::forward<decltype(args)>(args)...), hint,
                                std::forward<decltype(args)>(args)...);
       }
       template <typename T>
-      [[nodiscard]] smart_ptr<T> smart_alloc(alloc_hint hint, auto&&... args) noexcept
+      [[nodiscard]] smart_ptr<T> smart_alloc(alloc_hint hint, auto&&... args)
       {
          return this->smart_alloc<T>(T::alloc_size(std::forward<decltype(args)>(args)...), hint,
                                      std::forward<decltype(args)>(args)...);
       }
 
       template <typename T>
-      [[nodiscard]] ptr_address alloc(uint32_t size, alloc_hint hint, auto&&... args) noexcept;
+      [[nodiscard]] ptr_address alloc(uint32_t size, alloc_hint hint, auto&&... args);
 
       template <typename T>
       [[nodiscard]] smart_ptr<T> smart_alloc(uint32_t   size,
                                              alloc_hint hint,
-                                             auto&&... args) noexcept;
+                                             auto&&... args);
 
       template <typename To, typename From>
-      [[nodiscard]] smart_ref<To> realloc(const smart_ref<From>& ptr, auto&&... args) noexcept
+      [[nodiscard]] smart_ref<To> realloc(const smart_ref<From>& ptr, auto&&... args)
       {
          return this->realloc<To>(ptr, To::alloc_size(std::forward<decltype(args)>(args)...),
                                   std::forward<decltype(args)>(args)...);
@@ -168,7 +206,7 @@ namespace sal
 
       /// Like realloc but allows ref > 1 (MVCC: atomically redirect shared CB to new data).
       template <typename To, typename From>
-      [[nodiscard]] smart_ref<To> mvcc_realloc(const smart_ref<From>& ptr, auto&&... args) noexcept
+      [[nodiscard]] smart_ref<To> mvcc_realloc(const smart_ref<From>& ptr, auto&&... args)
       {
          return this->mvcc_realloc<To>(ptr, To::alloc_size(std::forward<decltype(args)>(args)...),
                                        std::forward<decltype(args)>(args)...);
@@ -420,6 +458,20 @@ namespace sal
       mapped_memory::session_rlock& _session_rlock;
 
       void prepare_alloc(uint32_t size, msec_timestamp vage);
+      void reserve_data_space(uint32_t size);
+      void replace_active_segment();
+      void claim_write_space(uint64_t bytes);
+      uint32_t segments_for(uint64_t bytes) const noexcept
+      {
+         return bytes <= fresh_allocation_capacity
+                    ? 1
+                    : uint32_t(bytes / fresh_allocation_capacity) + 2;
+      }
+      // Segments the allocator has promised this session (allocator::claim_segments).
+      uint32_t _seg_promises       = 0;
+      bool     _promises_of_reserve = false;  // given to a remove: not for other writes
+      uint32_t _reserve_ok         = 0;       // live reserve_use guards
+      bool     _background         = false;   // the compactor's session
 
       // Remaining inline-destroy node budget for the release cascade currently unwinding on THIS
       // session (single-thread-owned, so a plain member is the right scope — no TLS/global).

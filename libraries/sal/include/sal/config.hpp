@@ -355,26 +355,42 @@ namespace sal
 
       ///@}
 
-      /** @name Virtual Address Space */
+      /** @name Storage Limits */
       ///@{
 
       /**
-       * @brief Maximum database size, which determines how much virtual address
-       * space is reserved up front for the segment file.
+       * @brief The operator's limit on the size of the segment file ("segs"), in bytes.
        *
-       * The segment allocator reserves this much contiguous virtual address
-       * space (PROT_NONE) at startup so that every future MAP_FIXED call lands
-       * within the reserved region. If the OS cannot satisfy the full request,
-       * it retries with half the size until it succeeds, then caps the usable
-       * database size accordingly.
+       * It may be far below the free space of the disk. The store never grows past it;
+       * a write that would need more throws sal::storage_full (bound::configured_size).
+       * A store that is already larger than the limit it is opened with opens normally
+       * and cannot grow.
        *
-       * On machines with limited overcommit or when running many databases in
-       * one process (e.g. tests), a smaller value reduces VAS pressure and
-       * prevents fragmentation.
+       * The limit that is in force at any moment is the smaller of this and what the
+       * disk can give: the store's size plus the filesystem's free space, less
+       * min_free_disk_space. It is evaluated again each time the store is about to grow
+       * by a segment. allocator::storage() reports it.
        *
-       * Default: sal::max_database_size (32 TiB).
+       * It can be changed while the store is open (allocator::set_runtime_config).
+       * The address space for the file is reserved at open for the filesystem's total
+       * capacity (at most sal::max_database_size), independent of this limit.
+       *
+       * Default: sal::max_database_size (32 TiB, the most the format can address): no
+       * operator limit, the disk and the margin decide.
        */
       int64_t max_database_size = 32LL * 1024 * 1024 * 1024 * 1024;  // 32 TiB
+
+      /**
+       * @brief Space the store never takes from its filesystem for ordinary writes, in bytes.
+       *
+       * Ordinary writes are refused with sal::storage_full (bound::disk_space) when
+       * growing by one more segment would leave the filesystem less free space than
+       * this. Removes and the compactor may take up to four segments (128 MiB) of the
+       * margin, so that a store on a full disk can still be made smaller.
+       *
+       * Default: 1 GiB.
+       */
+      int64_t min_free_disk_space = 1LL * 1024 * 1024 * 1024;
 
       ///@}
    };

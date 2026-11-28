@@ -149,7 +149,8 @@ Choose `Engine::config`, not another engine's config type. Set it before open.
 | Large Engine: `max_pinned_cache_size_mb` | Budget for pinned SAL segments; not a total RSS cap |
 | Large Engine: `enable_read_cache` | Enable read-driven hot object promotion; profile default false |
 | Large Engine: `read_cache_window_sec` | Access-decay interval used for hot object promotion |
-| Large Engine: `max_database_size` | Address-space/storage ceiling, default 32 TiB; platform/filesystem constraints apply |
+| Large Engine: `max_database_size` | The operator's limit on the size of the store, in bytes. Default: none (32 TiB, the most the format addresses). Writes that need more throw `storage_full`; see [a full store or a full disk](#a-full-store-or-a-full-disk). |
+| Large Engine: `min_free_disk_space` | Space the store leaves free on its filesystem, in bytes; default 1 GiB. The limit in force is the smaller of `max_database_size` and store size + free space − this. |
 
 Both profiles default to `sync_mode::none`. The Large Engine's profile defaults disable
 `write_protect_on_commit` and `enable_read_cache`. Other SAL runtime settings
@@ -176,6 +177,86 @@ Environment overrides `HEART_READ_CACHE=1`, `HEART_READ_CACHE_SEC`,
 and `HEART_PINNED_MB` take precedence over these respective fields when set.
 Clear them when validating application configuration. Layout experiments and
 `engine_for_testing()` are not supported application tuning APIs.
+
+## A full store or a full disk
+
+Both engines treat a store that cannot take a write as an ordinary error: the write
+throws `psitri::storage_full`, the transaction can be aborted, the store stays open,
+and reads and removes go on. Nothing is aborted and nothing has to be reopened. The
+Small Engine's limit is `max_segments` ([details](engines.md#bounding-and-watching-storage));
+the rest of this section is the Large Engine
+([details](engines.md#bounding-and-watching-storage-1)).
+
+**What an operator sets.** `max_database_size`: how large the store may become;
+leave it unset to let the disk decide. `min_free_disk_space`: how much of the
+filesystem the store leaves alone (default 1 GiB); set it to what everything else on
+that filesystem needs. The limit in force is the smaller of `max_database_size` and
+the store's size plus the filesystem's free space less `min_free_disk_space`,
+evaluated each time the store is about to grow by a 32 MiB segment.
+
+**What an operator sees.** `db->usage()` gives the store's size, the limit in force,
+which bound it is (`configured_size` or `disk_space`), the filesystem's free space
+and whether the last attempt to grow was refused. The first refusal is also logged
+once ("the store cannot grow: ..."). A node should report these numbers regularly
+and warn before `size_bytes` reaches `limit_bytes`.
+
+**What the embedder does.** Catch `psitri::storage_full` around the writes of a unit
+of work (it comes from the write calls and from `commit()` of a transaction with open
+subtree handles; never from a read, a cursor, a snapshot or `open`). It is its own
+type: a corrupt store or an I/O failure never arrives as `storage_full`, and a failed
+flush still ends the process with exit code 74 (below). To stop cleanly:
+
+```cpp
+try
+{
+   auto tx = ws->start_transaction(root);
+   apply(tx, block);  // upsert / remove ...
+   tx.commit();
+}
+catch (const psitri::storage_full& full)
+{
+   // The transaction was rolled back by its destructor. Nothing of this block is
+   // published; everything committed before is intact and readable.
+   log_error("storage full ({}): {}",
+             full.which == psitri::storage_full::bound::disk_space ? "disk" : "max_database_size",
+             full.what());
+   stop_accepting_work();  // readers may go on; then close the database normally
+}
+```
+
+Closing is an ordinary clean close. The node starts again once there is room: a
+higher `max_database_size`, a lower margin, or space on the disk. If neither can be
+had, start it and remove data: a store at or over its limit opens read-write, and
+removes work from a reserve of four segments that ordinary writes leave alone. Raising
+the limit does not need a restart (`db->set_storage_limits`).
+
+**Where a full disk can still end the process.** Reserving blocks protects the segment
+file and the two control-block files (`ptrs/`), which are the files that grow with the
+data. It does not cover:
+
+- A filesystem that does not reserve blocks when asked. The store then only extends its
+  files, as it did before, and says so once in the log; `usage().blocks_reserved` is
+  false. A write to a page such a filesystem cannot back raises `SIGBUS` in whichever
+  thread touches it, and no exception can report that. Copy-on-write filesystems
+  (btrfs with snapshots or without `nodatacow`, ZFS) can also fail to honour a
+  reservation when a reserved block is overwritten.
+- A process file size limit (`RLIMIT_FSIZE`): the kernel sends `SIGXFSZ`, whose
+  default action ends the process, before the call returns `EFBIG`. Ignore that
+  signal; the refusal then arrives as `storage_full` with `os_error == EFBIG`.
+- The small files created at open or on first use and never grown afterwards
+  (`header`, `roots`, `session_ops.bin`, `types.bin`, the shutdown record, the
+  share-counter file `iref`, and the first zone of the control-block files): they are
+  written at creation, so a disk that is already full fails the creation of a store,
+  with an exception or, where the file is mapped before it is written, `SIGBUS`.
+  Create stores with room to spare.
+- On Linux a segment that has been emptied is given back to the filesystem (a hole is
+  punched) and asked for again before it is reused; that request can be refused like
+  any growth, and is reported the same way. While a store cannot grow it keeps its
+  emptied segments instead.
+
+The margin is there so that these cases stay theoretical: with `min_free_disk_space`
+above what the other writers on the filesystem can take between two looks, the store
+stops asking before the disk is full.
 
 ## Durability
 
@@ -228,7 +309,10 @@ suite also exercises refcount reconstruction and explicit full recovery.
 Focused Large Engine tests inject ordinary flush errors and interruptions,
 verify no acknowledgement after terminal failure, and check consistent,
 unchanged read-only reopen without an additional power cut or corruption.
-Comprehensive power-loss, arbitrary process-kill, disk-full, storage-corruption,
+A store at its size limit and a disk without room are covered by
+`tests/api/large_engine_crash.cpp` (`[full]`); the disk is simulated there, see
+[a full store or a full disk](#a-full-store-or-a-full-disk).
+Comprehensive power-loss, arbitrary process-kill, storage-corruption,
 and sustained beyond-RAM validation is incomplete. Select the library against your
 application's failure model and test recovery on the target storage stack.
 

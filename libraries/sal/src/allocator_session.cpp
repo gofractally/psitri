@@ -38,6 +38,8 @@ namespace sal
       if (_session_num == allocator_session_number(-1))
          return;
       SAL_CRASH_POINT("session:destroy_begin");
+      _sega.return_claims(_seg_promises);
+      _seg_promises = 0;
       finalize_active_segment();
       SAL_CRASH_POINT("session:destroy_finalized");
       // The queue belongs to the session NUMBER, in mapped state. Left
@@ -80,11 +82,77 @@ namespace sal
       _alloc_seg_num = segment_number(-1);
    }
 
+   // The active segment has no room for the next allocation: take a new one, and only
+   // then retire the old. Taking can throw storage_full; the session then still has its
+   // segment, with whatever room it has, for smaller allocations and for a later try.
+   void allocator_session::replace_active_segment()
+   {
+      auto* old_ptr = _alloc_seg_ptr;
+      auto  old_num = _alloc_seg_num;
+      _alloc_seg_ptr = nullptr;
+      try
+      {
+         init_active_segment();
+      }
+      catch (...)
+      {
+         _alloc_seg_ptr = old_ptr;
+         _alloc_seg_num = old_num;
+         throw;
+      }
+      auto* new_ptr = _alloc_seg_ptr;
+      auto  new_num = _alloc_seg_num;
+      _alloc_seg_ptr = old_ptr;
+      _alloc_seg_num = old_num;
+      finalize_active_segment();  // final bookkeeping of the old one
+      _alloc_seg_ptr = new_ptr;
+      _alloc_seg_num = new_num;
+   }
+
+   void allocator_session::claim_write_space(uint64_t bytes)
+   {
+      const uint32_t want    = segments_for(bytes);
+      const bool     freeing = _reserve_ok != 0;
+      // A promise a remove was given out of the reserve is not one an ordinary write
+      // may use: give it back and ask as what this operation is.
+      if (_seg_promises && _promises_of_reserve && !freeing)
+      {
+         _sega.return_claims(_seg_promises);
+         _seg_promises = 0;
+      }
+      if (_seg_promises >= want)
+         return;
+      _sega.claim_segments(want - _seg_promises,
+                           freeing ? allocator::space_role::freeing
+                                   : allocator::space_role::ordinary);  // throws storage_full
+      _seg_promises        = want;
+      _promises_of_reserve = freeing;
+   }
+
+   bool allocator_session::try_ensure_background_space(uint64_t bytes)
+   {
+      _background = true;
+      if (_alloc_seg_ptr && current_allocation_capacity() >= bytes)
+         return true;
+      const uint32_t want = segments_for(bytes);
+      if (_seg_promises >= want)
+         return true;
+      if (!_sega.claim_segments(want - _seg_promises, allocator::space_role::background))
+         return false;
+      _seg_promises = want;
+      return true;
+   }
+
    void allocator_session::init_active_segment()
    {
       auto t0 = std::chrono::steady_clock::now();
 
-      auto [num, ptr] = _sega.get_new_segment(_alloc_to_pinned);
+      const bool promised = _seg_promises != 0;
+      if (promised)
+         --_seg_promises;
+      auto [num, ptr] = _sega.get_new_segment(
+          _alloc_to_pinned, promised,
+          _background ? allocator::space_role::background : allocator::space_role::ordinary);
       _alloc_seg_num  = num;
       _alloc_seg_ptr  = ptr;
       SAL_CRASH_POINT("segment:handed_out");

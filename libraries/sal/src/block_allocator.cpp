@@ -2,6 +2,7 @@
 #include <bit>  // Add this for std::countl_zero and std::popcount
 #include <sys/resource.h>
 #include <sal/block_allocator.hpp>
+#include <sal/crash_point.hpp>
 #include <sal/debug.hpp>
 
 #ifdef __linux__
@@ -246,6 +247,19 @@ namespace sal
          throw std::runtime_error("block file isn't a multiple of block size");
       }
 
+      if (_file_size.load(std::memory_order_relaxed) > _reservation_size)
+      {
+         // Mapping it would run past the reservation, over whatever else is mapped there.
+         const auto size = _file_size.load(std::memory_order_relaxed);
+         if (_reserved_base && _reserved_base != MAP_FAILED)
+            ::munmap(_reserved_base, _reservation_size);
+         ::close(_fd);
+         throw std::runtime_error("block file " + file.generic_string() + " is " +
+                                  std::to_string(size) + " bytes, more than the " +
+                                  std::to_string(_reservation_size) +
+                                  " bytes of address space that could be reserved for it");
+      }
+
       if (_file_size.load(std::memory_order_relaxed) > 0)
       {
          auto prot = (mode == access_mode::read_only) ? PROT_READ : (PROT_READ | PROT_WRITE);
@@ -430,11 +444,15 @@ namespace sal
       auto add_count = desired_num_blocks - capacity;
       auto new_size  = _file_size.load(std::memory_order_relaxed) + _block_size * add_count;
 
-      // Resize the file
-      if (::ftruncate(_fd, new_size) < 0)
+      // Grow the file with its blocks reserved: "no space" is reported here.
+      if (int err = reserve_file_range(_file_size.load(std::memory_order_relaxed),
+                                       _block_size * add_count, true))
       {
-         throw std::system_error(errno, std::generic_category());
+         throw std::system_error(err, std::generic_category(),
+                                 "cannot reserve " + std::to_string(_block_size * add_count) +
+                                     " bytes for " + _filename.generic_string());
       }
+      SAL_CRASH_POINT("block:space_reserved");
 
       auto prot = PROT_READ | PROT_WRITE;
 
@@ -494,6 +512,73 @@ namespace sal
          }
          throw std::runtime_error("unable to map file at expected address");
       }
+   }
+
+   int block_allocator::reserve_file_range(uint64_t offset, uint64_t len, bool extend) noexcept
+   {
+      if (uint32_t n = _testing_fail_count.load(std::memory_order_acquire))
+      {
+         if (_testing_fail_count.compare_exchange_strong(n, n - 1, std::memory_order_acq_rel))
+            return _testing_fail_errno.load(std::memory_order_relaxed);
+      }
+      auto unsupported = [](int e) {
+         return e == EOPNOTSUPP || e == ENOTSUP || e == ENOSYS || e == EINVAL;
+      };
+      if (_reserve_on_growth.load(std::memory_order_relaxed) &&
+          !_reservation_unsupported.load(std::memory_order_relaxed))
+      {
+#if defined(__linux__)
+         // Mode 0: allocate the blocks of the range (as unwritten extents where the
+         // filesystem has them: nothing is written) and, past the end, extend the file.
+         int r;
+         do
+            r = ::fallocate(_fd, 0, static_cast<off_t>(offset), static_cast<off_t>(len));
+         while (r != 0 && errno == EINTR);
+         if (r == 0)
+            return 0;
+         if (!unsupported(errno))
+            return errno;
+#elif defined(__APPLE__)
+         if (!extend)
+            return 0;  // no storage is ever given back inside the file here (punch_hole)
+         // Allocate past the end of the file, then move the end over what was allocated.
+         fstore_t store{};
+         store.fst_flags   = F_ALLOCATECONTIG | F_ALLOCATEALL;
+         store.fst_posmode = F_PEOFPOSMODE;
+         store.fst_offset  = 0;
+         store.fst_length  = static_cast<off_t>(len);
+         int r             = ::fcntl(_fd, F_PREALLOCATE, &store);
+         if (r == -1 && errno != ENOSPC && errno != EDQUOT)
+         {
+            store.fst_flags = F_ALLOCATEALL;  // not contiguous, then
+            r               = ::fcntl(_fd, F_PREALLOCATE, &store);
+         }
+         if (r != -1)
+         {
+            if (::ftruncate(_fd, static_cast<off_t>(offset + len)) == 0)
+               return 0;
+            const int err = errno;  // (RLIMIT_FSIZE: EFBIG)
+            (void)::ftruncate(_fd, static_cast<off_t>(offset));  // drop what was allocated
+            return err;
+         }
+         if (!unsupported(errno))
+            return errno;
+#endif
+         if (!_reservation_unsupported.exchange(true))
+            SAL_WARN("{}: this filesystem does not reserve blocks ({}); the file is only "
+                     "extended, and a full disk can end the process with SIGBUS",
+                     _filename.native(), strerror(errno));
+      }
+      if (extend && ::ftruncate(_fd, static_cast<off_t>(offset + len)) < 0)
+         return errno;
+      return 0;
+   }
+
+   int block_allocator::back_blocks(block_number block, uint32_t count) noexcept
+   {
+      if (_mode != access_mode::read_write || count == 0)
+         return 0;
+      return reserve_file_range(*block * _block_size, uint64_t(count) * _block_size, false);
    }
 
    std::pair<block_allocator::block_number, block_allocator::offset_ptr> block_allocator::alloc()

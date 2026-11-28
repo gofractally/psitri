@@ -88,9 +88,15 @@ Use it when the work is expected to commit and a transient or delta transaction
 when it may well be thrown away. `tests/api/transactions.cpp` drives all three
 against a reference map.
 Missing keys are ordinary results, not exceptions. Failed allocation, invalid
-open modes, or I/O may throw `std::exception` subclasses. The Small Engine
-throws `small_engine::storage_full` when a write would exceed `max_segments`
-(abort and carry on), `std::invalid_argument` for an oversized key or value,
+open modes, or I/O may throw `std::exception` subclasses. A write that needs
+storage the store cannot take throws `psitri::storage_full` in both engines
+(`Engine::storage_full`; the Small Engine's is derived from it): the Small Engine
+when the write would exceed `max_segments`, the Large Engine when the store has
+reached `max_database_size` or its filesystem has no more than
+`min_free_disk_space` free. Abort the transaction and carry on; the store stays
+usable, and `which` says which bound refused. See
+[a full store or a full disk](operations.md#a-full-store-or-a-full-disk). The Small Engine throws
+`std::invalid_argument` for an oversized key or value,
 and `std::logic_error` for a second transaction on a session that has one open.
 A node can carry at most 254 references, of which transactions and write
 sessions may take it to 190. `commit()` throws `std::runtime_error` if a root

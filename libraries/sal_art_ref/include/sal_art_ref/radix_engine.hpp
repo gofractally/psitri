@@ -379,6 +379,7 @@ namespace sal_art_ref::radix
          if (_bucket_mode)
          {
             check_key_contract(key.size());  // bkt_insert recurses — enforce at the entry
+            _ses->ensure_write_space(write_path_budget + val.size());
             auto        lock = _ses->lock();
             ptr_address w    = _root.take();
             _root = sal::smart_ptr<sal::alloc_header>(_ses, bkt_insert(w, as_bytes(key), 0,
@@ -473,6 +474,7 @@ namespace sal_art_ref::radix
       };
       subtree create_subtree()
       {
+         _ses->ensure_write_space(write_path_budget);
          return subtree(this, _page_mode ? make_page() : make_node<setlist_u8>(bytes{}));
       }
 
@@ -540,6 +542,13 @@ namespace sal_art_ref::radix
          std::abort();
       }
 
+      // What one write may allocate besides its value: the copies of the path to its key
+      // (a page or two, the routers above them, an external record for a long key). The
+      // session is asked for this much room, and the value's size, BEFORE the write
+      // changes anything (sal::allocator_session::ensure_write_space): a store that is
+      // full says so there, with sal::storage_full, and never from inside the descent.
+      static constexpr uint64_t write_path_budget = 2 * 1024 * 1024;
+
       static void check_key_contract(size_t klen)
       {
          if (klen > key_val_node::max_key_len) [[unlikely]]
@@ -555,6 +564,7 @@ namespace sal_art_ref::radix
          if (val.size() > (_page_mode ? large_value_detail::max_value_size : 65535)) [[unlikely]]
             throw std::invalid_argument("heart: value exceeds this layout's maximum value size");
          check_key_contract(kb.size());
+         _ses->ensure_write_space(write_path_budget + val.size());  // before the read lock
          auto lock       = _ses->lock();
          _old_value_size = -1;
          if (_page_mode)  // radix-indexed leaf pages (the default data layout)
@@ -708,6 +718,8 @@ namespace sal_art_ref::radix
          if (_bucket_mode)
          {
             check_key_contract(key.size());
+            auto freeing = _ses->use_reserve();
+            _ses->ensure_write_space(write_path_budget);
             auto lock = _ses->lock();
             return bkt_remove(as_bytes(key));
          }
@@ -723,6 +735,10 @@ namespace sal_art_ref::radix
       [[nodiscard]] ptr_address remove_step(ptr_address root, bytes kb, bool& removed)
       {
          check_key_contract(kb.size());
+         // A remove copies the path to its key before the old path is freed. On a store
+         // that cannot grow it may take that room from the reserve ordinary writes leave.
+         auto freeing = _ses->use_reserve();
+         _ses->ensure_write_space(write_path_budget);  // before the read lock
          auto lock = _ses->lock();
          _removed  = false;
          _emptied  = false;
@@ -776,7 +792,20 @@ namespace sal_art_ref::radix
                   std::memcpy(kb, k.data(), klen);
                }
                bool        rem = false;
-               ptr_address nxt = remove_step(cur, bytes{kb, klen}, rem);
+               ptr_address nxt;
+               try
+               {
+                  nxt = remove_step(cur, bytes{kb, klen}, rem);
+               }
+               catch (...)
+               {
+                  // (the store has no room for the next remove's path copy.) The root
+                  // built so far is this loop's and nobody else's; mutate_root puts the
+                  // pre-image back.
+                  if (cur != pre)
+                     _ses->release(cur);
+                  throw;
+               }
                if (!rem)
                   break;  // defensive: the key just seen must be removable (single writer)
                if (nxt != cur && cur != pre)
@@ -7588,6 +7617,20 @@ namespace sal_art_ref::radix
          return session;
       }
       sal::seg_alloc_dump dump() { return _engine.dump(); }
+      /// Where the store stands against its limits: its size, the limit in force now
+      /// (the smaller of max_database_size and what the disk can give), which of the two
+      /// that is, and whether the last attempt to grow was refused. Cheap; any thread.
+      sal::storage_usage usage() { return _engine.underlying_allocator().storage(); }
+      /// Change the limits of an open store (max_database_size, min_free_disk_space):
+      /// they apply from the next time the store is about to grow.
+      void set_storage_limits(int64_t max_database_size, int64_t min_free_disk_space)
+      {
+         auto& a  = _engine.underlying_allocator();
+         auto cfg = a.get_runtime_config();
+         cfg.max_database_size   = max_database_size;
+         cfg.min_free_disk_space = min_free_disk_space;
+         a.set_runtime_config(cfg);
+      }
       void sync(sal::sync_type st = sal::sync_type::msync_sync) { _engine.sync(st); }
       /// Whether the store at `dir` was closed by its last read-write owner, without
       /// opening it. False means a read-only open will refuse it and the next

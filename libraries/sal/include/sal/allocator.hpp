@@ -6,6 +6,7 @@
 #include <new>
 #include <ucc/padded_atomic.hpp>
 #include <stdexcept>
+#include <sal/storage_full.hpp>
 #include <sal/alloc_header.hpp>
 #include <sal/block_allocator.hpp>
 #include <sal/control_block_alloc.hpp>
@@ -177,6 +178,32 @@ namespace sal
       void post_release(ptr_address adr) noexcept;
 
       seg_alloc_dump dump() const;
+
+      /**
+       * Where the store stands against its limits. Cheap (one statvfs, a few loads):
+       * callable from any thread, as often as a node wants to report it.
+       */
+      storage_usage storage() const;
+
+      /// Segments kept out of ordinary writes once the store cannot grow: the last
+      /// `compactor_reserve_segments` are for the compactor alone, the
+      /// `remove_reserve_segments` above them for removes (allocator_session::use_reserve).
+      static constexpr int64_t compactor_reserve_segments = 2;
+      static constexpr int64_t remove_reserve_segments    = 2;
+      static constexpr int64_t reserve_segments =
+          compactor_reserve_segments + remove_reserve_segments;
+
+      /// [testing] Make the allocator believe its filesystem has this much free space
+      /// (-1: ask the filesystem). The seam for "the disk is full".
+      void testing_set_free_disk_space(int64_t bytes) noexcept
+      {
+         _testing_free_disk.store(bytes, std::memory_order_release);
+      }
+      /// [testing] The next `count` block reservations of the segment file fail with `error`.
+      void testing_fail_reservations(uint32_t count, int error) noexcept
+      {
+         _block_alloc.testing_fail_reservations(count, error);
+      }
 
       /// Walk all objects reachable from root objects and sum their allocated sizes.
       /// Returns total bytes occupied by live, reachable objects.
@@ -791,7 +818,75 @@ namespace sal
       void                          provider_populate_pinned_segments();
       void                          provider_populate_unpinned_segments();
       std::optional<segment_number> find_first_free_and_pinned_segment();
-      segment_number                provider_allocate_new_segment();
+      std::optional<segment_number> provider_take_segment(bool for_pinned);
+      void                          provider_record_refusal(const storage_usage& at, int os_error);
+      void                          provider_mark_backed(segment_number seg, bool backed);
+      void                          reset_pool_accounting();
+      void                          provider_notify() noexcept;
+
+      // ── the store against its limits (process state; nothing of it is stored) ──
+      // What a session may do when it needs a segment the store may not be able to give.
+      enum class space_role : uint8_t
+      {
+         ordinary,    // any write: leaves reserve_segments
+         freeing,     // a remove: leaves compactor_reserve_segments
+         background,  // the compactor: may take the last one; never waits, never throws out
+      };
+      storage_usage evaluate_limits() const;
+      // Promise `count` segments to a session (see allocator_session::ensure_write_space).
+      // ordinary/freeing: throws storage_full when the store cannot give them.
+      // background: returns false instead.
+      bool claim_segments(uint32_t count, space_role role);
+      void return_claims(uint32_t count) noexcept
+      {
+         if (count)
+         {
+            _seg_promised.fetch_sub(count, std::memory_order_relaxed);
+            _seg_avail.fetch_add(count, std::memory_order_release);
+         }
+      }
+      [[noreturn]] void throw_storage_full(const char* what_needed) const;
+
+      // Segments that exist with their storage and are nobody's (free with blocks, being
+      // prepared, or ready), less those promised to sessions. Negative while sessions
+      // wait for the store to grow.
+      std::atomic<int64_t> _seg_avail{0};
+      // Promises outstanding (and sessions waiting without one): what _seg_avail has
+      // had subtracted, for when the pool is counted afresh.
+      std::atomic<int64_t> _seg_promised{0};
+      // Segments the limits would let the provider add, as it last evaluated them.
+      std::atomic<int64_t> _seg_growable{0};
+      // Bumped (and notified) by the provider each time it queues a segment and at the
+      // end of each pass that ran while a session was waiting.
+      std::atomic<uint32_t> _provider_events{0};
+      std::atomic<uint64_t> _provider_passes{0};
+      std::atomic<uint32_t> _space_waiters{0};
+      std::atomic<bool>     _grow_refused{false};
+      std::atomic<int>      _last_reservation_error{0};
+      std::atomic<int64_t>  _max_database_size{0};
+      std::atomic<int64_t>  _min_free_disk_space{0};
+      std::atomic<int64_t>  _testing_free_disk{-1};
+      // The file's size when the limits were last set (the open, set_runtime_config).
+      std::atomic<uint64_t> _over_limit_base{0};
+      // How much of a segment must be dead before the compactor moves the rest. On a
+      // store that cannot grow, space is what is short, not write volume: an eighth of
+      // a segment is then enough, whatever the configured threshold.
+      uint64_t compaction_threshold(uint32_t configured_mb) const noexcept
+      {
+         const uint64_t configured = uint64_t(configured_mb) * 1024 * 1024;
+         return _grow_refused.load(std::memory_order_relaxed)
+                    ? std::min<uint64_t>(configured, segment_size / 8)
+                    : configured;
+      }
+      std::filesystem::path _dir;
+      // Free segments whose storage was given back to the filesystem (punch_hole), or
+      // may have been by an earlier owner: they need blocks before they are written.
+      // Provider thread only (and whoever runs with the threads stopped).
+      std::vector<bool> _unbacked;
+      int64_t           _free_backed   = 0;  // free segments that have their blocks
+      int64_t           _free_unbacked = 0;  // free segments that need them
+      void              provider_publish_limits(const storage_usage& now);
+      std::chrono::steady_clock::time_point _last_limit_evaluation{};
 
       /**
        * Main loop for the segment provider thread
@@ -919,30 +1014,12 @@ namespace sal
        * 
        * @return A pair containing the segment number and the segment header
        */
+      // `promised`: the session holds a promise for this segment (claim_segments).
+      // Throws storage_full when the store cannot give one; see acquire_segment.
       std::pair<segment_number, mapped_memory::segment*> get_new_segment(
-          bool alloc_to_pinned = true)
+          bool alloc_to_pinned, bool promised, space_role role)
       {
-         segment_number segnum;
-         // THE recorded trap: without the segment_provider thread these pops
-         // wait FOREVER once initial segments are consumed (memory:
-         // "pass start_threads_now=true or get_new_segment() stalls").
-         // A hang is the bug — fail loudly instead.
-         assert(_segment_provider_thread.has_value() &&
-                "get_new_segment without the segment_provider thread: start "
-                "threads (allocator ctor start_threads_now=true) or this pop "
-                "waits forever");
-         if (alloc_to_pinned)
-         {
-            // takes the highest priority pinned segment available, and if not pinned
-            // then it will ack the segment provider who will get it pinned right-quick
-            segnum = _mapped_state->_segment_provider.ready_pinned_segments.pop();
-            //            ARBTRIE_WARN("get_new_segment pinned: ", segnum);
-         }
-         else
-         {
-            // back takes the lowest priority segment
-            segnum = _mapped_state->_segment_provider.ready_unpinned_segments.pop();
-         }
+         segment_number segnum = acquire_segment(alloc_to_pinned, promised, role);
          auto shp = get_segment(segnum);
          SAL_CRASH_POINT("segment:popped");
          shp->age_accumulator.reset(*sal::get_current_time_msec());
@@ -956,6 +1033,8 @@ namespace sal
          SAL_TRACK_SEG_RESET(shp, segment_size);
          return {segnum, shp};
       }
+
+      segment_number acquire_segment(bool alloc_to_pinned, bool promised, space_role role);
 
       // Helper to synchronize segment pinned state between bitmap and metadata
       void update_segment_pinned_state(segment_number seg_num, bool is_pinned);

@@ -1,6 +1,7 @@
 #pragma once
 #include <adb/concepts.hpp>
 #include <sal/config.hpp>
+#include <sal/storage_full.hpp>
 
 #include <array>
 #include <string_view>
@@ -12,6 +13,10 @@ namespace psitri
    using open_mode = sal::open_mode;
    using sync_mode = sal::sync_type;
    using adb::read_all;
+   /// A write needed storage the store cannot take. Both engines throw this type (the
+   /// Small Engine a type derived from it), only from a writer's calls, with the
+   /// transaction intact; `which` says whether the configured size or the disk refused.
+   using storage_full = sal::storage_full;
 
    namespace detail
    {

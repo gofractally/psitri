@@ -2,9 +2,14 @@
 #include <sal/block_allocator.hpp>
 #include <sal/debug.hpp>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <random>
+#include <system_error>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -455,4 +460,67 @@ TEST_CASE("Block allocator truncate operations", "[block_allocator]")
 
    // Clean up
    fs::remove(temp_path);
+}
+// Growing the file reserves its blocks (gofractally/psitri#48): "no space" is then
+// reported by the call that grows the file, not as SIGBUS at the first write to a page
+// the filesystem cannot back. Before, the file was only extended (ftruncate) and had no
+// blocks at all until its pages were written.
+TEST_CASE("Block allocator reserves the blocks of what it grows by", "[block_allocator][reservation]")
+{
+   std::string pattern = (fs::temp_directory_path() / "sal-block-reserve-XXXXXX").string();
+   REQUIRE(::mkdtemp(pattern.data()) != nullptr);
+   const fs::path dir  = pattern;
+   const fs::path file = dir / "blocks";
+   {
+      sal::block_allocator allocator(file, BLOCK_SIZE, 8);
+      allocator.reserve_blocks_on_growth(true);  // (off by default: the file stays sparse)
+      REQUIRE(allocator.reserve(2) == 2);
+      if (!allocator.reserves_blocks())
+         WARN("this filesystem does not reserve blocks: the reservation is not checked");
+      else
+      {
+         struct stat st;
+         REQUIRE(::stat(file.c_str(), &st) == 0);
+         INFO("size " << st.st_size << ", blocks allocated " << uint64_t(st.st_blocks) * 512);
+         REQUIRE(uint64_t(st.st_size) == 2 * BLOCK_SIZE);
+         REQUIRE(uint64_t(st.st_blocks) * 512 >= 2 * BLOCK_SIZE);  // not a sparse file
+      }
+
+      // A refused reservation: the call says so, and the file is as it was.
+      allocator.testing_fail_reservations(1, ENOSPC);
+      bool refused = false;
+      try
+      {
+         allocator.reserve(3);
+      }
+      catch (const std::system_error& e)
+      {
+         refused = e.code().value() == ENOSPC;
+      }
+      REQUIRE(refused);
+      REQUIRE(fs::file_size(file) == 2 * BLOCK_SIZE);
+      REQUIRE(allocator.reserve(3) == 3);  // and the next one, not refused, works
+      REQUIRE(fs::file_size(file) == 3 * BLOCK_SIZE);
+
+      // alloc() that has to grow the file: refused, it leaves the block count alone
+      allocator.resize(3);
+      allocator.testing_fail_reservations(1, ENOSPC);
+      REQUIRE_THROWS_AS(allocator.alloc(), std::system_error);
+      REQUIRE(allocator.num_blocks() == 3);
+      auto [block, offset] = allocator.alloc();
+      REQUIRE(*block == 3);
+      // the new block is written without the file changing size
+      std::memset(allocator.get(block), 0x5a, BLOCK_SIZE);
+      REQUIRE(fs::file_size(file) == 4 * BLOCK_SIZE);
+
+      // storage for blocks inside the file (after punch_hole): asked for the same way
+      REQUIRE(allocator.back_blocks(sal::block_allocator::block_number(1)) == 0);
+      allocator.testing_fail_reservations(1, ENOSPC);
+      REQUIRE(allocator.back_blocks(sal::block_allocator::block_number(1)) == ENOSPC);
+   }
+   // A file larger than the address space reserved for it is refused, not mapped over
+   // whatever follows the reservation.
+   REQUIRE_THROWS_AS(sal::block_allocator(file, BLOCK_SIZE, 2), std::runtime_error);
+   fs::remove(file);
+   fs::remove(dir);
 }

@@ -175,8 +175,47 @@ namespace sal
          return (*offset & (_block_size - 1)) == 0;
       }
 
-      // ensures that at least the desired number of blocks are present
+      // Ensures that at least the desired number of blocks are present. With
+      // reserve_blocks_on_growth(true), growing the file RESERVES its blocks: when the
+      // filesystem has no room, this throws std::system_error(ENOSPC...) here, and the
+      // file is unchanged. Without it the file is only extended (it stays sparse), and
+      // a shortage arrives later as SIGBUS in whichever thread first writes a page the
+      // filesystem cannot back.
       uint32_t reserve(uint32_t desired_num_blocks, bool mlock = false);
+
+      /// Whether growth reserves the new blocks' storage. Off by default: a user whose
+      /// blocks are large and mostly unwritten (the Small Engine's 2 GiB large-value
+      /// segments) depends on the file being sparse. The Large Engine's allocator turns
+      /// it on for its segment file and its control-block files.
+      void reserve_blocks_on_growth(bool on) noexcept
+      {
+         _reserve_on_growth.store(on, std::memory_order_relaxed);
+      }
+
+      /// Reserve storage for blocks that are already inside the file (a block whose
+      /// storage was given back with punch_hole is about to be written again).
+      /// @return 0, or the errno of the refusal (ENOSPC, EDQUOT, EFBIG...)
+      int back_blocks(block_number block, uint32_t count = 1) noexcept;
+
+      /// Whether this file's filesystem reserves blocks when asked. False once a
+      /// reservation was answered "not supported": growth then only extends the file,
+      /// as before, and a full disk can again surface as SIGBUS.
+      bool reserves_blocks() const noexcept
+      {
+         return _reserve_on_growth.load(std::memory_order_relaxed) &&
+                !_reservation_unsupported.load(std::memory_order_relaxed);
+      }
+
+      uint64_t file_size() const noexcept { return _file_size.load(std::memory_order_relaxed); }
+      uint64_t max_blocks() const noexcept { return _max_blocks; }
+
+      /// [testing] The next `count` block reservations (growth or back_blocks) fail
+      /// with `error`, as if the filesystem had refused them.
+      void testing_fail_reservations(uint32_t count, int error) noexcept
+      {
+         _testing_fail_errno.store(error, std::memory_order_relaxed);
+         _testing_fail_count.store(count, std::memory_order_release);
+      }
 
       /**
        * Pins the already-mapped prefix of this file. This is intentionally
@@ -277,6 +316,14 @@ namespace sal
 
      private:
       bool mlock_mapped_blocks_locked(uint32_t desired_num_blocks) noexcept;
+      // 0, or the errno of the refusal. `extend`: [offset, offset+len) starts at the
+      // end of the file and the file is to end at offset+len afterwards.
+      int reserve_file_range(uint64_t offset, uint64_t len, bool extend) noexcept;
+
+      std::atomic<bool>     _reserve_on_growth{false};
+      std::atomic<bool>     _reservation_unsupported{false};
+      std::atomic<uint32_t> _testing_fail_count{0};
+      std::atomic<int>      _testing_fail_errno{0};
 
       std::filesystem::path _filename;
       uint64_t              _block_size;

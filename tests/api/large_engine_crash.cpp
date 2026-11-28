@@ -36,6 +36,7 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1788,6 +1789,9 @@ TEST_CASE("large engine: death at every crash point", "[large-crash][points]")
        {"clone:saturated_children_retained", "255 live versions: the [versions] case dies here"},
        {"clone:saturated_shares_returned", "255 live versions: the [versions] case dies here"},
        {"clone:saturated_reborn", "255 live versions: the [versions] case dies here"},
+       {"provider:growth_refused", "the store at its limit: the [full] case dies here"},
+       {"segment:refused", "a writer refused at the limit: the [full] case dies here"},
+       {"segment:none_left", "promised room that did not come: the [full] case dies here"},
    };
    // Passed only when two threads race; died at when the race happens to come up.
    static const std::set<std::string> rare = {"segment:unallocated"};
@@ -3096,43 +3100,113 @@ TEST_CASE("large engine: a store left by a death refuses a read-only open and re
    REQUIRE(reads == "");
 }
 
-// ── the store at its ceiling ────────────────────────────────────────────────────────────
+// ── the store at its limit (gofractally/psitri#48) ──────────────────────────────────────
+// A store that cannot grow (it reached max_database_size, its filesystem has no more than
+// min_free_disk_space free, or the operating system refused to reserve a segment's blocks)
+// refuses the write that needs room with psitri::storage_full, before that write has
+// changed anything. Nothing is aborted: readers and removes carry on, the compactor works
+// from the segments kept in reserve for it, and writes succeed again once room exists.
+// Before #48 the segment provider's thread threw "maximum block number reached" and the
+// thread wrapper aborted the process, at the limit and again at every open with it.
 namespace
 {
    constexpr int64_t ceiling = int64_t(512) << 20;  // 16 segments
-   // Write 1 MiB values, one commit each, into a store of 16 segments until something
-   // gives. Returns how the writing process ended; `committed` is the number of commits
-   // that returned.
-   std::string fill_to_ceiling(const fs::path& dir, uint32_t& committed,
-                               std::vector<std::string>& notes)
+   engine::config full_config(int64_t max_size = ceiling)
+   {
+      auto cfg              = store_config();
+      cfg.max_database_size = max_size;
+      return cfg;
+   }
+   // Keys [first, last) of `root` present and intact; how many are not.
+   uint32_t damaged_in(database& db, uint32_t root, uint32_t first, uint32_t last)
+   {
+      auto     rs  = db.start_read_session();
+      auto     c   = rs->create_cursor(root);
+      uint32_t bad = 0;
+      for (uint32_t i = first; i < last; ++i)
+      {
+         auto v = c.get<std::string>(big_key(i));
+         bad += !v || *v != *make_value(root, i, 0, big_value_size);
+      }
+      return bad;
+   }
+   // 1 MiB values, one commit each, at big_key(first), big_key(first + 1)... of `root`,
+   // until a write is refused or `most` are in. Returns the index after the last one
+   // committed; the refusal, if any, in `why`. `ack`: called after each commit returned.
+   template <class Session, class Ack>
+   uint32_t fill(Session& ws, uint32_t root, uint32_t first, uint32_t most,
+                 std::optional<psitri::storage_full>& why, Ack&& ack)
+   {
+      why.reset();
+      for (uint32_t i = first; i < first + most; ++i)
+      {
+         auto tx = ws.start_transaction(root);
+         try
+         {
+            tx.upsert(big_key(i), std::string_view(*make_value(root, i, 0, big_value_size)));
+         }
+         catch (const psitri::storage_full& e)
+         {
+            why = e;
+            tx.abort();
+            return i;
+         }
+         tx.commit();
+         ack(i + 1);
+      }
+      return first + most;
+   }
+   template <class Session>
+   uint32_t fill(Session& ws, uint32_t root, uint32_t first, uint32_t most,
+                 std::optional<psitri::storage_full>& why)
+   {
+      return fill(ws, root, first, most, why, [](uint32_t) {});
+   }
+   // Keep writing where a refusal is expected to end once the compactor has returned
+   // segments: `count` more values, giving up after `seconds`.
+   template <class Session>
+   uint32_t fill_patiently(Session& ws, uint32_t root, uint32_t first, uint32_t count, int seconds)
+   {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+      uint32_t   next     = first;
+      while (next < first + count && std::chrono::steady_clock::now() < deadline)
+      {
+         std::optional<psitri::storage_full> why;
+         next = fill(ws, root, next, first + count - next, why);
+         if (why)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      return next;
+   }
+   std::string describe(const psitri::storage_full& e)
+   {
+      if (env_u64("LGE_CRASH_VERBOSE", 0))
+         std::fprintf(stderr, "storage_full: %s\n", e.what());
+      return std::string(e.which == psitri::storage_full::bound::disk_space ? "disk" : "size") +
+             " limit " + std::to_string(e.limit_bytes >> 20) + " size " +
+             std::to_string(e.size_bytes >> 20) + " free " + std::to_string(e.disk_free_bytes >> 20) +
+             " margin " + std::to_string(e.disk_margin_bytes >> 20) + " errno " +
+             std::to_string(e.os_error) + ": " + e.what();
+   }
+   void audit_clean(database& db, const std::string& when)
+   {
+      const auto a = audit(db, true);
+      check(a.error.empty(), "audit " + when + ": " + a.error);
+   }
+   // Run `fn(report)` in a child; `report(n)` tells the parent that n commits returned.
+   template <class Fn>
+   std::string in_reporting_child(uint32_t& committed, std::vector<std::string>& notes, Fn&& fn)
    {
       int fds[2];
       if (::pipe(fds) != 0)
          throw std::runtime_error("pipe failed");
       g_notes     = &notes;
       auto result = in_child([&] {
-         auto cfg              = store_config();
-         cfg.max_database_size = ceiling;
-         auto db = database::open(dir, psitri::open_mode::create_or_open, cfg);
-         auto ws = db->start_write_session();
-         for (uint32_t i = 0; i < 4000; ++i)
-         {
-            try
-            {
-               auto tx = ws->start_transaction(0);
-               tx.upsert(big_key(i), std::string_view(*make_value(0, i, 0, big_value_size)));
-               tx.commit();
-            }
-            catch (const std::exception& e)
-            {
-               note(std::string("the writer got an exception: ") + e.what());
-               return;
-            }
-            const uint32_t done = i + 1;
-            if (::write(fds[1], &done, 4) != 4)
+         ::close(fds[0]);
+         fn([&](uint32_t n) {
+            if (::write(fds[1], &n, 4) != 4)
                child_fail("cannot report");
-         }
-         note("4000 MiB fitted into a 512 MiB store");
+         });
       });
       g_notes = nullptr;
       ::close(fds[1]);
@@ -3142,18 +3216,65 @@ namespace
       ::close(fds[0]);
       return result;
    }
-   // Open the store that filled up, with the given ceiling: every committed value reads
-   // back, the audit is clean, and half of the keys can be removed.
-   std::string reopen_filled(const fs::path& dir, uint32_t committed, int64_t max_size)
-   {
-      wait_for_store_lock(dir);
-      return in_child([&] {
-         auto cfg              = store_config();
-         cfg.max_database_size = max_size;
-         auto db               = database::open(dir, psitri::open_mode::open_existing, cfg);
-         check(damaged_keys(*db, 0, committed) == 0, "committed values are missing or damaged");
-         const auto a = audit(*db, true);
-         check(a.error.empty(), "audit: " + a.error);
+}  // namespace
+
+TEST_CASE("large engine: a writer that fills the store gets storage_full, and the store "
+          "opens again at the same limit",
+          "[large-crash][full]")
+{
+   temporary_directory      dir;
+   uint32_t                 committed = 0;
+   std::vector<std::string> notes;
+   auto failure = in_reporting_child(committed, notes, [&](auto report) {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config());
+      std::optional<psitri::storage_full> why;
+      uint32_t                            n;
+      {
+         auto ws = db->start_write_session();
+         n       = fill(*ws, 0, 0, 4000, why, report);
+         check(why.has_value(), "4000 MiB fitted into a 512 MiB store");
+         note(describe(*why));
+         check(why->which == psitri::storage_full::bound::configured_size,
+               "the bound reported is not the configured size");
+         check(why->limit_bytes == uint64_t(ceiling), "the limit reported is not 512 MiB");
+         check(why->size_bytes <= uint64_t(ceiling), "the store is larger than its limit");
+         check(std::string(why->what()).find("max_database_size") != std::string::npos,
+               "the message does not name the option");
+         // the refused write left nothing, what was committed is there
+         {
+            auto rs = db->start_read_session();
+            auto c  = rs->create_cursor(0);
+            check(!c.get<std::string>(big_key(n)), "the refused key is in the tree");
+         }
+         check(damaged_in(*db, 0, 0, n) == 0, "committed values are missing or damaged");
+         // and it is refused again: the store is still full
+         std::optional<psitri::storage_full> again;
+         check(fill(*ws, 0, n, 1, again) == n && again, "a second write was not refused");
+         const auto u = db->usage();
+         check(u.cannot_grow, "usage() does not say the store cannot grow");
+         check(u.limit_bytes == uint64_t(ceiling) && u.size_bytes <= u.limit_bytes,
+               "usage() reports limit " + std::to_string(u.limit_bytes) + " size " +
+                   std::to_string(u.size_bytes));
+         check(u.bound == psitri::storage_full::bound::configured_size,
+               "usage() does not name the configured size as the bound in force");
+         check(u.available_segments <= int64_t(u.reserve_segments),
+               "ordinary writes were refused with more than the reserve available");
+      }
+      audit_clean(*db, "after the refusal");
+   });
+   REQUIRE(failure == "");
+   std::printf("store at its limit of 512 MiB: %u commits of 1 MiB returned, then: %s\n", committed,
+               notes.empty() ? "?" : notes[0].c_str());
+   REQUIRE(committed > 200);  // 512 MiB less the 4 reserve segments, less what a commit wastes
+
+   // The same limit again: it opens, reads, audits, lets keys be removed, and takes
+   // writes again once the compactor has returned what the removes freed.
+   wait_for_store_lock(dir.path);
+   failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::open_existing, full_config());
+      check(damaged_in(*db, 0, 0, committed) == 0, "committed values are missing or damaged");
+      audit_clean(*db, "at the reopen");
+      {
          auto ws = db->start_write_session();
          for (uint32_t i = 0; i < committed / 2; ++i)
          {
@@ -3161,56 +3282,702 @@ namespace
             check(tx.remove(big_key(i)) == 0, "a committed key cannot be removed");
             tx.commit();
          }
-         check(damaged_keys(*db, committed / 2, committed) == 0, "the remaining values are damaged");
+         check(damaged_in(*db, 0, committed / 2, committed) == 0, "the remaining values are damaged");
+         const uint32_t end = fill_patiently(*ws, 0, committed, committed / 4, 60);
+         check(end == committed + committed / 4,
+               "after removing half, only " + std::to_string(end - committed) + " of " +
+                   std::to_string(committed / 4) + " new values fitted");
+         check(damaged_in(*db, 0, committed / 2, end) == 0, "values are damaged after refilling");
+      }
+      audit_clean(*db, "after refilling");
+   });
+   REQUIRE(failure == "");
+}
+
+TEST_CASE("large engine: at the limit readers and removes carry on, and room comes back "
+          "without reopening",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config());
+      std::optional<psitri::storage_full> why;
+      std::atomic<uint32_t>               readable{0};
+      std::atomic<bool>                   stop{false};
+      std::atomic<uint64_t>               reads{0};
+      std::string                         reader_error;
+      // A reader that never stops: a new snapshot each round, one committed value checked.
+      std::thread reader([&] {
+         try
+         {
+            auto     rs = db->start_read_session();
+            uint64_t i  = 0;
+            while (!stop.load())
+            {
+               const uint32_t n = readable.load();
+               if (n == 0)
+                  continue;
+               const uint32_t k = uint32_t(mix(i++, 17) % n);
+               auto           c = rs->create_cursor(0);
+               auto           v = c.get<std::string>(big_key(k));
+               if (v && *v != *make_value(0, k, 0, big_value_size))
+               {
+                  reader_error = "a reader saw a damaged value";
+                  return;
+               }
+               reads.fetch_add(1);
+            }
+         }
+         catch (const std::exception& e)
+         {
+            reader_error = std::string("a reader got an exception: ") + e.what();
+         }
       });
+      struct join_reader
+      {
+         std::atomic<bool>& stop;
+         std::thread&       t;
+         ~join_reader()
+         {
+            stop.store(true);
+            if (t.joinable())
+               t.join();
+         }
+      } joiner{stop, reader};
+      {
+         auto           ws = db->start_write_session();
+         const uint32_t n =
+             fill(*ws, 0, 0, 4000, why, [&](uint32_t done) { readable.store(done); });
+         check(why.has_value(), "the store did not fill");
+         const uint64_t reads_at_refusal = reads.load();
+         auto           ws2              = db->start_write_session();
+         {
+            // another root's writer is refused as well, however small its write
+            auto tx      = ws2->start_transaction(1);
+            bool refused = false;
+            try
+            {
+               tx.upsert("small", "value");
+            }
+            catch (const psitri::storage_full&)
+            {
+               refused = true;
+            }
+            check(refused, "a small write on another root was not refused");
+            tx.abort();
+         }
+         // removes are not refused
+         for (uint32_t i = 0; i < n / 2; ++i)
+         {
+            auto tx = ws->start_transaction(0);
+            check(tx.remove(big_key(i)) == 0, "a committed key cannot be removed");
+            tx.commit();
+         }
+         readable.store(0);
+         // and what they freed comes back: the same open store takes writes again
+         const uint32_t end = fill_patiently(*ws, 0, n, n / 4, 60);
+         check(end == n + n / 4, "after removing half, only " + std::to_string(end - n) + " of " +
+                                     std::to_string(n / 4) + " new values fitted");
+         {
+            auto tx = ws2->start_transaction(1);
+            tx.upsert("small", "value");
+            tx.commit();
+         }
+         check(damaged_in(*db, 0, n / 2, end) == 0, "values are damaged after refilling");
+         check(reads.load() > reads_at_refusal + 10 || n < 20,
+               "the reader made no progress while the store was full");
+      }
+      stop.store(true);
+      reader.join();
+      check(reader_error.empty(), reader_error);
+      audit_clean(*db, "after the store was full and had room again");
+   });
+   REQUIRE(failure == "");
+}
+
+// A remove copies the path to its key before the old path is freed, so on a store that
+// cannot grow it needs room too. It may take it from the reserve ordinary writes leave
+// (two segments above the two kept for the compactor), and the compactor, working from
+// its own two, returns the segments the removes empty. So a store filled to refusal can be
+// emptied one remove and one commit at a time, by the open that filled it.
+TEST_CASE("large engine: a store filled to refusal is emptied one remove at a time",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   std::vector<std::string> notes;
+   uint32_t                 unused = 0;
+   const auto failure = in_reporting_child(unused, notes, [&](auto) {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config());
+      // Small keys, 200-byte values: every remove copies a page and the routers above it,
+      // so emptying the store writes many times what the store holds.
+      auto value_of = [](uint32_t i) { return std::string(200, char('a' + i % 26)); };
+      auto small_fill = [&](auto& ws, uint32_t first) {
+         uint32_t n = first;
+         for (uint32_t batch = 256; batch; batch = batch == 256 ? 1 : 0)  // then one by one
+            for (;;)
+            {
+               auto tx = ws.start_transaction(2);
+               try
+               {
+                  for (uint32_t i = 0; i < batch; ++i)
+                     tx.upsert(key_of(n + i), value_of(n + i));
+               }
+               catch (const psitri::storage_full&)
+               {
+                  tx.abort();
+                  break;
+               }
+               tx.commit();
+               n += batch;
+               check(n < 20'000'000, "small keys never filled the store");
+            }
+         return n;
+      };
+      uint32_t first_fill = 0;
+      {
+         auto ws    = db->start_write_session();
+         first_fill = small_fill(*ws, 0);
+         const auto full = db->usage();
+         uint32_t   least = 1u << 30;
+         for (uint32_t i = 0; i < first_fill; ++i)
+         {
+            auto tx = ws->start_transaction(2);
+            try
+            {
+               check(tx.remove(key_of(i)) == 0, "a small key is missing");
+            }
+            catch (const psitri::storage_full& e)
+            {
+               child_fail("remove " + std::to_string(i) + " of " + std::to_string(first_fill) +
+                          " was refused: " + e.what());
+            }
+            tx.commit();
+            if (i % 1024 == 0)
+               least = std::min<uint32_t>(
+                   least, uint32_t(std::max<int64_t>(0, db->usage().available_segments)));
+         }
+         auto rs = db->start_read_session();
+         check(!rs->create_cursor(2).seek_begin(), "the root is not empty");
+         const auto end = db->usage();
+         note("filled with " + std::to_string(first_fill) + " keys (" +
+              std::to_string(full.size_bytes >> 20) + " MiB, " +
+              std::to_string(full.available_segments) + " segments available); removed one per "
+              "commit; fewest segments available on the way " + std::to_string(least) + "; then " +
+              std::to_string(end.size_bytes >> 20) + " MiB");
+         check(end.size_bytes <= uint64_t(ceiling), "the store grew past its limit");
+      }
+      audit_clean(*db, "after emptying the store");
+      {
+         // and it fills again to about where it was
+         auto     ws     = db->start_write_session();
+         uint32_t second = 0;
+         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+         while (second < first_fill * 9 / 10 && std::chrono::steady_clock::now() < deadline)
+         {
+            second = small_fill(*ws, second);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+         }
+         check(second >= first_fill * 9 / 10,
+               "the emptied store took only " + std::to_string(second) + " keys, it took " +
+                   std::to_string(first_fill) + " before");
+         auto rs = db->start_read_session();
+         auto c  = rs->create_cursor(2);
+         for (uint32_t i = 0; i < second; i += 997)
+         {
+            auto v = c.get<std::string>(key_of(i));
+            check(v && *v == value_of(i), "a value is damaged after refilling");
+         }
+      }
+      audit_clean(*db, "after refilling the emptied store");
+   });
+   for (auto& n : notes)
+      std::printf("emptying a full store: %s\n", n.c_str());
+   REQUIRE(failure == "");
+}
+
+// The other way out of a full store: dropping a root allocates nothing and frees its tree.
+TEST_CASE("large engine: dropping the root of a full store frees it", "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config());
+      std::optional<psitri::storage_full> why;
+      {
+         auto           ws = db->start_write_session();
+         const uint32_t n  = fill(*ws, 0, 0, 4000, why);
+         check(why.has_value(), "the store did not fill");
+         {
+            auto tx = ws->start_transaction(0);
+            tx.primary().set_root({});
+            tx.commit();
+         }
+         auto rs = db->start_read_session();
+         check(!rs->create_cursor(0).seek_begin(), "the root is not empty");
+         const uint32_t again = fill_patiently(*ws, 0, 0, n * 9 / 10, 60);
+         check(again == n * 9 / 10, "the emptied store took only " + std::to_string(again) +
+                                        " values, it took " + std::to_string(n) + " before");
+         check(damaged_in(*db, 0, 0, again) == 0, "values are damaged after refilling");
+      }
+      audit_clean(*db, "after the root was dropped and the store refilled");
+   });
+   REQUIRE(failure == "");
+}
+
+// Compaction needs room to make room. With the store full of half-dead segments (every
+// other value removed) and ordinary writes refused, the compactor still has its reserve to
+// copy into: the number of segments nobody uses rises without any help.
+TEST_CASE("large engine: a full store is still compacted", "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto cfg = full_config();
+      // compact a segment as soon as an eighth of it is dead
+      cfg.compact_unpinned_unused_threshold_mb = 4;
+      cfg.compact_pinned_unused_threshold_mb   = 4;
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, cfg);
+      std::optional<psitri::storage_full> why;
+      {
+         auto           ws = db->start_write_session();
+         const uint32_t n  = fill(*ws, 0, 0, 4000, why);
+         check(why.has_value(), "the store did not fill");
+         const auto before = db->usage();
+         for (uint32_t i = 0; i < n; i += 2)
+         {
+            auto tx = ws->start_transaction(0);
+            check(tx.remove(big_key(i)) == 0, "a value is missing");
+            tx.commit();
+         }
+         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+         auto       now      = db->usage();
+         while (now.available_segments < before.available_segments + 4 &&
+                std::chrono::steady_clock::now() < deadline)
+         {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            now = db->usage();
+         }
+         note("segments available: " + std::to_string(before.available_segments) +
+              " when refused, " + std::to_string(now.available_segments) +
+              " after every other value was removed; size " + std::to_string(now.size_bytes >> 20) +
+              " MiB");
+         check(now.available_segments >= before.available_segments + 4,
+               "the compactor returned no segments on the full store: " +
+                   std::to_string(before.available_segments) + " -> " +
+                   std::to_string(now.available_segments));
+         check(now.size_bytes <= uint64_t(ceiling), "the store grew past its limit");
+         for (uint32_t i = 1; i < n; i += 2)
+            check(damaged_in(*db, 0, i, i + 1) == 0, "a kept value is damaged");
+      }
+      audit_clean(*db, "after compaction at the limit");
+   });
+   REQUIRE(failure == "");
+}
+
+// A limit below the store's size: the store opens (the Small Engine refuses such an open;
+// here the file is mapped whatever the limit, because the limit is not what sizes the
+// mapping), reports the limit it is over, takes no ordinary write, and can be made smaller.
+TEST_CASE("large engine: a store opened with a limit below its size opens and cannot grow",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   uint32_t            n = 0;
+   std::vector<std::string> notes;
+   auto failure = in_reporting_child(n, notes, [&](auto report) {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config());
+      auto ws = db->start_write_session();
+      std::optional<psitri::storage_full> why;
+      fill(*ws, 0, 0, 200, why, report);
+   });
+   REQUIRE(failure == "");
+   REQUIRE(n == 200);
+   wait_for_store_lock(dir.path);
+   failure = in_child([&] {
+      const int64_t low = int64_t(96) << 20;
+      auto db = database::open(dir.path, psitri::open_mode::open_existing, full_config(low));
+      const auto u = db->usage();
+      check(u.size_bytes > uint64_t(low) && u.limit_bytes == uint64_t(low),
+            "usage() reports size " + std::to_string(u.size_bytes) + " limit " +
+                std::to_string(u.limit_bytes));
+      check(damaged_in(*db, 0, 0, n) == 0, "committed values are missing or damaged");
+      {
+         auto ws = db->start_write_session();
+         std::optional<psitri::storage_full> why;
+         // what the open found free is the reserve at most, and no session has a segment
+         // yet: ordinary writes are refused at once
+         const uint32_t more = fill(*ws, 0, n, 400, why);
+         check(more == n, std::to_string(more - n) + " values went into a store over its limit");
+         check(why.has_value() && why->which == psitri::storage_full::bound::configured_size &&
+                   why->limit_bytes == uint64_t(low),
+               "writing past a lowered limit was not refused with it (" +
+                   std::to_string(more - n) + " more values fitted)");
+         // (it may add its reserve of four segments on top of the size it was opened
+         // with: there is no room for one under a limit the store is already over)
+         check(db->usage().size_bytes <= u.size_bytes + 4 * uint64_t(sal::segment_size),
+               "the store grew by more than its reserve past where it was opened");
+         for (uint32_t i = 0; i < n; ++i)
+         {
+            auto tx = ws->start_transaction(0);
+            check(tx.remove(big_key(i)) == 0, "a committed key cannot be removed");
+            tx.commit();
+         }
+      }
+      audit_clean(*db, "under a lowered limit");
+   });
+   REQUIRE(failure == "");
+   // and read-only, with the same low limit
+   wait_for_store_lock(dir.path);
+   failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::read_only, full_config(int64_t(96) << 20));
+      auto rs = db->start_read_session();
+      auto c  = rs->create_cursor(0);
+      (void)c.seek_begin();
+   });
+   REQUIRE(failure == "");
+}
+
+// The disk as the limit. The filesystem's free space is read each time the store is about
+// to grow; the test seam stands in for the filesystem (a real small filesystem cannot be
+// made without privileges). With less than min_free_disk_space free the store stops
+// growing; when space appears, it grows again, in the same open.
+TEST_CASE("large engine: a full disk refuses writes by the margin, and growth resumes when "
+          "space appears",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto cfg                = full_config(int64_t(4) << 30);
+      cfg.min_free_disk_space = int64_t(256) << 20;
+      auto  db    = database::open(dir.path, psitri::open_mode::create_or_open, cfg);
+      auto& alloc = db->underlying_allocator();
+      std::optional<psitri::storage_full> why;
+      {
+         auto     ws = db->start_write_session();
+         uint32_t n  = fill(*ws, 0, 0, 40, why);
+         check(n == 40 && !why, "an empty store refused a write");
+         // the disk now has 280 MiB free: less than a segment above the margin
+         alloc.testing_set_free_disk_space(int64_t(280) << 20);
+         const uint64_t size_then = db->usage().size_bytes;
+         n                        = fill(*ws, 0, n, 4000, why);
+         check(why.has_value(), "the store kept growing on a full disk");
+         note(describe(*why));
+         check(why->which == psitri::storage_full::bound::disk_space, "the bound is not the disk");
+         check(why->disk_free_bytes == uint64_t(280) << 20 &&
+                   why->disk_margin_bytes == uint64_t(256) << 20 && why->os_error == 0,
+               "the numbers of the refusal are not the disk's");
+         check(std::string(why->what()).find("min_free_disk_space") != std::string::npos,
+               "the message does not name the option");
+         const auto u = db->usage();
+         check(u.bound == psitri::storage_full::bound::disk_space && u.cannot_grow &&
+                   u.disk_free_bytes == uint64_t(280) << 20,
+               "usage() does not report the disk as the bound in force");
+         check(u.limit_bytes == u.size_bytes + (uint64_t(280 - 256) << 20),
+               "the limit in force is not size + free - margin");
+         // Ordinary writes got nothing from the disk; the reserve of four segments may
+         // come out of the margin (the seam's free space does not shrink when it does).
+         check(u.size_bytes <= size_then + 4 * uint64_t(sal::segment_size),
+               "the store grew by " + std::to_string((u.size_bytes - size_then) >> 20) +
+                   " MiB on a disk with 24 MiB above the margin");
+         // removes work
+         for (uint32_t i = 0; i < 20; ++i)
+         {
+            auto tx = ws->start_transaction(0);
+            check(tx.remove(big_key(i)) == 0, "a committed key cannot be removed");
+            tx.commit();
+         }
+         // space appears: the same open grows again
+         alloc.testing_set_free_disk_space(-1);
+         const uint32_t end = fill_patiently(*ws, 0, n, 300, 60);
+         check(end == n + 300, "growth did not resume: " + std::to_string(end - n) + " of 300");
+         check(!db->usage().cannot_grow, "usage() still says the store cannot grow");
+         check(damaged_in(*db, 0, 20, end) == 0, "values are damaged");
+      }
+      audit_clean(*db, "after the disk was full");
+   });
+   REQUIRE(failure == "");
+}
+
+// The reservation of a segment's blocks is what reports "no space": the store asks the
+// filesystem for the blocks when it extends the file, instead of finding out at the first
+// write to a page that cannot be backed (SIGBUS, in whatever thread). Here the reservation
+// is made to fail as a full filesystem makes it fail.
+TEST_CASE("large engine: a refused block reservation is storage_full, not a fault",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto  db    = database::open(dir.path, psitri::open_mode::create_or_open,
+                                   full_config(int64_t(4) << 30));
+      auto& alloc = db->underlying_allocator();
+      std::optional<psitri::storage_full> why;
+      {
+         auto     ws = db->start_write_session();
+         uint32_t n  = fill(*ws, 0, 0, 40, why);
+         check(n == 40 && !why, "an empty store refused a write");
+         alloc.testing_fail_reservations(1u << 30, ENOSPC);
+         n = fill(*ws, 0, n, 4000, why);
+         check(why.has_value(), "the store kept growing without reservations");
+         note(describe(*why));
+         check(why->which == psitri::storage_full::bound::disk_space && why->os_error == ENOSPC,
+               "the refusal does not carry the reservation's error");
+         const auto u = db->usage();
+         check(u.cannot_grow && u.last_reservation_error == ENOSPC,
+               "usage() does not report the refused reservation");
+         check(damaged_in(*db, 0, 0, n) == 0, "committed values are missing or damaged");
+         alloc.testing_fail_reservations(0, 0);
+         const uint32_t end = fill_patiently(*ws, 0, n, 300, 60);
+         check(end == n + 300, "growth did not resume: " + std::to_string(end - n) + " of 300");
+         check(db->usage().last_reservation_error == 0, "the error was not cleared");
+      }
+      audit_clean(*db, "after refused reservations");
+   });
+   REQUIRE(failure == "");
+}
+
+// The same from the operating system itself: a file size limit (RLIMIT_FSIZE) makes the
+// reservation of a segment fail with EFBIG, on any filesystem, without privileges. (With
+// the signal's default action the process is ended by SIGXFSZ before any error is
+// returned; an embedder that sets such a limit has to ignore that signal.)
+TEST_CASE("large engine: a file size limit of the process is storage_full at the reservation",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      ::signal(SIGXFSZ, SIG_IGN);
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open,
+                               full_config(int64_t(4) << 30));
+      std::optional<psitri::storage_full> why;
+      {
+         auto     ws = db->start_write_session();
+         uint32_t n  = fill(*ws, 0, 0, 40, why);
+         check(n == 40 && !why, "an empty store refused a write");
+         struct rlimit lim;
+         check(::getrlimit(RLIMIT_FSIZE, &lim) == 0, "getrlimit failed");
+         lim.rlim_cur = rlim_t(320) << 20;  // the segment file may reach 320 MiB
+         check(::setrlimit(RLIMIT_FSIZE, &lim) == 0, "setrlimit failed");
+         n = fill(*ws, 0, n, 4000, why);
+         check(why.has_value(), "the store grew past the process's file size limit");
+         note(describe(*why));
+         check(why->which == psitri::storage_full::bound::disk_space && why->os_error == EFBIG,
+               "the refusal does not carry EFBIG");
+         check(db->usage().size_bytes <= uint64_t(320) << 20, "the file is past the limit");
+         check(damaged_in(*db, 0, 0, n) == 0, "committed values are missing or damaged");
+         for (uint32_t i = 0; i < n; i += 2)
+         {
+            auto tx = ws->start_transaction(0);
+            check(tx.remove(big_key(i)) == 0, "a committed key cannot be removed");
+            tx.commit();
+         }
+      }
+      audit_clean(*db, "under a file size limit");
+   });
+   REQUIRE(failure == "");
+}
+
+// The limit raised while the store is open: growth resumes, no reopen.
+TEST_CASE("large engine: raising max_database_size on an open store lets it grow again",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config());
+      std::optional<psitri::storage_full> why;
+      {
+         auto           ws = db->start_write_session();
+         const uint32_t n  = fill(*ws, 0, 0, 4000, why);
+         check(why.has_value(), "the store did not fill");
+         db->set_storage_limits(2 * ceiling, full_config().min_free_disk_space);
+         const uint32_t end = fill_patiently(*ws, 0, n, 300, 60);
+         check(end == n + 300, "growth did not resume: " + std::to_string(end - n) + " of 300");
+         const auto u = db->usage();
+         check(u.limit_bytes == uint64_t(2 * ceiling) && u.size_bytes > uint64_t(ceiling),
+               "usage() reports limit " + std::to_string(u.limit_bytes) + " size " +
+                   std::to_string(u.size_bytes));
+         why.reset();
+         const uint32_t last = fill(*ws, 0, end, 4000, why);
+         check(why && why->limit_bytes == uint64_t(2 * ceiling), "the raised limit does not hold");
+         check(damaged_in(*db, 0, 0, last) == 0, "values are damaged");
+      }
+      audit_clean(*db, "after the limit was raised");
+   });
+   REQUIRE(failure == "");
+}
+
+// The one place a write can be refused after it has begun: the store was promised room
+// that the filesystem then did not give (the disk filled between the check and the
+// growth). A value of many segments is the case that needs growth it cannot have ready.
+// The write is refused part-way; what it had allocated is released, and nothing leaks.
+TEST_CASE("large engine: a large value whose promised room does not materialise is refused "
+          "and leaves nothing",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto  db    = database::open(dir.path, psitri::open_mode::create_or_open,
+                                   full_config(int64_t(4) << 30));
+      auto& alloc = db->underlying_allocator();
+      std::optional<psitri::storage_full> why;
+      const std::string huge(size_t(360) << 20, 'h');
+      {
+         auto     ws = db->start_write_session();
+         uint32_t n  = fill(*ws, 0, 0, 20, why);
+         check(n == 20 && !why, "an empty store refused a write");
+         // Admitted while the limits still say the store can grow (the provider's queues
+         // are full, so it has not asked the filesystem since the failures began), then
+         // refused when the growth does not come. Whether a given attempt is refused
+         // before it starts or part-way depends on that timing; one part-way is wanted.
+         bool part_way = false;
+         for (int attempt = 0; attempt < 20 && !part_way; ++attempt)
+         {
+            alloc.testing_fail_reservations(0, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            alloc.testing_fail_reservations(1u << 30, ENOSPC);
+            auto tx      = ws->start_transaction(0);
+            bool refused = false;
+            try
+            {
+               tx.upsert("huge", huge);
+            }
+            catch (const psitri::storage_full& e)
+            {
+               refused  = true;
+               part_way = std::string(e.what()).find("cannot give a segment:") != std::string::npos;
+               describe(e);
+            }
+            check(refused, "360 MiB went into a store that could not grow");
+            tx.abort();
+         }
+         check(part_way, "no attempt was refused after it had begun");
+         check(damaged_in(*db, 0, 0, n) == 0, "committed values are missing or damaged");
+         alloc.testing_fail_reservations(0, 0);
+         {
+            auto tx = ws->start_transaction(0);
+            tx.upsert("huge", huge);
+            tx.commit();
+         }
+         auto rs = db->start_read_session();
+         auto v  = rs->create_cursor(0).get<std::string>("huge");
+         check(v && *v == huge, "the large value does not read back");
+      }
+      audit_clean(*db, "after a large value was refused part-way");
+   }, 300);
+   REQUIRE(failure == "");
+}
+
+// ── death at the limit ──────────────────────────────────────────────────────────────────
+// The process is killed while the store is at its limit: as the provider records that it
+// cannot grow, as a writer is being refused, between the reservation of a segment's blocks
+// and its mapping, as the file is about to grow, and as a write gives up on promised room.
+// The next open recovers: every acknowledged commit is there, the audit is clean (nothing
+// claimed and lost), and the store works.
+namespace
+{
+   void die_at_the_limit(const std::string& point, uint64_t at, bool reservations_fail,
+                         bool huge_value)
+   {
+      temporary_directory      dir;
+      uint32_t                 committed = 0;
+      std::vector<std::string> notes;
+      const int64_t            limit = reservations_fail || huge_value ? int64_t(4) << 30 : ceiling;
+      auto ended = in_reporting_child(committed, notes, [&](auto report) {
+         crash::install();
+         auto  db    = database::open(dir.path, psitri::open_mode::create_or_open, full_config(limit));
+         auto& alloc = db->underlying_allocator();
+         auto  ws    = db->start_write_session();
+         std::optional<psitri::storage_full> why;
+         uint32_t n = fill(*ws, 0, 0, 20, why, report);
+         crash::arm(point, at);
+         if (reservations_fail)
+            alloc.testing_fail_reservations(1u << 30, ENOSPC);
+         if (huge_value)
+         {
+            // The write must be admitted before the provider has met the failing
+            // reservation (after that it is refused before it starts): let the provider
+            // fill its queues, so that it asks for nothing until the write takes from them.
+            const std::string huge(size_t(360) << 20, 'h');
+            for (int attempt = 0; attempt < 20; ++attempt)
+            {
+               alloc.testing_fail_reservations(0, 0);
+               std::this_thread::sleep_for(std::chrono::milliseconds(50));
+               alloc.testing_fail_reservations(1u << 30, ENOSPC);
+               auto tx = ws->start_transaction(0);
+               try
+               {
+                  tx.upsert("huge", huge);
+               }
+               catch (const psitri::storage_full&)
+               {
+               }
+               tx.abort();
+            }
+         }
+         n = fill(*ws, 0, n, 4000, why, report);
+         // refused: again and again, and a remove, so that every refusal path is passed
+         for (int i = 0; i < 40; ++i)
+            fill(*ws, 0, n, 1, why);
+         try
+         {
+            auto tx = ws->start_transaction(0);
+            (void)tx.remove(big_key(0));
+            tx.commit();
+         }
+         catch (const psitri::storage_full&)
+         {
+         }
+         note("not reached");
+      });
+      INFO("crash point " << point << ", pass " << at);
+      REQUIRE(notes.empty());  // "not reached": the marker was never passed
+      REQUIRE(ended == "the child died of signal 9");
+      REQUIRE(committed >= 20);
+      wait_for_store_lock(dir.path);
+      const auto reopened = in_child([&] {
+         auto db = database::open(dir.path, psitri::open_mode::open_existing, full_config(limit));
+         check(db->recovery_performed() == sal::recovery_mode::app_crash,
+               "the open after a death ran no recovery");
+         // big_key(0) may have been removed by the life's last step; every other
+         // acknowledged commit is there
+         check(damaged_in(*db, 0, 1, committed) == 0,
+               "acknowledged values are missing or damaged after the death");
+         audit_clean(*db, "after a death at " + point);
+         auto ws = db->start_write_session();
+         for (uint32_t i = 1; i < committed; i += 2)
+         {
+            auto tx = ws->start_transaction(0);
+            check(tx.remove(big_key(i)) == 0, "a committed key cannot be removed");
+            tx.commit();
+         }
+         const uint32_t end = fill_patiently(*ws, 0, committed + 1, 20, 60);
+         check(end == committed + 21, "the recovered store takes no writes");
+      });
+      REQUIRE(reopened == "");
    }
 }  // namespace
 
-// What happens today when a store reaches max_database_size: the segment provider's thread
-// throws "maximum block number reached" and the thread wrapper aborts the process
-// (segment_thread.cpp). Under the process-death model nothing committed is lost, which
-// this test checks by reopening with a higher ceiling.
-TEST_CASE("large engine: what was committed before the store filled up is there afterwards",
-          "[large-crash][full]")
+TEST_CASE("large engine: death as the provider records that the store cannot grow",
+          "[large-crash][full][full-death]")
 {
-   temporary_directory      dir;
-   uint32_t                 committed = 0;
-   std::vector<std::string> notes;
-   const auto               ended = fill_to_ceiling(dir.path, committed, notes);
-   std::printf("store at its ceiling of 512 MiB: %u commits of 1 MiB returned, then: %s%s\n",
-               committed, ended.empty() ? "the writer returned; " : ended.c_str(),
-               notes.empty() ? "" : notes[0].c_str());
-   REQUIRE(committed > 20);
-   REQUIRE(reopen_filled(dir.path, committed, 2 * ceiling) == "");
+   die_at_the_limit("provider:growth_refused", 1, false, false);
+   die_at_the_limit("provider:growth_refused", 25, false, false);
+   die_at_the_limit("provider:growth_refused", 3, true, false);
+}
+TEST_CASE("large engine: death as a writer is refused", "[large-crash][full][full-death]")
+{
+   die_at_the_limit("segment:refused", 1, false, false);
+   die_at_the_limit("segment:refused", 2, false, false);
+   die_at_the_limit("segment:refused", 1, true, false);
+}
+TEST_CASE("large engine: death between the reservation of a segment's blocks and its use",
+          "[large-crash][full][full-death]")
+{
+   die_at_the_limit("block:space_reserved", 6, false, false);
+   die_at_the_limit("provider:growing", 4, false, false);
+   die_at_the_limit("provider:file_grown", 5, false, false);
+}
+TEST_CASE("large engine: death as a write gives up on room it was promised",
+          "[large-crash][full][full-death]")
+{
+   die_at_the_limit("segment:none_left", 1, false, true);
 }
 
-// The two defects, asserted as they are today so that these cases say exactly what
-// happens and fail when it changes (then: rewrite them to require the new behaviour).
-// A node whose database reaches max_database_size stops with SIGABRT: the writer gets no
-// exception it could handle,
-TEST_CASE("large engine: DEFECT: a writer that fills the store is aborted, with no exception",
-          "[large-crash][full]")
-{
-   temporary_directory      dir;
-   uint32_t                 committed = 0;
-   std::vector<std::string> notes;
-   const auto               ended = fill_to_ceiling(dir.path, committed, notes);
-   REQUIRE(ended == "the child died of signal 6");  // abort() in the provider thread's wrapper
-   REQUIRE(notes.empty());                          // no exception reached the writer
-}
-// and it stops the same way soon after every later open with the same ceiling, so the store
-// can be neither read for long nor made smaller until max_database_size is raised.
-TEST_CASE("large engine: DEFECT: a store that filled up aborts again when opened with the same "
-          "ceiling",
-          "[large-crash][full]")
-{
-   temporary_directory      dir;
-   uint32_t                 committed = 0;
-   std::vector<std::string> notes;
-   (void)fill_to_ceiling(dir.path, committed, notes);
-   REQUIRE(committed > 20);
-   REQUIRE(reopen_filled(dir.path, committed, ceiling) == "the child died of signal 6");
-}
 
 // ── branch-set counters at their limit ──────────────────────────────────────────────────
 // A version of a dense router shares each of its 16 ranges' branch sets with the versions

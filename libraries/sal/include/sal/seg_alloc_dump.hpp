@@ -7,6 +7,7 @@
 #include <iostream>
 #include <sal/config.hpp>
 #include <sal/numbers.hpp>
+#include <sal/storage_full.hpp>
 #include <sal/time.hpp>
 #include <sstream>  // Add include for std::ostringstream
 #include <string>
@@ -51,6 +52,10 @@ namespace sal
          uint64_t index       = 0;
          uint32_t segment_num = 0;
       };
+
+      // The store against its limits (allocator::storage()): size, the limit in force,
+      // which bound it is, free disk space, whether the store can grow.
+      storage_usage storage;
 
       // Overall stats
       uint64_t total_segments         = 0;

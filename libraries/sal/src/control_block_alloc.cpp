@@ -1,3 +1,4 @@
+#include <sal/storage_full.hpp>
 #include <ucc/hash/lehmer64.h>
 #include <sal/control_block_alloc.hpp>
 #include <sal/debug.hpp>
@@ -32,6 +33,10 @@ namespace sal
       _zone_free_list = std::make_unique<block_allocator>(dir / "free_list.bin",
                                                           detail::ptrs_per_zone / 8,
                                                           detail::max_allocated_zones, cb_mode);
+      // A zone is written whole when it is added (ensure_capacity): reserve its blocks
+      // first, so that a filesystem without room refuses the growth instead of the write.
+      _zone_allocator->reserve_blocks_on_growth(true);
+      _zone_free_list->reserve_blocks_on_growth(true);
       _zone_allocator->mlock_mapped_blocks();
       _zone_free_list->mlock_mapped_blocks();
 
@@ -91,8 +96,24 @@ namespace sal
       if (azone == detail::max_allocated_zones)
          return;
 
-      auto num_zones = _zone_allocator->reserve(req_zones, true);
-      _zone_free_list->reserve(req_zones, true);
+      // Growing reserves the blocks of both files. When the filesystem refuses, the
+      // writer that needed the control block is told the store is full; the files are
+      // as they were (a zone file that did grow is simply longer than is in use).
+      uint32_t num_zones;
+      try
+      {
+         num_zones = _zone_allocator->reserve(req_zones, true);
+         _zone_free_list->reserve(req_zones, true);
+      }
+      catch (const std::system_error& e)
+      {
+         const int err = e.code().value();
+         if (err != ENOSPC && err != EDQUOT && err != EFBIG)
+            throw;
+         throw storage_full(std::string("store full: the control-block files cannot grow: ") +
+                                e.what(),
+                            storage_full::bound::disk_space, 0, 0, 0, 0, err);
+      }
       _zone_free_list->resize(num_zones);
       _zone_allocator->resize(num_zones);
       SAL_CRASH_POINT("cb:zone_files_grown");

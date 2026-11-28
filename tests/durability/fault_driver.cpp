@@ -125,7 +125,9 @@ extern "C" int fcntl(int fd, int command, ...)
       va_end(arguments);
       return real(fd, command, arg);
    }
-   if (command == F_GETLK || command == F_SETLK || command == F_SETLKW || command == F_GETPATH)
+   // (F_PREALLOCATE: growing a block file reserves its blocks, gofractally/psitri#48)
+   if (command == F_GETLK || command == F_SETLK || command == F_SETLKW || command == F_GETPATH ||
+       command == F_PREALLOCATE)
    {
       const auto arg = va_arg(arguments, void*);
       va_end(arguments);

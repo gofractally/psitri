@@ -22,9 +22,11 @@
 #include <filesystem>
 #include <future>
 #include <map>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace
@@ -603,6 +605,41 @@ TEST_CASE("Small Engine: flush_releases gives back a version its last reader has
    db->flush_releases();
    INFO("live " << live << " used " << db->usage().used_bytes);
    REQUIRE(db->usage().used_bytes <= live + live / 8);
+}
+
+// Both engines report a full store with one type, psitri::storage_full, so that an
+// embedder catches the same thing whichever engine it runs on and can tell it from any
+// other failure by type. The Small Engine's bound is always the configured size.
+TEST_CASE("Small Engine: a full store throws psitri::storage_full, the type both engines share",
+          "[small][limit]")
+{
+   static_assert(std::is_base_of_v<psitri::storage_full, psitri::small_engine::storage_full>);
+   static_assert(std::is_same_v<psitri::storage_full, psitri::big_engine::storage_full>);
+   temporary_directory tmp;
+   const auto          cfg = small_config(psitri::sync_mode::none, 2);  // 16 MiB
+   auto db = database::open(tmp.path, psitri::open_mode::create_only, cfg);
+   auto ws = db->start_write_session();
+   auto tx = ws->start_transaction(0);
+   std::optional<psitri::storage_full> full;
+   try
+   {
+      const std::string value(100, 'v');
+      for (uint64_t i = 0; i < 2'000'000; ++i)
+      {
+         char k[32];
+         std::snprintf(k, sizeof(k), "fill/%012llu", (unsigned long long)i);
+         tx.upsert(k, value);
+      }
+   }
+   catch (const psitri::storage_full& e)  // by the shared base, not by the engine's own name
+   {
+      full = e;
+   }
+   tx.abort();
+   REQUIRE(full.has_value());
+   REQUIRE(full->which == psitri::storage_full::bound::configured_size);
+   REQUIRE(full->limit_bytes == 2ull * 8 * 1024 * 1024);
+   REQUIRE(std::string(full->what()).find("max_segments") != std::string::npos);
 }
 
 // The storage ceiling is max_segments. Reaching it in the middle of a

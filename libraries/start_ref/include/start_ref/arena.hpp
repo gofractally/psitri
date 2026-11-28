@@ -50,6 +50,7 @@
 #include <sal/block_allocator.hpp>
 #include <sal/durable_io.hpp>
 #include <sal/mapping.hpp>
+#include <sal/storage_full.hpp>
 
 #include <start_ref/config.hpp>
 #include <start_ref/crash_point.hpp>
@@ -70,9 +71,15 @@ namespace start_ref
    // The arena has reached its configured ceiling (arena_config::max_segments)
    // and no claimed segment has room. Thrown from allocation, so from any
    // write; the caller's transaction is still intact and can be aborted.
-   struct arena_full : std::runtime_error
+   // It is a sal::storage_full (psitri::storage_full), the type the Large Engine throws
+   // for the same condition: the bound is always the configured size here.
+   struct arena_full : sal::storage_full
    {
-      using std::runtime_error::runtime_error;
+      explicit arena_full(const std::string& what, uint64_t limit_bytes = 0)
+          : sal::storage_full(what, sal::storage_full::bound::configured_size, limit_bytes,
+                              limit_bytes)
+      {
+      }
    };
 
    struct arena_config
@@ -1504,7 +1511,8 @@ namespace start_ref
                           std::to_string(uint64_t(_cfg.max_segments) * segment_bytes /
                                          (1024 * 1024)) +
                           " MiB) of " + _cfg.dir.generic_string() +
-                          " are in use and none has room for this allocation");
+                          " are in use and none has room for this allocation",
+                          uint64_t(_cfg.max_segments) * segment_bytes);
       }
 
       uint32_t grow_locked_()

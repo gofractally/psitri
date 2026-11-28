@@ -62,19 +62,22 @@ namespace sal
       auto loc  = location::from_absolute_address((char*)head - _block_base_ptr);
       return {loc, head};
    }
-   inline void allocator_session::prepare_alloc(uint32_t size, msec_timestamp vage)
+   // Make the active segment one that can take `size` bytes. The only step of an
+   // allocation that can find the store full (init_active_segment throws storage_full);
+   // when it does, the session is as it was, with its old segment still active.
+   inline void allocator_session::reserve_data_space(uint32_t size)
    {
       assert(size <= fresh_allocation_capacity);
       assert(size == ucc::round_up_multiple<cacheline_size>(size));
 
       if (not _alloc_seg_ptr) [[unlikely]]
          init_active_segment();
-
-      if (not _alloc_seg_ptr->can_alloc(size)) [[unlikely]]
-      {
-         finalize_active_segment();  // final bookkeeping before getting a new segment
-         init_active_segment();      // get a new segment
-      }
+      else if (not _alloc_seg_ptr->can_alloc(size)) [[unlikely]]
+         replace_active_segment();
+   }
+   inline void allocator_session::prepare_alloc(uint32_t size, msec_timestamp vage)
+   {
+      reserve_data_space(size);
       // Update the vage_accumulator with the current allocation
       /// TODO: make the caller provide the vage value rather than force the condition on every call
       _alloc_seg_ptr->age_accumulator.add(size, *vage);
@@ -93,12 +96,17 @@ namespace sal
    template <typename T>
    [[nodiscard]] ptr_address allocator_session::alloc(uint32_t   size,
                                                       alloc_hint hint,
-                                                      auto&&... args) noexcept
+                                                      auto&&... args)
    {
       assert(size >= sizeof(T));
       assert(size % 64 == 0);
       static_assert(std::is_base_of_v<alloc_header, T>, "T must derive from alloc_header");
 
+      // Whatever can refuse for lack of room comes first: the segment the data will go
+      // into (storage_full when the store has none), then the control block (the same,
+      // when its file cannot grow). Past this point nothing is claimed that an
+      // exception could leave behind.
+      reserve_data_space(ucc::round_up_multiple<cacheline_size>(size));
       allocation palloc = _ptr_alloc.alloc(hint);
       SAL_CRASH_POINT("alloc:cb_claimed");
 
@@ -116,7 +124,7 @@ namespace sal
    template <typename T>
    [[nodiscard]] smart_ptr<T> allocator_session::smart_alloc(uint32_t   size,
                                                              alloc_hint hint,
-                                                             auto&&... args) noexcept
+                                                             auto&&... args)
    {
       return smart_ptr<T>(allocator_session_ptr(this, true),
                           alloc<T>(size, hint, std::forward<decltype(args)>(args)...));

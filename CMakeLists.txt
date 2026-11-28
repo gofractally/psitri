@@ -82,6 +82,10 @@ if(PSITRI_BUILD_EXAMPLES)
     add_subdirectory(examples/api)
 endif()
 
+if(PSITRI_IS_TOP)
+    add_subdirectory(tools)
+endif()
+
 if(BUILD_TESTS)
     add_subdirectory(tests)
 endif()

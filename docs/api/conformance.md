@@ -58,6 +58,17 @@ build/api-check/bin/start_ref-tests
 build/api-check/bin/sal_art_ref-tests
 ```
 
+The whole suite with assertions compiled in. Release and the sanitizer builds define
+`NDEBUG`, so the invariants the allocator and the engines state with `assert()` are
+checked only in this build; run it before a change to either lands:
+
+```sh
+cmake --preset asserts      # -O1, assert() on, in build/asserts; add the
+                            # -DFETCHCONTENT_SOURCE_DIR_* options your checkout needs
+cmake --build --preset asserts
+ctest --preset asserts      # two at a time, the whole suite
+```
+
 Use the compiler options from [the quickstart](quickstart.md) on macOS. Add a
 profile to the shared template tests in
 [tests/api/conformance.cpp](../../tests/api/conformance.cpp); run its native

@@ -1,0 +1,29 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "asserts",
+      "displayName": "Optimized, assertions on",
+      "description": "The whole tree at -O1 with assert() compiled in: the build in which the allocator's and the engines' invariants are checked while the test suite runs. Release and the sanitizer trees define NDEBUG.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/asserts",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O1 -g",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O1 -g",
+        "BUILD_TESTS": "ON",
+        "BUILD_TESTING": "ON"
+      }
+    }
+  ],
+  "buildPresets": [ { "name": "asserts", "configurePreset": "asserts" } ],
+  "testPresets": [
+    {
+      "name": "asserts",
+      "configurePreset": "asserts",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 2, "timeout": 3000 }
+    }
+  ]
+}

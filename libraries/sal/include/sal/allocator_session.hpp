@@ -504,10 +504,27 @@ namespace sal
       mapped_memory::segment*      _alloc_seg_ptr  = nullptr;
       mapped_memory::segment_meta* _alloc_seg_meta = nullptr;
 
-      // The rest of what a write touches at every operation, kept together with the
-      // pointers above (within 128 bytes of them): the queue of segments to sync, this
-      // session's read lock, the admission state, the destroy budget and the count of
-      // pointers to the session.
+      // RNG for cache decisions (read-cache sampling), seeded per session. Where its 32
+      // bytes lie is a measured choice, and a different one per architecture:
+      //  - Apple silicon (128-byte lines): HERE, between the pointers above, which every
+      //    operation reads, and the fields below, which every write changes. With the
+      //    fields below directly behind the pointers and the RNG after them, bulk
+      //    inserts are 1.5 to 2% slower (fair_bank `load`: 23 of 24 pairs, and 8 of 8
+      //    in two full runs; 40 bytes of padding in its place do what the RNG does, a
+      //    larger object alone does nothing, the guards make no difference).
+      //  - x86-64 (64-byte lines): after those fields. Between them it was ahead in 15
+      //    of 40 pairs of `load` and in 5 of 16 pairs of mixed writes, on a server too
+      //    busy to say more than "no gain".
+      // Why the distance matters on the one and not on the other was not established.
+      // Do not move it without measuring `load` on both.
+#if defined(__aarch64__) || defined(__arm__)
+#define SAL_SESSION_RNG_BEFORE_WRITE_STATE 1
+      lehmer64_rng _session_rng{0};  // 32 bytes; seeded by the constructor
+#endif
+
+      // The rest of what a write touches at every operation: the queue of segments to
+      // sync, this session's read lock, the admission state, the destroy budget and the
+      // count of pointers to the session.
       mapped_memory::dirty_segment_queue& _dirty_segments;
       // Reference to the session read lock from read_lock_queue
       mapped_memory::session_rlock&       _session_rlock;
@@ -537,8 +554,10 @@ namespace sal
       uint32_t _destroy_budget = UINT32_MAX;
       int      _ref_count      = 1;
 
-      // RNG for cache decisions - initialized with session number for reproducibility
-      lehmer64_rng _session_rng;  // 32 bytes..
+#ifndef SAL_SESSION_RNG_BEFORE_WRITE_STATE
+      lehmer64_rng _session_rng{0};  // (see above)
+#endif
+
 
       // ── Segment allocation stats (for profiling merge drain) ───────
       uint64_t _seg_alloc_count   = 0;  ///< Number of init_active_segment() calls.

@@ -30,6 +30,7 @@
 
 #include <ucc/hash/lehmer64.h>
 #include <sal/block_allocator.hpp>
+#include <sal/storage_full.hpp>
 #include <sal/config.hpp>             // cacheline_size
 #include <sal/control_block_alloc.hpp>  // version_t, ptr_address_seq, alloc_hint, detail::*
 #include <sal/debug.hpp>
@@ -438,8 +439,25 @@ namespace sal
          if (azone == detail::max_allocated_zones)
             return;
 
-         auto num_zones = _zone_allocator->reserve(req_zones, true);
-         _zone_free_list->reserve(req_zones, true);
+         // As for the control blocks (control_block_alloc::ensure_capacity): the zone is
+         // written whole below, so its blocks are reserved first, and a filesystem
+         // without room is the store being full, said to the writer that needed the slot.
+         _zone_allocator->reserve_blocks_on_growth(true);
+         _zone_free_list->reserve_blocks_on_growth(true);
+         uint32_t num_zones;
+         try
+         {
+            num_zones = _zone_allocator->reserve(req_zones, true);
+            _zone_free_list->reserve(req_zones, true);
+         }
+         catch (const std::system_error& e)
+         {
+            const int err = e.code().value();
+            if (err != ENOSPC && err != EDQUOT && err != EFBIG)
+               throw;
+            throw storage_full(std::string("store full: a counter file cannot grow: ") + e.what(),
+                               storage_full::bound::disk_space, 0, 0, 0, 0, err);
+         }
          _zone_free_list->resize(num_zones);
          _zone_allocator->resize(num_zones);
 

@@ -230,9 +230,9 @@ had, start it and remove data: a store at or over its limit opens read-write, an
 removes work from a reserve of four segments that ordinary writes leave alone. Raising
 the limit does not need a restart (`db->set_storage_limits`).
 
-**Where a full disk can still end the process.** Reserving blocks protects the segment
-file and the two control-block files (`ptrs/`), which are the files that grow with the
-data. It does not cover:
+**Where a full disk can still end the process.** Reserving blocks protects the files
+that grow with the data: the segment file, the control-block files (`ptrs/`) and the
+share-counter files (`iref/`). It does not cover:
 
 - A filesystem that does not reserve blocks when asked. The store then only extends its
   files, as it did before, and says so once in the log; `usage().blocks_reserved` is
@@ -243,12 +243,16 @@ data. It does not cover:
 - A process file size limit (`RLIMIT_FSIZE`): the kernel sends `SIGXFSZ`, whose
   default action ends the process, before the call returns `EFBIG`. Ignore that
   signal; the refusal then arrives as `storage_full` with `os_error == EFBIG`.
-- The small files created at open or on first use and never grown afterwards
-  (`header`, `roots`, `session_ops.bin`, `types.bin`, the shutdown record, the
-  share-counter file `iref`, and the first zone of the control-block files): they are
-  written at creation, so a disk that is already full fails the creation of a store,
-  with an exception or, where the file is mapped before it is written, `SIGBUS`.
-  Create stores with room to spare.
+- The `header` file: about 90 MiB of per-segment and per-session bookkeeping, sparse,
+  of which a store uses the pages its segment numbers and session slots reach (one
+  page per 256 to 1,024 segments, so one per 8 to 32 GiB of growth). Its blocks are
+  not reserved; the first write to one of its pages on a disk with no free block at all
+  raises `SIGBUS`.
+- The files written when a store is created (`roots`, `session_ops.bin`, the first
+  zones of the control-block and counter files) and the few bytes rewritten at each
+  open (`types.bin`, the shutdown record): creating a store on a disk that is already
+  full fails, with an exception or, where a file is mapped before it is written,
+  `SIGBUS`. Create stores with room to spare.
 - On Linux a segment that has been emptied is given back to the filesystem (a hole is
   punched) and asked for again before it is reused; that request can be refused like
   any growth, and is reported the same way. While a store cannot grow it keeps its

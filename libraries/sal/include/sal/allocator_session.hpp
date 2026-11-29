@@ -128,6 +128,33 @@ namespace sal
        * Not on the path of a lookup or of a commit.
        */
       inline void ensure_write_space(uint64_t bytes);
+      /**
+       * True when no allocation of the write in progress can be refused. That is the
+       * case when all of these hold:
+       *  - ensure_write_space(bytes) has returned for this write, so the session's
+       *    segment has `bytes` of room or the session holds promises for segments that
+       *    exist with their storage (allocator::claim_segments), and the write is one
+       *    of those it was granted control blocks and counters for
+       *    (allocator::grant_metadata);
+       *  - the write stays within `bytes` (the engine's write_path_budget is a bound);
+       *  - the store can grow and the session's segment is not one of the reserve (a
+       *    write on a store at its limit is given no benefit of the doubt);
+       *  - no test hook is installed that refuses allocations on purpose.
+       * The first two are what ensure_write_space establishes and are asserted in debug
+       * builds (debug_within_admission); the last two are tested here. An engine may
+       * change nodes in place over several allocations only when this is true, and
+       * must work on a copy otherwise.
+       */
+      bool refusal_impossible() const noexcept;
+      /// [debug] The write in progress has allocated no more than it announced, with
+      /// `more` bytes still to come.
+      bool debug_within_admission(uint64_t more) const noexcept
+      {
+         return _debug_allocated + more <= _debug_admitted;
+      }
+      /// [testing] Forget what this session was granted, so that its next write asks
+      /// again (a test that changes what the pools report does this).
+      void testing_forget_admission() noexcept;
       /// Keep at most `keep` promised segments (after an operation that asked for many
       /// and did not open them all).
       void trim_promises(uint32_t keep = 1) noexcept;
@@ -474,6 +501,12 @@ namespace sal
       // is part of the reserve, and ordinary writes do not go into it until the store
       // can grow again.
       bool     _segment_of_reserve = false;
+      // Writes this session may still start without asking the allocator for control
+      // blocks and counters, and the size of the grant they are what is left of.
+      uint32_t _meta_writes = 0;
+      uint32_t _meta_grant  = 0;
+      uint64_t _debug_admitted  = 0;  // maintained in debug builds only
+      uint64_t _debug_allocated = 0;
       uint32_t _reserve_ok         = 0;       // live reserve_use guards
       bool     _background         = false;   // the compactor's session
 

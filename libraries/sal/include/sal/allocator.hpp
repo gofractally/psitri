@@ -877,12 +877,20 @@ namespace sal
       }
       // Control blocks and share counters for one write: enough free slots, or the
       // files grown, or storage_full before the write starts.
-      void admit_metadata();
-      bool metadata_headroom() const noexcept
+      // A session asks once for many writes (grant_metadata) and counts them down
+      // itself, so that a write's own check is one comparison of a number the session
+      // owns. What is granted is set aside in _meta_reserved, in slots, for as long as
+      // the session holds the grant: the slots other sessions may be granted are those
+      // that are free AND not set aside. (A grant stays set aside in full until it is
+      // returned, though its writes use slots up meanwhile: it is counted twice then,
+      // which errs on the side of refusing.)
+      uint32_t grant_metadata(uint32_t returned);
+      void     return_metadata(uint32_t grant) noexcept
       {
-         return _ptr_alloc.free_slots() >= metadata_slots_per_write &&
-                _iref.free_slots() >= metadata_slots_per_write;
+         _meta_reserved.fetch_sub(int64_t(grant) * int64_t(metadata_slots_per_write),
+                                  std::memory_order_release);
       }
+      std::atomic<int64_t> _meta_reserved{0};
       [[noreturn]] void throw_storage_full(const char* what_needed) const;
       [[noreturn]] void throw_cannot_give(const char* what_needed) const;
 

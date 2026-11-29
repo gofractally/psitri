@@ -3377,14 +3377,31 @@ namespace sal
    // Control blocks and share counters for one write. Their files grow by zones; a zone
    // that cannot be added is no reason to refuse while the zones there are have room.
    // Refused here, before the write starts, when they have not.
-   void allocator::admit_metadata()
+   // `returned`: the size of the grant the session gives back with this call. Returns
+   // how many writes the session may start before it asks again (each is assumed to
+   // need at most metadata_slots_per_write slots of each pool), at least one.
+   uint32_t allocator::grant_metadata(uint32_t returned)
    {
-      if (_ptr_alloc.free_slots() < metadata_slots_per_write)
-         _ptr_alloc.try_add_zone();
-      if (_iref.free_slots() < metadata_slots_per_write)
-         _iref.try_add_zone();
-      if (metadata_headroom())
-         return;
+      return_metadata(returned);
+      const int64_t per_write = int64_t(metadata_slots_per_write);
+      for (int attempt = 0; attempt < 2; ++attempt)
+      {
+         for (uint32_t writes = 128; writes; writes /= 2)
+         {
+            const int64_t need  = int64_t(writes) * per_write;
+            const int64_t free  = int64_t(std::min(_ptr_alloc.free_slots(), _iref.free_slots()));
+            const int64_t taken = _meta_reserved.fetch_add(need, std::memory_order_acq_rel);
+            if (free - taken >= need)
+               return writes;
+            _meta_reserved.fetch_sub(need, std::memory_order_release);
+         }
+         // not even one write's worth: a zone more, where it is short, and once more
+         const int64_t set_aside = _meta_reserved.load(std::memory_order_acquire) + per_write;
+         if (int64_t(_ptr_alloc.free_slots()) < set_aside)
+            _ptr_alloc.try_add_zone();
+         if (int64_t(_iref.free_slots()) < set_aside)
+            _iref.try_add_zone();
+      }
       SAL_CRASH_POINT("segment:metadata_refused");
       const int  err = std::max(_ptr_alloc.growth_refused_error(), _iref.growth_refused_error());
       const auto u   = evaluate_limits();

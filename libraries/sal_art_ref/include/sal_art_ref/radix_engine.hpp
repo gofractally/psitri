@@ -616,19 +616,41 @@ namespace sal_art_ref::radix
       // (the transaction owns it alone) that is what would happen. Holding one more
       // reference on the path's root for the duration makes every step copy instead: the
       // tree the caller has stays as it was until the last step has succeeded, and a throw
-      // drops the copies. It costs a copy of the routers above the page, once per split.
+      // drops the copies. It costs a copy of the routers above the page.
+      //
+      // `copy` false makes it nothing: the steps then change the path in place, as they
+      // always did. That is only right when no step can throw for lack of room, which is
+      // what allocator_session::refusal_impossible() says (see there for what it rests
+      // on); split_in_place() below is the one place that decides.
       struct on_a_copy
       {
          sal::allocator_session* ses;
          ptr_address             root;
-         on_a_copy(const sal::allocator_session_ptr& s, ptr_address r) : ses(s.get()), root(r)
+         on_a_copy(const sal::allocator_session_ptr& s, ptr_address r, bool copy = true)
+             : ses(s.get()), root(copy ? r : sal::null_ptr_address)
          {
-            ses->retain(root);
+            if (root != sal::null_ptr_address)
+               ses->retain(root);
          }
          on_a_copy(const on_a_copy&)            = delete;
          on_a_copy& operator=(const on_a_copy&) = delete;
-         ~on_a_copy() { ses->release(root); }
+         ~on_a_copy()
+         {
+            if (root != sal::null_ptr_address)
+               ses->release(root);
+         }
       };
+      // Whether a page split may change the path in place. It may when the write it is
+      // part of cannot be refused; then the split's allocations (two pages, a router or
+      // two) are covered by what the write was admitted with, which debug builds check.
+      bool split_in_place() const noexcept
+      {
+         if (!_ses->refusal_impossible())
+            return false;
+         assert(_ses->debug_within_admission(4 * uint64_t(leaf_page::page_bytes()) + 64 * 1024) &&
+                "a split in place needs the room its write was admitted with");
+         return true;
+      }
 
       // Release a node this descent built that already holds `held`, which is still the
       // caller's: the node gives up a reference to `held` as it dies, so one is taken for
@@ -3174,7 +3196,7 @@ namespace sal_art_ref::radix
          // Two steps along the path: (a) P's slot → L, (b) the new divider → R. Both are
          // done on a copy of the path (on_a_copy), so that a throw in (b) cannot leave the
          // caller's tree with the left half in the slot and the right half nowhere.
-         on_a_copy keep(_ses, cur);
+         on_a_copy keep(_ses, cur, !split_in_place());
          // (a) swap P's slot → L. The router that stores it owns it from the moment it is
          // returned (page_router_mut).
          ptr_address c2 = page_path_mut<upsert_mode{}>(
@@ -3296,7 +3318,7 @@ namespace sal_art_ref::radix
          }
          // Up to two steps along the path, on a copy of it (on_a_copy): a throw in the
          // second must not leave the first done in the caller's tree.
-         on_a_copy   keep(_ses, cur);
+         on_a_copy   keep(_ses, cur, !split_in_place());
          ptr_address c2 = cur;
          if (where != side::above)  // the key's page takes the old page's slot
          {

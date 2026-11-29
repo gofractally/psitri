@@ -3962,6 +3962,7 @@ namespace
          {
             alloc.testing_fail_zone_growth(1u << 30, ENOSPC);
             alloc.testing_withhold_control_blocks(uint64_t(1) << 40);
+            ws->allocator_session_for_testing().testing_forget_admission();
          }
          n = fill(*ws, 0, n, kind == at_large_value ? 40 : 4000, why, report);
          // refused: again and again, and a remove, so that every refusal path is passed
@@ -4241,6 +4242,7 @@ TEST_CASE("large engine: upsert_subtree, create_subtree and remove_range_counted
       // no control block to be had and no zone: every write is refused at its start
       alloc.testing_fail_zone_growth(1u << 30, ENOSPC);
       alloc.testing_withhold_control_blocks(uint64_t(1) << 40);
+      ws->allocator_session_for_testing().testing_forget_admission();
       auto refused = [&](const char* what, auto&& write) {
          auto tx   = ws->start_transaction(3);
          bool full = false;
@@ -4303,10 +4305,12 @@ TEST_CASE("large engine: upsert_subtree, create_subtree and remove_range_counted
       {
          // commit with a subtree handle open writes the handle back: that is a write
          alloc.testing_withhold_control_blocks(0);
+         ws->allocator_session_for_testing().testing_forget_admission();
          auto  tx  = ws->start_transaction(3);
          auto& sub = tx.open_subtree("sub/kept");
          sub.upsert("more", "value");
          alloc.testing_withhold_control_blocks(uint64_t(1) << 40);
+         ws->allocator_session_for_testing().testing_forget_admission();
          bool full = false;
          try
          {
@@ -4323,6 +4327,7 @@ TEST_CASE("large engine: upsert_subtree, create_subtree and remove_range_counted
                                      " objects behind");
       // room again: the same calls work
       alloc.testing_withhold_control_blocks(0);
+      ws->allocator_session_for_testing().testing_forget_admission();
       alloc.testing_fail_zone_growth(0, 0);
       {
          auto tx = ws->start_transaction(3);
@@ -4356,9 +4361,11 @@ TEST_CASE("large engine: a control-block zone the disk has no room for does not 
       const uint64_t zone = sal::detail::ptrs_per_zone;
       std::optional<psitri::storage_full> why;
       alloc.testing_withhold_control_blocks(zone - 4 * sal::allocator::metadata_slots_per_write);
+      ws->allocator_session_for_testing().testing_forget_admission();
       check(fill(*ws, 0, 0, 20, why) == 20 && !why, "refused with control blocks free");
       // and below it, with no zone to be had: refused before the write starts
       alloc.testing_withhold_control_blocks(zone - 100);
+      ws->allocator_session_for_testing().testing_forget_admission();
       check(fill(*ws, 0, 20, 1, why) == 20 && why, "admitted without control blocks");
       check(why->which == psitri::storage_full::bound::disk_space && why->os_error == ENOSPC,
             "the refusal does not carry the zone's error");
@@ -4366,6 +4373,7 @@ TEST_CASE("large engine: a control-block zone the disk has no room for does not 
       alloc.testing_fail_zone_growth(0, 0);
       check(fill(*ws, 0, 20, 20, why) == 40 && !why, "refused although a zone could be added");
       alloc.testing_withhold_control_blocks(0);
+      ws->allocator_session_for_testing().testing_forget_admission();
       check(damaged_in(*db, 0, 0, 40) == 0, "values are damaged");
       ws.reset();
       audit_clean(*db, "after a refused zone");

@@ -40,6 +40,8 @@ namespace sal
       SAL_CRASH_POINT("session:destroy_begin");
       _sega.return_claims(_seg_promises);
       _seg_promises = 0;
+      _sega.return_metadata(_meta_grant);
+      _meta_grant = _meta_writes = 0;
       finalize_active_segment();
       SAL_CRASH_POINT("session:destroy_finalized");
       // The queue belongs to the session NUMBER, in mapped state. Left
@@ -109,6 +111,21 @@ namespace sal
       _alloc_seg_num = new_num;
    }
 
+   bool allocator_session::refusal_impossible() const noexcept
+   {
+#ifdef SAL_CRASH_POINTS
+      if (::sal::testing::alloc_fault_hook.load(std::memory_order_relaxed))
+         return false;
+#endif
+      return !_segment_of_reserve && !_sega._grow_refused.load(std::memory_order_relaxed);
+   }
+
+   void allocator_session::testing_forget_admission() noexcept
+   {
+      _sega.return_metadata(_meta_grant);
+      _meta_grant = _meta_writes = 0;
+   }
+
    void allocator_session::trim_promises(uint32_t keep) noexcept
    {
       if (_seg_promises > keep)
@@ -122,8 +139,14 @@ namespace sal
    // has touched anything, outside its read lock; whatever is refused is refused here.
    void allocator_session::claim_write_space(uint64_t bytes)
    {
-      if (!_sega.metadata_headroom())
-         _sega.admit_metadata();  // control blocks, share counters: or storage_full
+      if (!_meta_writes)
+      {
+         // control blocks and share counters for the next writes: or storage_full
+         const uint32_t returned = _meta_grant;
+         _meta_grant             = 0;
+         _meta_grant             = _sega.grant_metadata(returned);
+         _meta_writes            = _meta_grant;
+      }
 
       const uint32_t want    = segments_for(bytes);
       const bool     freeing = _reserve_ok != 0;

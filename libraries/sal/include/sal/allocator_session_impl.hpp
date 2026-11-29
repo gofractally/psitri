@@ -64,10 +64,20 @@ namespace sal
    }
    inline void allocator_session::ensure_write_space(uint64_t bytes)
    {
-      if (_alloc_seg_ptr && !_segment_of_reserve && current_allocation_capacity() >= bytes &&
-          _sega.metadata_headroom()) [[likely]]
+#ifndef NDEBUG
+      _debug_admitted  = bytes;  // (what refusal_impossible() is asserted against)
+      _debug_allocated = 0;
+#endif
+      // The common case: the session's segment has the room, and the session still has
+      // writes left of those it was granted control blocks and counters for.
+      if (_alloc_seg_ptr && !_segment_of_reserve && _meta_writes &&
+          current_allocation_capacity() >= bytes) [[likely]]
+      {
+         --_meta_writes;
          return;
+      }
       claim_write_space(bytes);
+      --_meta_writes;
    }
 
    // Make the active segment one that can take `size` bytes. The only step of an
@@ -78,6 +88,9 @@ namespace sal
       assert(size <= fresh_allocation_capacity);
       assert(size == ucc::round_up_multiple<cacheline_size>(size));
 
+#ifndef NDEBUG
+      _debug_allocated += size;
+#endif
 #ifdef SAL_CRASH_POINTS
       // [testing] every allocation inside a write is a place where the store can be
       // found full; the hook throws there to show what the write leaves behind.

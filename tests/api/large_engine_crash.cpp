@@ -1858,8 +1858,16 @@ TEST_CASE("large engine: death at every crash point", "[large-crash][points]")
        {"segment:metadata_refused", "no control block left and no zone to be had: the "
                                     "[full] case dies here"},
    };
-   // Passed only when two threads race; died at when the race happens to come up.
-   static const std::set<std::string> rare = {"segment:unallocated"};
+   // Markers a life cannot be sent to die at with certainty: passed only when something
+   // else has happened first, and died at when that happens to come up.
+   //  - segment:unallocated: passed only when two threads race.
+   //  - recover:unreachable_cb_reset: passed in a recovery only when the death before it
+   //    left control blocks that no root reaches (it came in the middle of a write).
+   //    Whether that is so when this marker's turn comes depends on where the lives
+   //    before it died, and that on timing: in an optimized build it comes up in most
+   //    campaigns, in an assert-enabled one (and on a busy machine) in fewer than half.
+   static const std::set<std::string> rare = {"segment:unallocated",
+                                              "recover:unreachable_cb_reset"};
    if (only.empty() && rounds >= 3)
    {
       for (auto& name : not_died)

@@ -11,7 +11,7 @@
 int main()
 {
    namespace fs = std::filesystem;
-   auto dir     = fs::temp_directory_path() / "st_oracle";
+   auto dir     = fs::temp_directory_path() / "rcart_st_oracle";
    fs::remove_all(dir);
    rcart::engine                  e(dir);
    rcart::tree                    t(e);

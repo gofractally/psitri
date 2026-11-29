@@ -379,18 +379,20 @@ namespace sal_art_ref::radix
          if (_bucket_mode)
          {
             check_key_contract(key.size());  // bkt_insert recurses — enforce at the entry
-            _ses->ensure_write_space(write_path_budget + val.size());
-            auto lock = _ses->lock();
-            // The root stays owned while the insert runs: an insert that throws leaves it
-            // where it was. (bkt_insert works on the address and returns the root to keep,
-            // which is the same node unless it had to be replaced.)
-            const ptr_address before = _root.address();
-            const ptr_address after  = bkt_insert(before, as_bytes(key), 0, as_bytes(val));
-            if (after != before)
-            {
-               (void)_root.take();  // bkt_insert released or re-homed the old root itself
-               _root = sal::smart_ptr<sal::alloc_header>(_ses, after);
-            }
+            write_outside_mutate_root([&] {
+               admit(write_path_budget + val.size());
+               auto lock = _ses->lock();
+               // The root stays owned while the insert runs: an insert that throws leaves
+               // it where it was. (bkt_insert works on the address and returns the root to
+               // keep, which is the same node unless it had to be replaced.)
+               const ptr_address before = _root.address();
+               const ptr_address after  = bkt_insert(before, as_bytes(key), 0, as_bytes(val));
+               if (after != before)
+               {
+                  (void)_root.take();  // bkt_insert released or re-homed the old root itself
+                  _root = sal::smart_ptr<sal::alloc_header>(_ses, after);
+               }
+            });
             return _old_value_size;
          }
          mutate_root(_root,
@@ -481,15 +483,9 @@ namespace sal_art_ref::radix
       };
       subtree create_subtree()
       {
-         try
-         {
-            _ses->ensure_write_space(write_path_budget);
-         }
-         catch (...)
-         {
-            (void)_ses->take_refused_before_write();  // (no mutate_root here to take it)
-            throw;
-         }
+         // (An empty root and nothing else: refused, or ended by an error at its one
+         // allocation, it has changed no tree.)
+         _ses->ensure_write_space(write_path_budget);
          return subtree(this, _page_mode ? make_page() : make_node<setlist_u8>(bytes{}));
       }
 
@@ -521,6 +517,7 @@ namespace sal_art_ref::radix
       {
          auto        old = std::move(root);  // own the pre-image; `root` is empty during the op
          ptr_address nr;
+         _descending = false;
          try
          {
             nr = op(old.address());
@@ -528,23 +525,13 @@ namespace sal_art_ref::radix
          catch (const sal::storage_full&)
          {
             root = std::move(old);  // restore on exception (psitri's guard)
-            // Refused before the descent began (the room a write needs is asked for
-            // first): nothing was touched. Refused INSIDE the descent, which the asking
-            // is there to rule out: the descent may have changed nodes this writer owns
-            // in place before the refusal, so what the root now reaches may be neither the
-            // tree before the write nor the one after. That must never be published: the
-            // writer's transactions are marked and can only be aborted (failed_inside()).
-            // (The session knows which it was: ensure_write_space marks its refusals.)
-            if (!_ses->take_refused_before_write())
-            {
-               ++_failed_inside;
-               _ses->get_allocator().note_refusal_inside_write();
-            }
+            failed_write(true);
             throw;
          }
          catch (...)
          {
             root = std::move(old);
+            failed_write(false);
             throw;
          }
          SAL_CRASH_POINT("mutate:descended");
@@ -593,8 +580,78 @@ namespace sal_art_ref::radix
       static_assert(write_path_budget >=
                     2 * (key_val_node::max_key_len + 1) * (sizeof(full_radix_node) + 64) +
                         key_val_node::max_key_len + 1024 * 1024);
-      /// How many writes of this writer were refused after their descent had begun.
+      /// How many writes of this writer failed after their descent had begun.
       uint64_t failed_inside() const noexcept { return _failed_inside; }
+      /// Whether the last of them was refused for lack of room (and not ended by some
+      /// other error).
+      bool failed_inside_for_room() const noexcept { return _failed_inside_for_room; }
+
+      // ── a write that fails ───────────────────────────────────────────────────────────────
+      // BEFORE its descent began (a key or value that is not accepted; no room, which is
+      // asked for first: admit()): nothing was touched, and the caller goes on with the
+      // tree it had.
+      // AFTER it began, with ANY exception: the descent may have changed nodes this
+      // writer owns in place (a page split stores the left half in the page's slot and
+      // then adds a divider for the right half; a retried insert follows a split that is
+      // complete), so what the root now reaches may be neither the tree before the write
+      // nor the one after. Restoring the root does not undo that. Such a tree must never
+      // be published: the writer's transactions are marked and can only be aborted
+      // (failed_inside(), transaction::must_abort()). No kind of exception is exempt: a
+      // refusal for lack of room is what admission rules out, and std::bad_alloc, an I/O
+      // error while the store grows or an error the engine raises itself arrive at the
+      // same places.
+      //
+      // _descending says which it was: false from the start of each write (mutate_root,
+      // and each step of an op that makes several), true once admit() has returned.
+      void admit(uint64_t bytes)
+      {
+         _descending = false;
+         _ses->ensure_write_space(bytes);
+         _descending = true;
+      }
+      void failed_write(bool for_room) noexcept
+      {
+         if (!_descending)
+            return;
+         _descending             = false;
+         _failed_inside_for_room = for_room;
+         ++_failed_inside;
+         _ses->get_allocator().note_refusal_inside_write();
+      }
+      // What a transaction (or a detached tree) says when it is asked to publish after
+      // a write through it failed inside: storage_full when that write was refused for
+      // lack of room, so that a caller who waits for space on storage_full does; a
+      // std::runtime_error when it was ended by anything else.
+      [[noreturn]] void throw_failed_inside(const char* consequence) const
+      {
+         if (_failed_inside_for_room)
+            throw sal::storage_full(
+                std::string("sal_art_ref: a write was refused for lack of room after it had "
+                            "begun; ") + consequence,
+                sal::storage_full::bound::disk_space);
+         throw std::runtime_error(std::string("sal_art_ref: a write was ended by an error after "
+                                              "it had begun; ") + consequence);
+      }
+      // The layouts whose writes do not go through mutate_root (buckets).
+      template <class Write>
+      void write_outside_mutate_root(Write&& write)
+      {
+         _descending = false;
+         try
+         {
+            write();
+         }
+         catch (const sal::storage_full&)
+         {
+            failed_write(true);
+            throw;
+         }
+         catch (...)
+         {
+            failed_write(false);
+            throw;
+         }
+      }
 
       // ── what a descent owns while it can still throw ─────────────────────────────────────
       // A node a descent has made (a clone, a new page, a new router) and not yet stored in a
@@ -624,10 +681,12 @@ namespace sal_art_ref::radix
       // tree the caller has stays as it was until the last step has succeeded, and a throw
       // drops the copies. It costs a copy of the routers above the page.
       //
-      // `copy` false makes it nothing: the steps then change the path in place, as they
-      // always did. That is only right when no step can throw for lack of room, which is
-      // what allocator_session::refusal_impossible() says (see there for what it rests
-      // on); split_in_place() below is the one place that decides.
+      // `copy` false makes it nothing: the steps then change the path in place. That is
+      // only done when no step can be refused for lack of room, which is what
+      // allocator_session::refusal_impossible() says (see there for what it rests on);
+      // split_in_place() below is the one place that decides. A step can still throw
+      // something else, and a split in place is then left half done: failed_write()
+      // marks the transaction for that.
       struct on_a_copy
       {
          sal::allocator_session* ses;
@@ -653,8 +712,10 @@ namespace sal_art_ref::radix
       {
          if (!_ses->refusal_impossible())
             return false;
-         assert(_ses->debug_within_admission(4 * uint64_t(leaf_page::page_bytes()) + 64 * 1024) &&
+#ifdef SAL_TRACK_ADMISSION
+         assert(_ses->within_admission(4 * uint64_t(leaf_page::page_bytes()) + 64 * 1024) &&
                 "a split in place needs the room its write was admitted with");
+#endif
          return true;
       }
 
@@ -682,7 +743,7 @@ namespace sal_art_ref::radix
          if (val.size() > (_page_mode ? large_value_detail::max_value_size : 65535)) [[unlikely]]
             throw std::invalid_argument("heart: value exceeds this layout's maximum value size");
          check_key_contract(kb.size());
-         _ses->ensure_write_space(write_path_budget + val.size());  // before the read lock
+         admit(write_path_budget + val.size());  // before the read lock
          auto lock       = _ses->lock();
          _old_value_size = -1;
          if (_page_mode)  // radix-indexed leaf pages (the default data layout)
@@ -836,10 +897,14 @@ namespace sal_art_ref::radix
          if (_bucket_mode)
          {
             check_key_contract(key.size());
-            auto freeing = _ses->use_reserve();
-            _ses->ensure_write_space(write_path_budget);
-            auto lock = _ses->lock();
-            return bkt_remove(as_bytes(key));
+            bool removed = false;
+            write_outside_mutate_root([&] {
+               auto freeing = _ses->use_reserve();
+               admit(write_path_budget);
+               auto lock = _ses->lock();
+               removed   = bkt_remove(as_bytes(key));
+            });
+            return removed;
          }
          bool removed = false;
          mutate_root(_root, [&](ptr_address pre) { return remove_step(pre, as_bytes(key), removed); });
@@ -856,7 +921,7 @@ namespace sal_art_ref::radix
          // A remove copies the path to its key before the old path is freed. On a store
          // that cannot grow it may take that room from the reserve ordinary writes leave.
          auto freeing = _ses->use_reserve();
-         _ses->ensure_write_space(write_path_budget);  // before the read lock
+         admit(write_path_budget);  // before the read lock
          auto lock = _ses->lock();
          _removed  = false;
          _emptied  = false;
@@ -924,7 +989,8 @@ namespace sal_art_ref::radix
                {
                   // (the store has no room for the next remove's path copy.) The root
                   // built so far is this loop's and nobody else's; mutate_root puts the
-                  // pre-image back.
+                  // pre-image back, which the removes made so far have not touched: a
+                  // remove refused before it began leaves the transaction usable.
                   if (cur != pre)
                      _ses->release(cur);
                   throw;
@@ -960,7 +1026,8 @@ namespace sal_art_ref::radix
             ~subtree_kind() { kind = inline_value::vt_bytes; }
          } as_subtree{_ins_value_type};
          uint32_t raw = *sub;
-         // refused before it starts (no room): nothing has been taken yet
+         // refused before it starts (no room): nothing has been taken yet. (Not admit():
+         // the descent begins in upsert_step, after the key has been checked.)
          _ses->ensure_write_space(write_path_budget + sizeof(raw));
          _value_adopted = false;
          const bool has_root = sub != sal::null_ptr_address;  // (an empty subtree has none)
@@ -2368,21 +2435,41 @@ namespace sal_art_ref::radix
              idx >= 0 && pg->record(uint32_t(idx))->value_type == inline_value::vt_extern;
          if (old_ext || slen + pay0 > leaf_page::max_inline_entry)
          {
-            if (slen <= leaf_page::max_suffix_len && !old_full_key)
-            {
-               // VALUE-ONLY external (psitri's value_node model): the full post-cpfx suffix
-               // stays in the page record; only the VALUE moves out, with an EMPTY key. No key duplication; exact-match stays in-page.
-               ins.ext   = large_value_detail::allocate(*_ses, bytes{}, val, _ins_value_type);
-               ins.vtype = inline_value::vt_extern_val;
-            }
-            else
-            {
-               // Rare long-suffix (> 255 B post-cpfx, can't fit the u8 in-page suffix): keep the
-               // legacy FULL key + value in the external node, page holds only a fragment.
-               ins.ext   = large_value_detail::allocate(*_ses, kb, val, _ins_value_type);
-               ins.vtype = inline_value::vt_extern;
-            }
+            // VALUE-ONLY external (psitri's value_node model): the full post-cpfx suffix
+            // stays in the page record; only the VALUE moves out, with an EMPTY key. No
+            // key duplication; exact-match stays in-page. The rare long suffix (> 255 B
+            // post-cpfx, which does not fit the u8 in-page suffix) keeps the FULL key
+            // and the value in the external node, and the page holds only a fragment.
+            const bool value_only = slen <= leaf_page::max_suffix_len && !old_full_key;
+            ins.vtype = value_only ? inline_value::vt_extern_val : inline_value::vt_extern;
             ins.value = {};
+            // The record is built ONCE per write, and only for the page that takes it. A
+            // write announces one copy of its value (ensure_write_space), so whether this
+            // page has room for the entry is settled before the value is copied: a page
+            // that has not is split, and the pass that follows asks again. The question
+            // is asked for any address the record may get (the record does not exist
+            // yet); what it answers holds for the address it does get.
+            const bool fits =
+                idx >= 0 ? pg->can_apply(leaf_page::update_op{.index = uint16_t(idx),
+                                                              .value = {},
+                                                              .vtype = ins.vtype,
+                                                              .ext   = sal::null_ptr_address},
+                                         true) == leaf_page::can_apply_mode::modify ||
+                               pg->rebuilt_fits(leaf_page::update_op{.index = uint16_t(idx),
+                                                                     .value = {},
+                                                                     .vtype = ins.vtype,
+                                                                     .ext = sal::null_ptr_address})
+                         : pg->can_apply(ins, true) == leaf_page::can_apply_mode::modify ||
+                               pg->rebuilt_fits(ins);
+            if (!fits)
+            {
+               // (as at the end of this function, for an entry that needs no record)
+               _page_split = page;
+               _page_edge  = idx < 0 && (pg->num_keys() == 0 || ncp < cp.size());
+               return page;
+            }
+            ins.ext = large_value_detail::allocate(*_ses, value_only ? bytes{} : kb, val,
+                                                   _ins_value_type);
          }
          // Keep the completed external graph owned until a page adopts it.
          sal::smart_ptr<sal::alloc_header> pending;
@@ -2391,15 +2478,13 @@ namespace sal_art_ref::radix
             pending = sal::smart_ptr<sal::alloc_header>(_ses, ins.ext);
             SAL_CRASH_POINT("page:external_built");
          }
-         // An external record built for a typed value that no page adopts (the page was
-         // full: the caller splits and retries with a new record) must die without firing
-         // the type's release hook: the value was never stored, and the reference it would
-         // have carried is still the caller's until an upsert succeeds.
+         // An external record built for a typed value that no page adopts (a later
+         // allocation of this write threw) must die without firing the type's release
+         // hook: the value was never stored, and the reference it would have carried is
+         // still the caller's until an upsert succeeds.
          // The same holds for a record built for a subtree (a subtree at a key whose suffix
          // does not fit a page record): destroying it as a subtree record would release the
-         // subtree's root, which is still the caller's (attach_subtree_step holds it) and
-         // which the retry stores again. The root would be one reference short, or already
-         // destroyed, when the retried record is published.
+         // subtree's root, which is still the caller's (attach_subtree_step holds it).
          struct unadopted_owner
          {
             radix_tree*                        tree;
@@ -2417,6 +2502,13 @@ namespace sal_art_ref::radix
                      (_ins_value_type == inline_value::vt_typed ||
                       _ins_value_type == inline_value::vt_subtree) &&
                          ins.ext != sal::null_ptr_address};
+         // A page that was found to have room for an entry with a record has it: past
+         // this point such an entry is never sent back to be split.
+         const auto must_fit = [&] {
+            if (ins.ext != sal::null_ptr_address) [[unlikely]]
+               throw std::logic_error("sal_art_ref: a page found to have room for an external "
+                                      "record has none");
+         };
          if (idx >= 0)  // UPDATE — capture the displaced record's identity first
          {
             const inline_value* old       = pg->record(uint32_t(idx));
@@ -2474,6 +2566,7 @@ namespace sal_art_ref::radix
                retain_page_children(pg, idx);
                return np;
             }
+            must_fit();
             _page_split = page;
             _page_edge  = false;
             return page;
@@ -2509,6 +2602,7 @@ namespace sal_art_ref::radix
          // help it in: every half keeps the prefix. It gets a page of its own instead (see
          // page_edge_split). So does a key for an empty page whose old prefix and divider
          // leave it no room.
+         must_fit();
          _page_split = page;
          _page_edge  = pg->num_keys() == 0 || ncp < cp.size();
          return page;
@@ -3389,11 +3483,10 @@ namespace sal_art_ref::radix
             // records can shed them one at a time, and holds a few hundred at most.
             if (pass >= 512)
             {
-               // Every completed pass was a split (a content no-op), so the working generation
-               // is a CONSISTENT tree holding all pre-existing keys; release it if we own it
-               // and throw — mutate_root restores the pre-image root. (The old abort here also
-               // printed *_page_split, which is always null at the loop head — split_and_attach
-               // consumes the stash — so that diagnostic was itself dead.)
+               // Every completed pass was a split, which changes no content: the working
+               // generation holds every key the tree had. It goes with this loop; the
+               // throw leaves a write that had begun, so the transaction is marked
+               // (failed_write) and can only be aborted.
                throw std::runtime_error("heart: page split did not converge after 512 passes (key " +
                                         std::to_string(kb.size()) + " bytes)");
             }
@@ -5499,10 +5592,10 @@ namespace sal_art_ref::radix
             return *_extra.back().second;
          }
 
-         /// True when a write made through this transaction's session since it began was
-         /// refused part-way (see radix_tree::mutate_root): the transaction may hold a
-         /// tree that is neither the one before that write nor the one after, and can
-         /// only be aborted.
+         /// True when a write made through this transaction's session since it began
+         /// failed part-way, with whatever exception (see radix_tree::failed_write): the
+         /// transaction may hold a tree that is neither the one before that write nor
+         /// the one after, and can only be aborted.
          bool must_abort() const noexcept { return _open && _t->failed_inside() != _failed_at_start; }
          void commit()
          {
@@ -5510,10 +5603,8 @@ namespace sal_art_ref::radix
             if (must_abort())
             {
                abort();
-               throw sal::storage_full(
-                   "sal_art_ref: a write of this transaction was refused for lack of room after "
-                   "it had begun; the transaction has been aborted and nothing of it is published",
-                   sal::storage_full::bound::disk_space);
+               _t->throw_failed_inside("the transaction has been aborted and nothing of it is "
+                                       "published");
             }
             // Flush every root bottom-up first: a flush can throw (a subtree that cannot be
             // written back, an allocation). Only when every root's final tree exists is any
@@ -5686,10 +5777,7 @@ namespace sal_art_ref::radix
             if (_t && _t->failed_inside() != _failed_at_start)
             {
                _wt = tree{};
-               throw sal::storage_full(
-                   "sal_art_ref: a write to this detached tree was refused for lack of room "
-                   "after it had begun; the tree has been dropped",
-                   sal::storage_full::bound::disk_space);
+               _t->throw_failed_inside("the detached tree has been dropped");
             }
             return std::move(_wt);
          }
@@ -7703,9 +7791,12 @@ namespace sal_art_ref::radix
       // at upsert/upsert_subtree, read at make_leaf/make_value_into), so the insert descent never
       // threads it. vt_bytes for a normal upsert, vt_subtree for upsert_subtree.
       std::string                     _read_buffer;
-      // How many writes of this writer were refused after they had been given their room
-      // (ensure_write_space had returned). See mutate_root.
+      // How many writes of this writer failed after their descent had begun, whether the
+      // last of them was refused for lack of room, and whether the write in progress
+      // has begun its descent. See failed_write().
       uint64_t                        _failed_inside = 0;
+      bool                            _failed_inside_for_room = false;
+      bool                            _descending             = false;
       uint8_t                         _ins_value_type = inline_value::vt_bytes;
       // Set when a record or page that carries the value being inserted has been built
       // (it owns the value's references from then on, and gives them up if it dies).
@@ -7841,10 +7932,12 @@ namespace sal_art_ref::radix
       }
       uint64_t get_total_allocated_objects() const { return _t->get_total_allocated_objects(); }
       uint64_t get_pending_release_count() const { return _t->get_pending_release_count(); }
-      // [testing] this session's allocator session (segments opened, promises held) and
-      // its engine context (layout switches)
+#ifdef SAL_CRASH_POINTS
+      // [the test build only] this session's allocator session (segments opened,
+      // promises held, what its writes announced) and its engine context
       sal::allocator_session& allocator_session_for_testing() { return *_t->session(); }
       radix_tree&             engine_for_testing() { return *_t; }
+#endif
    };
 
    class database : public std::enable_shared_from_this<database>

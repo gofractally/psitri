@@ -102,10 +102,17 @@ namespace sal
       /// The most the segment file can reach in this open (the address space reserved for
       /// it): max_database_size can be raised up to here without reopening.
       uint64_t address_space_bytes = 0;
-      /// Writes refused after they had begun (their transactions could only be aborted).
-      /// A write asks for the room it needs before it starts, so this stays 0; a node
-      /// should report it if it does not.
+      /// Writes that failed after they had begun, with any exception (their
+      /// transactions could only be aborted). A write asks for the room it needs before
+      /// it starts, so it is not refused inside and this stays 0 unless an error that
+      /// is not a full store (an I/O error, std::bad_alloc) ended one; a node should
+      /// report it if it is not 0.
       uint64_t refusals_inside_writes = 0;
+      /// Times the compactor or the read-cache promotion found no segment it could be
+      /// promised and left its work for a later pass. It grows on a store that cannot
+      /// grow; on one that can, it says the background threads wait for room that
+      /// writers are given.
+      uint64_t background_deferrals = 0;
       uint64_t segment_bytes     = 0;
    };
 }  // namespace sal

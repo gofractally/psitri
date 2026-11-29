@@ -59,6 +59,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -78,9 +79,18 @@ namespace
 #include "large_engine_crash_points.inc"
    };
 
+   // A store for one test, removed by the destructor. A test process that is killed (the
+   // ctest TIMEOUT of this binary, an interrupt) runs no destructor, and would leave the
+   // store, some hundreds of MiB, in the temporary directory. So each directory has a
+   // watcher: a process in a session of its own that holds the read end of a pipe whose
+   // write end is open in this process and in the children it forks. The destructor
+   // tells it that the directory is gone; when instead the write end is closed without a
+   // word, by the death of the last process that had it, the watcher removes the
+   // directory.
    struct temporary_directory
    {
       fs::path path;
+      int      watcher = -1;  // the write end
       temporary_directory()
       {
          std::string pattern = (fs::temp_directory_path() / "psitri-large-crash-XXXXXX").string();
@@ -88,11 +98,55 @@ namespace
          if (!result)
             throw std::runtime_error("mkdtemp failed");
          path = result;
+         int fds[2];
+         if (::pipe(fds) != 0)
+            return;
+         std::fflush(stdout);
+         std::fflush(stderr);
+         const pid_t pid = ::fork();
+         if (pid == 0)
+         {
+            if (::fork() != 0)  // the watcher is nobody's child: nothing waits for it
+               ::_exit(0);
+            ::setsid();
+            // nothing of the test stays open in it (its output, other watchers' pipes)
+            for (int fd = 0, end = ::getdtablesize(); fd < end; ++fd)
+               if (fd != fds[0])
+                  ::close(fd);
+            char    word;
+            ssize_t n;
+            while ((n = ::read(fds[0], &word, 1)) < 0 && errno == EINTR)
+            {
+            }
+            if (n == 0)
+            {
+               std::error_code ignored;
+               fs::remove_all(path, ignored);
+            }
+            ::_exit(0);
+         }
+         ::close(fds[0]);
+         if (pid < 0)
+         {
+            ::close(fds[1]);
+            return;
+         }
+         int status = 0;
+         ::waitpid(pid, &status, 0);
+         watcher = fds[1];
       }
+      temporary_directory(const temporary_directory&)            = delete;
+      temporary_directory& operator=(const temporary_directory&) = delete;
       ~temporary_directory()
       {
          std::error_code ignored;
          fs::remove_all(path, ignored);
+         if (watcher >= 0)
+         {
+            const char done = 1;
+            (void)!::write(watcher, &done, 1);
+            ::close(watcher);
+         }
       }
    };
 
@@ -1304,6 +1358,8 @@ namespace
                ::pause();
          }
       }
+      if (const uint64_t n = sal::testing::writes_failed_inside.load())
+         child_fail(std::to_string(n) + " writes failed after they had begun (refusals_inside_writes)");
       send(m_closed);
       if (plan.counting)
          for (auto& [name, n] : crash::counts())
@@ -1854,6 +1910,17 @@ namespace
    // Run `fn` in a forked child; what went wrong, or empty. A failure in the child (an
    // abort, a fault, an exception, a failed check) must not take the test process with it.
    std::vector<std::string>* g_notes = nullptr;  // where in_child puts the child's m_note texts
+   // How many writes a child means to have fail after they had begun (the [fault] cases
+   // make them); every other child must end with none. Checked as each child ends.
+   uint64_t g_failed_inside_expected = 0;
+   void check_writes_failed_inside()
+   {
+      const uint64_t counted = sal::testing::writes_failed_inside.load();
+      if (counted != g_failed_inside_expected)
+         child_fail(std::to_string(counted) + " writes failed after they had begun "
+                    "(refusals_inside_writes); the test expected " +
+                    std::to_string(g_failed_inside_expected));
+   }
    template <class Fn>
    std::string in_child(Fn&& fn, int timeout_s = 120)
    {
@@ -1883,6 +1950,7 @@ namespace
          {
             child_fail(std::string("exception: ") + e.what());
          }
+         check_writes_failed_inside();
          ::_exit(0);
       }
       ::close(fds[1]);
@@ -4684,14 +4752,20 @@ TEST_CASE("large engine: a store written by main at 9337d4c is refused at open",
 //  - the transaction is aborted, its writes are made again and the call is repeated.
 // At intervals and at the end every reference count is audited. Commits that write
 // subtree handles back are swept the same way: refused, they publish nothing.
-// LGE_FAULT_COUNT_ONLY=1 counts changed trees and leftovers instead of failing on them.
 // The default layout (pages under a radix) is what is swept; the engine's other layouts
 // (radix-only, buckets) are reached only through engine_for_testing() and are not.
+// The longest a [fault] child may run. The ctest TIMEOUT of this binary
+// (tests/CMakeLists.txt) is above the sum over the [fault] cases.
+constexpr int fault_child_seconds = 600;
 namespace fault
 {
    thread_local int64_t  countdown = -1;  // < 0: not armed (other threads never are)
    thread_local uint64_t fired     = 0;
    thread_local const char* trace  = nullptr;  // LGE_FAULT_TRACE=1: say each attempt
+   // What the hook throws: a full store, or one of the errors that are not one and can
+   // leave an allocation all the same (alternating).
+   enum class throws { storage_full, other_errors };
+   thread_local throws what = throws::storage_full;
    void hook()
    {
       if (countdown < 0)
@@ -4705,14 +4779,29 @@ namespace fault
             void* frames[24];
             ::backtrace_symbols_fd(frames, ::backtrace(frames, 24), 2);
          }
-         throw psitri::storage_full("injected: no room for this allocation",
-                                    psitri::storage_full::bound::disk_space);
+         if (what == throws::storage_full)
+            throw psitri::storage_full("injected: no room for this allocation",
+                                       psitri::storage_full::bound::disk_space);
+         if (fired % 2)
+            throw std::bad_alloc();
+         throw std::system_error(EIO, std::generic_category(), "injected: the file could not be extended");
       }
    }
+   // `in_place`: the engine is not told that allocations can fail (it changes nodes in
+   // place where it does without the hook), and what is thrown is not a full store.
    struct installed
    {
-      installed() { sal::testing::alloc_fault_hook.store(&hook); }
-      ~installed() { sal::testing::alloc_fault_hook.store(nullptr); }
+      explicit installed(bool in_place = false)
+      {
+         what = in_place ? throws::other_errors : throws::storage_full;
+         sal::testing::alloc_fault_keeps_in_place.store(in_place);
+         sal::testing::alloc_fault_hook.store(&hook);
+      }
+      ~installed()
+      {
+         sal::testing::alloc_fault_hook.store(nullptr);
+         sal::testing::alloc_fault_keeps_in_place.store(false);
+      }
    };
    // Run `write` with a throw at its n-th allocation, for n = 0, 1, 2... until it gets
    // through. `unchanged` is called after each throw. Returns how many throws it took.
@@ -4726,6 +4815,7 @@ namespace fault
          if (trace)
             std::fprintf(stderr, "sweep: %s, throw at allocation %llu\n", trace,
                          (unsigned long long)n);
+         const uint64_t fired_before = fired;
          try
          {
             write();
@@ -4735,6 +4825,22 @@ namespace fault
          catch (const psitri::storage_full&)
          {
             countdown = -1;
+            check(what == throws::storage_full && fired == fired_before + 1,
+                  "storage_full that the test did not throw");
+            unchanged(n);
+         }
+         catch (const std::bad_alloc&)
+         {
+            countdown = -1;
+            check(what == throws::other_errors && fired == fired_before + 1,
+                  "std::bad_alloc that the test did not throw");
+            unchanged(n);
+         }
+         catch (const std::system_error& e)
+         {
+            countdown = -1;
+            check(what == throws::other_errors && fired == fired_before + 1,
+                  std::string("a system error that the test did not throw: ") + e.what());
             unchanged(n);
          }
       }
@@ -4819,9 +4925,15 @@ namespace
       }
    }
    // The whole workload on one root of `db`. `spanning`: also values of more than one
-   // segment.
+   // segment. `ops_scale`: transactions that many times as long (the nodes a transaction
+   // has made itself are the ones it changes in place).
+   // `in_place`: the throws are errors that are not a full store, in a write
+   // that changes nodes in place (fault::installed(true)). Such a write may leave its
+   // transaction's tree changed; what is required is that the transaction knows it,
+   // that nothing of it can be published, and that aborting it gives everything back.
    void fault_sweep(database& db, uint32_t root, uint64_t seed, uint32_t transactions,
-                    bool spanning, sweep_totals& totals)
+                    bool spanning, sweep_totals& totals, bool in_place = false,
+                    uint32_t ops_scale = 1)
    {
       using transaction = decltype(db.start_write_session()->start_transaction(0));
       model_map model;  // what is committed
@@ -4852,7 +4964,7 @@ namespace
          // the transaction's writes, decided against the model before any is made
          std::vector<step> steps;
          model_map         planned = model;
-         const uint32_t    ops     = 4 + uint32_t(mix(t, seed) % 9);
+         const uint32_t    ops     = (4 + uint32_t(mix(t, seed) % 9)) * ops_scale;
          for (uint32_t op = 0; op < ops; ++op, ++i)
          {
             const uint64_t kind = mix(i, 77) % 20;
@@ -4929,6 +5041,7 @@ namespace
          }
 
          std::optional<transaction> tx;
+         const uint64_t at_start = settled_objects();  // with no transaction open
          tx.emplace(ws->start_transaction(root));
          model_map working = model;
          for (size_t at = 0; at < steps.size(); ++at)
@@ -4937,11 +5050,13 @@ namespace
             if (env_u64("LGE_FAULT_TRACE", 0))
                fault::trace = steps[at].what;
             totals.add(fault::sweep([&] { steps[at].write(*tx); }, [&](uint64_t n) {
-               const std::string where = std::string(steps[at].what) + " refused at its allocation " +
-                                         std::to_string(n) + " (transaction " + std::to_string(t) + ")";
-               // What the refused write left in the transaction. Either the tree it had
-               // (and then nothing may have been left behind), or the engine knows that
-               // it cannot vouch for it: the transaction must then refuse to commit.
+               const std::string where = std::string(steps[at].what) +
+                                         (in_place ? " ended by an error" : " refused") +
+                                         " at its allocation " + std::to_string(n) +
+                                         " (transaction " + std::to_string(t) + ")";
+               // What the write left in the transaction. Either the tree it had (and
+               // then nothing may have been left behind), or the engine knows that it
+               // cannot vouch for it: the transaction must then refuse to commit.
                bool unchanged;
                {
                   auto c    = tx->snapshot_cursor();
@@ -4952,17 +5067,18 @@ namespace
                   ++totals.changed;
                // Nothing has been released or made again yet: what the store holds now,
                // against what it held when the write began, is what the write left behind.
-               if (const uint64_t now = settled_objects(); now != objects)
+               // (A write that changed nodes in place has made nodes that are part of the
+               // transaction's tree now; those are counted after the abort instead.)
+               if (const uint64_t now = settled_objects(); now != objects && !in_place)
                {
                   if (now < objects)
                      child_fail(where + ": " + std::to_string(objects - now) +
                                 " objects were released that the write did not make");
                   totals.left_behind += now - objects;
                   ++totals.leaking;
-                  if (!env_u64("LGE_FAULT_COUNT_ONLY", 0))
-                     child_fail(where + " left " + std::to_string(now - objects) + " objects behind");
+                  child_fail(where + " left " + std::to_string(now - objects) + " objects behind");
                }
-               if (n % 5 == 0)
+               if (n % 5 == 0 || in_place)
                {
                   // the commit of such a transaction is refused and publishes nothing
                   bool refused = false;
@@ -4970,7 +5086,7 @@ namespace
                   {
                      tx->commit();
                   }
-                  catch (const psitri::storage_full&)
+                  catch (const std::exception&)
                   {
                      refused = true;
                   }
@@ -4980,6 +5096,16 @@ namespace
                // Abort, and make the writes before this one again: the state the refused
                // write started from.
                tx.reset();
+               if (in_place)
+               {
+                  // the abort gave back everything the transaction had made, and the
+                  // root is what was committed
+                  check_committed(where + ", after the abort");
+                  if (const uint64_t now = settled_objects(); now != at_start)
+                     child_fail(where + ": after the abort the store holds " + std::to_string(now) +
+                                " objects, " + std::to_string(at_start) +
+                                " before the transaction");
+               }
                if (env_u64("LGE_FAULT_AUDIT_THROWS", 0))
                {
                   // (to find a leak: audit after every refusal, with nothing else alive)
@@ -4989,10 +5115,16 @@ namespace
                   ws = db.start_write_session();
                }
                tx.emplace(ws->start_transaction(root));
+               if (in_place)
+               {
+                  auto c = tx->snapshot_cursor();
+                  if (auto d = compare_tree(c, model, seed + n); !d.empty())
+                     child_fail(where + ": the next transaction does not start from what is committed: " + d);
+               }
                for (size_t before = 0; before < at; ++before)
                   steps[before].write(*tx);
                objects = settled_objects();  // (made again, the same writes need not build the same nodes)
-               if (!unchanged && !env_u64("LGE_FAULT_COUNT_ONLY", 0))
+               if (!unchanged && !in_place)
                   child_fail(where + " changed the transaction's tree");
             }));
             steps[at].expect(working);
@@ -5059,6 +5191,236 @@ namespace
    }
 }  // namespace
 
+// What a write announces before it starts (its value and 8 MiB for the path) is a bound on
+// what it allocates, also when the page its key belongs to is full and has to be split
+// before it takes the key: the value is built once, when the page that takes it is
+// known. Large values are stored at keys that are known to split their page (the same
+// key with an empty value splits it; that probe is aborted). After each: the page was
+// split, one external record was built, the session allocated no more than it announced
+// and took no segment it had not been promised. Then the same writes until the store is
+// full: every refusal comes before its write has begun.
+namespace announce
+{
+   std::atomic<uint64_t> splits{0}, records{0};
+   void point(const char* name)
+   {
+      if (!std::strcmp(name, "split:right_built") || !std::strcmp(name, "split:edge_built"))
+         splits.fetch_add(1, std::memory_order_relaxed);
+      else if (!std::strcmp(name, "page:external_built"))
+         records.fetch_add(1, std::memory_order_relaxed);
+   }
+}  // namespace announce
+
+TEST_CASE("large engine: a large value stored into a full page is built once and its write "
+          "stays within what it announced",
+          "[large-crash][full][announce]")
+{
+   temporary_directory      dir;
+   std::vector<std::string> notes;
+   uint32_t                 unused = 0;
+   const auto failure = in_reporting_child(unused, notes, [&](auto) {
+      sal::testing::crash_hook.store(&announce::point);
+      auto  db    = database::open(dir.path, psitri::open_mode::create_only,
+                                   full_config(int64_t(1) << 30));
+      auto& alloc = db->underlying_allocator();
+      auto  ws    = db->start_write_session();
+      auto& ses   = ws->allocator_session_for_testing();
+      // two families of keys: short ones, and long ones that share 400 bytes (their
+      // pages have a long common prefix, and a key of 500 bytes more has a suffix that
+      // does not fit a page record: its external record carries the whole key)
+      auto key_at = [](uint64_t i, int family) {
+         char num[24];
+         std::snprintf(num, sizeof(num), "%08llu", (unsigned long long)(mix(i, 5) % 100000000));
+         if (family == 0)
+            return "f/" + std::string(num);
+         return "L/" + std::string(400, 'q') + num;
+      };
+      {
+         auto tx = ws->start_transaction(0);
+         for (uint64_t i = 0; i < 3000; ++i)
+            tx.upsert(key_at(i, int(i % 2)), std::string(40 + i % 50, char('a' + i % 26)));
+         tx.commit();
+      }
+      uint64_t next = 3000;
+      // a key whose page is full: an empty value at it splits the page
+      auto key_of_full_page = [&](int family) {
+         for (;;)
+         {
+            const auto     key    = key_at(next++, family);
+            auto           tx     = ws->start_transaction(0);
+            const uint64_t before = announce::splits.load();
+            tx.upsert(key, "");
+            if (announce::splits.load() != before)
+            {
+               tx.abort();
+               return key;
+            }
+            tx.upsert(key, std::string(40 + next % 50, 'x'));
+            tx.commit();
+         }
+      };
+      std::map<std::string, std::pair<uint64_t, size_t>> stored;  // key -> (value number, size)
+      uint64_t written = 0, most_allocated = 0, most_passes = 0;
+      // One large value at a key that splits its page. False when it was refused.
+      auto store = [&](size_t size, int family, bool long_suffix) {
+         std::string key = key_of_full_page(family);
+         if (long_suffix)
+            key += std::string(500, 'w');
+         const auto     value       = sweep_value(written, size);
+         const uint64_t splits      = announce::splits.load();
+         const uint64_t records     = announce::records.load();
+         const uint64_t overruns    = ses.admission_overruns();
+         const uint64_t unannounced = alloc.segments_taken_unannounced();
+         auto           tx          = ws->start_transaction(0);
+         const std::string what = "a value of " + std::to_string(size >> 20) + " MiB (write " +
+                                  std::to_string(written) + ")";
+         try
+         {
+            tx.upsert(key, value);
+         }
+         catch (const psitri::storage_full&)
+         {
+            check(!tx.must_abort(), what + " was refused after it had begun");
+            check(announce::records.load() == records,
+                  what + " was refused after its record had been built");
+            check(alloc.segments_taken_unannounced() == unannounced,
+                  what + ", refused, took a segment it had not been promised");
+            tx.abort();
+            return false;
+         }
+         const uint64_t passes = announce::splits.load() - splits;
+         most_passes           = std::max(most_passes, passes);
+         check(passes >= 1, what + " did not split its page");
+         check(announce::records.load() - records == 1,
+               what + " was built " + std::to_string(announce::records.load() - records) +
+                   " times (" + std::to_string(passes) + " splits)");
+         check(ses.admitted_bytes() == size + (uint64_t(8) << 20),
+               what + " announced " + std::to_string(ses.admitted_bytes()) + " bytes");
+         check(ses.allocated_bytes() <= ses.admitted_bytes(),
+               what + " allocated " + std::to_string(ses.allocated_bytes()) + " bytes and announced " +
+                   std::to_string(ses.admitted_bytes()));
+         check(ses.admission_overruns() == overruns,
+               what + ": an allocation went past what the write had announced");
+         check(alloc.segments_taken_unannounced() == unannounced,
+               what + " took a segment it had not been promised");
+         most_allocated = std::max(most_allocated, ses.allocated_bytes() - size);
+         tx.commit();
+         stored[key] = {written, size};
+         ++written;
+         return true;
+      };
+      const size_t mib = size_t(1) << 20;
+      check(store(8 * mib, 0, false), "8 MiB refused");
+      check(store(12 * mib + 12345, 0, false), "12 MiB refused");
+      check(store(3 * mib + mib / 2, 1, false), "3.5 MiB refused");
+      check(store(9 * mib, 1, true), "9 MiB at a long key refused");
+      check(store(70 * mib + 777, 0, false), "70 MiB refused");
+      check(store(33 * mib, 1, false), "33 MiB refused");
+      check(db->usage().refusals_inside_writes == 0, "a write was refused after it had begun");
+      // until the store is full: each of these needs four segments
+      uint32_t refused = 0;
+      for (int i = 0; i < 40 && refused < 3; ++i)
+         refused += !store(70 * mib + i, i % 2, false);
+      check(refused == 3, "a store of 1 GiB took forty values of 70 MiB");
+      const auto u = db->usage();
+      check(u.refusals_inside_writes == 0, "a write was refused after it had begun");
+      {
+         auto rs = db->start_read_session();
+         auto c  = rs->create_cursor(0);
+         for (auto& [key, v] : stored)
+         {
+            auto got = c.get<std::string>(key);
+            check(got && *got == sweep_value(v.first, v.second), "a stored value is missing or changed");
+         }
+      }
+      note(std::to_string(written) + " large values stored into full pages (at most " +
+           std::to_string(most_passes) + " splits for one), at most " +
+           std::to_string(most_allocated) + " bytes allocated beside the value; " +
+           std::to_string(alloc.segments_taken_unannounced()) +
+           " segments taken without a promise in all");
+      ws.reset();
+      audit_clean(*db, "after large values into full pages");
+   }, 600);
+   for (auto& n : notes)
+      std::printf("announced writes: %s\n", n.c_str());
+   REQUIRE(failure == "");
+}
+
+// A write that was refused before it began says so by leaving its transaction usable;
+// one that fails after it began marks it. Which of the two a failure was is decided by
+// where the write was when the exception left it, and by nothing an earlier write left
+// behind: here a write fails before it begins with an error that is not storage_full (the
+// file cannot be extended), and the next write of the same session is refused inside.
+TEST_CASE("large engine: a write refused inside is marked whatever an earlier write was "
+          "refused with",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto  db    = database::open(dir.path, psitri::open_mode::create_or_open,
+                                   full_config(int64_t(4) << 30));
+      auto& alloc = db->underlying_allocator();
+      auto  ws    = db->start_write_session();
+      std::optional<psitri::storage_full> why;
+      check(fill(*ws, 0, 0, 3, why) == 3 && !why, "the first writes were refused");
+      // a value of more segments than exist, and a file that cannot be extended
+      alloc.testing_fail_reservations(1u << 30, EIO);
+      {
+         auto              tx = ws->start_transaction(0);
+         const std::string huge(size_t(600) << 20, 'h');
+         int               code = 0;
+         try
+         {
+            tx.upsert("huge", huge);
+         }
+         catch (const std::system_error& e)
+         {
+            code = e.code().value();
+         }
+         check(code == EIO, "the write that needed the growth did not get the I/O error");
+         check(!tx.must_abort(), "a write that failed before it began marked its transaction");
+         tx.abort();
+      }
+      alloc.testing_fail_reservations(0, 0);
+      {
+         auto             tx = ws->start_transaction(0);
+         fault::installed hook;
+         fault::countdown = 0;  // the next allocation: inside the write, after it was admitted
+         bool refused     = false;
+         try
+         {
+            tx.upsert("small", "value");
+         }
+         catch (const psitri::storage_full&)
+         {
+            refused = true;
+         }
+         fault::countdown = -1;
+         check(refused, "the allocation was not refused");
+         check(tx.must_abort(), "a write refused after it had begun did not mark its transaction");
+         check(db->usage().refusals_inside_writes == 1,
+               "the store counted " + std::to_string(db->usage().refusals_inside_writes) +
+                   " refusals inside writes");
+         bool committed = true;
+         try
+         {
+            tx.commit();
+         }
+         catch (const psitri::storage_full&)
+         {
+            committed = false;
+         }
+         check(!committed, "the transaction committed");
+      }
+      g_failed_inside_expected = 1;
+      check(fill_patiently(*ws, 0, 3, 5, 60) == 8, "writes did not resume");
+      check(damaged_in(*db, 0, 0, 8) == 0, "values are damaged");
+      ws.reset();
+      audit_clean(*db, "after a refusal inside a write");
+   });
+   REQUIRE(failure == "");
+}
+
 TEST_CASE("large engine: a write refused at any of its allocations leaves the transaction as "
           "it was and leaks nothing",
           "[large-crash][fault]")
@@ -5095,14 +5457,62 @@ TEST_CASE("large engine: a write refused at any of its allocations leaves the tr
            std::to_string(totals.left_behind) + " objects)" +
            (totals.audit_said.empty() ? std::string("; the strict audit was satisfied")
                                       : "; the strict audit: " + totals.audit_said));
-      if (!env_u64("LGE_FAULT_COUNT_ONLY", 0))
-         check(totals.audit_said.empty(), "the audit: " + totals.audit_said);
+      check(totals.audit_said.empty(), "the audit: " + totals.audit_said);
+      g_failed_inside_expected = totals.throws;
       check(db->usage().refusals_inside_writes == totals.throws,
             "the store counted " + std::to_string(db->usage().refusals_inside_writes) +
                 " refusals inside writes, the test made " + std::to_string(totals.throws));
-   }, 1200);
+   }, fault_child_seconds);
    for (auto& n : notes)
       std::printf("fault sweep: %s\n", n.c_str());
+   REQUIRE(failure == "");
+}
+
+// The same sweep with errors that are not a full store (std::bad_alloc, an I/O error), in
+// writes that are not told an allocation can fail: page splits then change the path in
+// place, and an exception between their steps leaves the transaction's tree half changed.
+// What must hold then: the transaction knows it (must_abort), its commit is refused, the
+// published root is untouched, and the abort gives back every object and leaves the tree
+// that was committed.
+TEST_CASE("large engine: a write ended by an error that is not a full store, at any of its "
+          "allocations, can only be aborted and publishes nothing",
+          "[large-crash][fault][fault-in-place]")
+{
+   temporary_directory      dir;
+   std::vector<std::string> notes;
+   uint32_t                 unused = 0;
+   const uint32_t           txns   = uint32_t(env_u64("LGE_FAULT_TXNS", 240));
+   const auto failure = in_reporting_child(unused, notes, [&](auto) {
+      fault::installed hook(true);
+      std::set_terminate([] {
+         void* frames[48];
+         ::backtrace_symbols_fd(frames, ::backtrace(frames, 48), 2);
+         std::abort();
+      });
+      auto cfg              = store_config();
+      cfg.max_database_size = int64_t(16) << 30;
+      auto         db = database::open(dir.path, psitri::open_mode::create_only, cfg);
+      sweep_totals totals;
+      fault_sweep(*db, 0, env_u64("LGE_CRASH_SEED", 1) + 100, txns, false, totals, true);
+      // long transactions: most of what they split is theirs, and is split in place
+      const uint64_t changed_short = totals.changed;
+      fault_sweep(*db, 1, env_u64("LGE_CRASH_SEED", 1) + 200, txns / 16, false, totals, true, 30);
+      check(totals.changed > changed_short,
+            "no write was left half done: the sweep did not reach a split in place");
+      note(std::to_string(totals.writes) + " writes, " + std::to_string(totals.throws) +
+           " ended by an error at an allocation (at most " + std::to_string(totals.most) +
+           " in one write), " + std::to_string(totals.audits) + " audits; " +
+           std::to_string(totals.changed) + " left the transaction's tree changed" +
+           (totals.audit_said.empty() ? std::string("; the strict audit was satisfied")
+                                      : "; the strict audit: " + totals.audit_said));
+      check(totals.audit_said.empty(), "the audit: " + totals.audit_said);
+      g_failed_inside_expected = totals.throws;
+      check(db->usage().refusals_inside_writes == totals.throws,
+            "the store counted " + std::to_string(db->usage().refusals_inside_writes) +
+                " writes failed inside, the test made " + std::to_string(totals.throws));
+   }, fault_child_seconds);
+   for (auto& n : notes)
+      std::printf("fault sweep in place: %s\n", n.c_str());
    REQUIRE(failure == "");
 }
 

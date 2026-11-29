@@ -31,6 +31,16 @@ namespace sal::testing
    // was and leaks nothing.
    using alloc_fault_fn = void (*)();
    inline std::atomic<alloc_fault_fn> alloc_fault_hook{nullptr};
+   // A write with the hook installed can be refused at any allocation, so the engine
+   // takes the paths that can be undone (allocator_session::refusal_impossible() is
+   // false). True here leaves that answer as it is without the hook: the hook then
+   // throws inside the paths that change nodes in place, which is how an error that is
+   // not a full store (an I/O error, std::bad_alloc) arrives in them.
+   inline std::atomic<bool> alloc_fault_keeps_in_place{false};
+   // Writes of this process that failed after they had begun, in any store (what
+   // storage_usage::refusals_inside_writes counts per store): a test process checks it
+   // as it ends, whatever stores it has opened and closed.
+   inline std::atomic<uint64_t> writes_failed_inside{0};
 }  // namespace sal::testing
 
 #define SAL_CRASH_POINT(name)                                                              \

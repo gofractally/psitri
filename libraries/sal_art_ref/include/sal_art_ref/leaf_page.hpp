@@ -559,7 +559,12 @@ namespace sal_art_ref
          modify
       };
 
-      can_apply_mode can_apply(const insert_op& ins) const noexcept
+      // `any_address` (for an entry with an external record): the answer for whatever
+      // address the record will have, asked before the record is built. A record at an
+      // address that an address base of the page already covers can go into a page that
+      // has no base left; that is not known before the record exists, and is not
+      // counted on.
+      can_apply_mode can_apply(const insert_op& ins, bool any_address = false) const noexcept
       {
          const uint32_t n = uint32_t(ins.key.size());
          if (n < _cpfx_len || (_cpfx_len && std::memcmp(ins.key.data(), cpfx_data(), _cpfx_len)))
@@ -569,7 +574,8 @@ namespace sal_art_ref
          if (inline_value::inline_payload(ins.vtype) &&
              int(n - _cpfx_len + ins.value.size()) > max_inline_entry)
             return can_apply_mode::none;  // engine should have externalized this entry
-         if (inline_value::external_value(ins.vtype) && !can_add_address(ins.ext))
+         if (inline_value::external_value(ins.vtype) &&
+             !(any_address ? _ncb < max_cbases : can_add_address(ins.ext)))
             return can_apply_mode::none;  // 17th cline => split early
          // first extern on a page with no cbase block → encode_extern lazily alloc_tail(64); reserve it
          const uint32_t cb_need = (inline_value::external_value(ins.vtype) &&
@@ -601,14 +607,15 @@ namespace sal_art_ref
          return pos;
       }
 
-      can_apply_mode can_apply(const update_op& upd) const noexcept
+      can_apply_mode can_apply(const update_op& upd, bool any_address = false) const noexcept
       {
          assert(upd.index < _nkeys);
          const inline_value* iv = record(upd.index);
          if (inline_value::inline_payload(upd.vtype) &&
              int(iv->suffix_len + upd.value.size()) > max_inline_entry)
             return can_apply_mode::none;  // engine should have externalized this value
-         if (inline_value::external_value(upd.vtype) && !can_add_address(upd.ext))
+         if (inline_value::external_value(upd.vtype) &&
+             !(any_address ? _ncb < max_cbases : can_add_address(upd.ext)))
             return can_apply_mode::none;
          // first extern on a page with no cbase block → encode_extern lazily alloc_tail(64); reserve it
          const uint32_t cb_need = (inline_value::external_value(upd.vtype) &&

@@ -64,9 +64,9 @@ namespace sal
    }
    inline void allocator_session::ensure_write_space(uint64_t bytes)
    {
-#ifndef NDEBUG
-      _debug_admitted  = bytes;  // (what refusal_impossible() is asserted against)
-      _debug_allocated = 0;
+#ifdef SAL_TRACK_ADMISSION
+      admission().admitted  = bytes;
+      admission().allocated = 0;
 #endif
       // The common case: the session's segment has the room, and the session still has
       // writes left of those it was granted control blocks and counters for.
@@ -88,8 +88,18 @@ namespace sal
       assert(size <= fresh_allocation_capacity);
       assert(size == ucc::round_up_multiple<cacheline_size>(size));
 
-#ifndef NDEBUG
-      _debug_allocated += size;
+#ifdef SAL_TRACK_ADMISSION
+      // Every allocation of a write counts against what the write announced. Past it,
+      // the allocation is no longer covered by what the session was promised.
+      if (auto& a = admission(); a.admitted)
+      {
+         a.allocated += size;
+         if (a.allocated > a.admitted) [[unlikely]]
+         {
+            ++a.overruns;
+            assert(!"a write allocated more than it announced (ensure_write_space)");
+         }
+      }
 #endif
 #ifdef SAL_CRASH_POINTS
       // [testing] every allocation inside a write is a place where the store can be

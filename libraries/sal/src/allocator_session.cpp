@@ -114,10 +114,14 @@ namespace sal
    bool allocator_session::refusal_impossible() const noexcept
    {
 #ifdef SAL_CRASH_POINTS
-      if (::sal::testing::alloc_fault_hook.load(std::memory_order_relaxed))
+      if (::sal::testing::alloc_fault_hook.load(std::memory_order_relaxed) &&
+          !::sal::testing::alloc_fault_keeps_in_place.load(std::memory_order_relaxed))
          return false;
 #endif
-      return !_segment_of_reserve && !_sega._grow_refused.load(std::memory_order_relaxed);
+      // (An I/O error at the last attempt to grow: a session that has to wait for a
+      // segment is then given std::system_error, see allocator::throw_cannot_give.)
+      return !_segment_of_reserve && !_sega._grow_refused.load(std::memory_order_relaxed) &&
+             !_sega._growth_io_error.load(std::memory_order_relaxed);
    }
 
    void allocator_session::testing_forget_admission() noexcept
@@ -139,13 +143,6 @@ namespace sal
    // has touched anything, outside its read lock; whatever is refused is refused here.
    void allocator_session::claim_write_space(uint64_t bytes)
    {
-      // Whatever throws out of here is a refusal before the write has begun.
-      struct mark
-      {
-         bool& flag;
-         int   exceptions = std::uncaught_exceptions();
-         ~mark() { flag = std::uncaught_exceptions() > exceptions; }
-      } refused{_refused_before_write};
       if (!_meta_writes)
       {
          // control blocks and share counters for the next writes: or storage_full
@@ -201,6 +198,9 @@ namespace sal
    bool allocator_session::try_ensure_background_space(uint64_t bytes)
    {
       _background = true;
+#ifdef SAL_TRACK_ADMISSION
+      admission().admitted = 0;  // (a background session's allocations are not a write's)
+#endif
       if (_alloc_seg_ptr && current_allocation_capacity() >= bytes)
          return true;
       const uint32_t want = segments_for(bytes);
@@ -222,7 +222,9 @@ namespace sal
       const bool of_reserve = promised && _promises_of_reserve;
       auto [num, ptr] = _sega.get_new_segment(
           _alloc_to_pinned, promised,
-          _background ? allocator::space_role::background : allocator::space_role::ordinary);
+          _background    ? allocator::space_role::background
+          : _reserve_ok ? allocator::space_role::freeing
+                        : allocator::space_role::ordinary);
       _alloc_seg_num      = num;
       _alloc_seg_ptr      = ptr;
       _segment_of_reserve = of_reserve;

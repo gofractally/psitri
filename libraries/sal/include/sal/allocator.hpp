@@ -829,6 +829,12 @@ namespace sal
       /// (its local batch + the in-flight cascade). Counted by total_pending_releases() so a
       /// drain-poll can't return while background destruction is still running.
       std::atomic<uint64_t> _release_in_flight{0};
+      /// Bumped by the release thread each time it takes entries off a queue and each
+      /// time it has finished one (whose cascade may have queued more, on any queue).
+      /// total_pending_releases() reads the queues and the in-flight count between two
+      /// equal readings of this, so that it never adds up a moment that did not exist
+      /// (the in-flight count read as 0 before a pop, the queue read as empty after it).
+      std::atomic<uint64_t> _release_steps{0};
       ///@}
 
       /**
@@ -903,12 +909,23 @@ namespace sal
       /// Slots (control blocks, share counters) a write is assumed to need at most: one
       /// per node on the path to a key of the greatest length, several times over.
       static constexpr uint64_t metadata_slots_per_write = 8192;
-      /// [engine] A write was refused after its descent had begun. The room a write
-      /// needs is asked for before it starts, so this is not expected to happen; it is
-      /// counted so that it is seen if it does (storage_usage::refusals_inside_writes).
+      /// [engine] A write failed after its descent had begun: refused for lack of room,
+      /// or ended by any other exception. The room a write needs is asked for before it
+      /// starts, so the first is not expected to happen; both are counted so that they
+      /// are seen (storage_usage::refusals_inside_writes).
       void note_refusal_inside_write() noexcept
       {
          _refusals_inside_writes.fetch_add(1, std::memory_order_relaxed);
+#ifdef SAL_CRASH_POINTS
+         ::sal::testing::writes_failed_inside.fetch_add(1, std::memory_order_relaxed);
+#endif
+      }
+      /// Segments writers and removes took without holding a promise for them: by a
+      /// session that announces nothing (ensure_write_space is the engine's to call), or
+      /// by a write that outgrew what it announced.
+      uint64_t segments_taken_unannounced() const noexcept
+      {
+         return _unannounced_takes.load(std::memory_order_relaxed);
       }
       /// Change the limits of an open store. May be called at any time, from any
       /// thread, also before the first session exists; the provider applies them at its
@@ -923,8 +940,8 @@ namespace sal
 
      private:
       // Segments that exist with their storage and are nobody's (free with blocks, being
-      // prepared, or ready), less those promised to sessions. Negative while sessions
-      // without a promise wait for the store to grow.
+      // prepared, or ready), less those promised to sessions. Negative while the
+      // compactor, which takes without a promise, waits for one.
       std::atomic<int64_t> _seg_avail{0};
       // Promises outstanding (and sessions waiting without one): what _seg_avail has
       // had subtracted, for when the pool is counted afresh.
@@ -953,6 +970,8 @@ namespace sal
       std::atomic<int64_t>  _min_free_disk_space{0};
       std::atomic<int64_t>  _testing_free_disk{-1};
       std::atomic<uint64_t> _refusals_inside_writes{0};
+      std::atomic<uint64_t> _unannounced_takes{0};
+      std::atomic<uint64_t> _background_deferrals{0};
       std::atomic<size_t>   _deadest_window{64};
       std::atomic<uint64_t> _testing_free_disk_at_size{0};
       std::filesystem::path _dir;
@@ -1137,11 +1156,17 @@ namespace sal
       // polling "pending == 0" (wait-for-drain before asserting an exact object count) returns
       // while up to 1024 popped entries are still being destroyed in the background — object
       // counts then read high by however much was in flight (a phantom "leak").
-      uint64_t total = _release_in_flight.load(std::memory_order_acquire) +
-                       _post_release_pending.load(std::memory_order_acquire);
-      for (uint32_t i = 0; i < max_session_count; ++i)
-         total += get_release_queue(allocator_session_number(i)).usage();
-      return total;
+      for (;;)
+      {
+         const uint64_t step  = _release_steps.load(std::memory_order_acquire);
+         uint64_t       total = _release_in_flight.load(std::memory_order_acquire) +
+                                _post_release_pending.load(std::memory_order_acquire);
+         for (uint32_t i = 0; i < max_session_count; ++i)
+            total += get_release_queue(allocator_session_number(i)).usage();
+         // Something is pending, or the release thread did nothing while this looked.
+         if (total || _release_steps.load(std::memory_order_acquire) == step)
+            return total;
+      }
    }
 
 };  // namespace sal

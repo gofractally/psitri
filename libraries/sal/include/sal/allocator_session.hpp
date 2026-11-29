@@ -18,6 +18,15 @@
 #include "ucc/round.hpp"
 #include <thread>
 
+// Admission tracking: each allocation of a session is compared with what its write
+// announced (allocator_session::ensure_write_space). Debug builds assert it; the test
+// build (SAL_CRASH_POINTS) counts what goes past. A release build has neither the
+// counters nor the comparison. The counters live in the session's back guard, so the
+// session has the same layout with and without them.
+#if !defined(NDEBUG) || defined(SAL_CRASH_POINTS)
+#define SAL_TRACK_ADMISSION 1
+#endif
+
 namespace sal
 {
    namespace detail
@@ -136,31 +145,37 @@ namespace sal
        *    exist with their storage (allocator::claim_segments), and the write is one
        *    of those it was granted control blocks and counters for
        *    (allocator::grant_metadata);
-       *  - the write stays within `bytes` (the engine's write_path_budget is a bound);
-       *  - the store can grow and the session's segment is not one of the reserve (a
-       *    write on a store at its limit is given no benefit of the doubt);
+       *  - the write stays within `bytes` (the engine's write_path_budget is a bound,
+       *    and a value is allocated once per write);
+       *  - the store can grow, its last attempt to grow did not end in an I/O error,
+       *    and the session's segment is not one of the reserve (a write on a store at
+       *    its limit is given no benefit of the doubt);
        *  - no test hook is installed that refuses allocations on purpose.
-       * The first two are what ensure_write_space establishes and are asserted in debug
-       * builds (debug_within_admission); the last two are tested here. An engine may
-       * change nodes in place over several allocations only when this is true, and
-       * must work on a copy otherwise.
+       * The first is what ensure_write_space establishes. The second is checked at
+       * every allocation where admission is tracked (debug builds, which assert it, and
+       * the test build, which counts what exceeds it: admission_overruns). The last two
+       * are tested here. An engine may change nodes in place over several allocations
+       * only when this is true, and must work on a copy otherwise.
+       *
+       * It is not a promise that nothing throws: an allocation can still end with an
+       * error that is not a full store (std::bad_alloc, an I/O error that arrives
+       * between this test and the allocation). An engine that changed nodes in place
+       * must treat any exception that leaves the write as having left it half done.
        */
       bool refusal_impossible() const noexcept;
-      /// [debug] The write in progress has allocated no more than it announced, with
-      /// `more` bytes still to come.
-      bool debug_within_admission(uint64_t more) const noexcept
+#ifdef SAL_TRACK_ADMISSION
+      /// The write in progress has allocated no more than it announced, with `more`
+      /// bytes still to come.
+      bool within_admission(uint64_t more) const noexcept
       {
-         return _debug_allocated + more <= _debug_admitted;
+         return !admission().admitted || admission().allocated + more <= admission().admitted;
       }
-      /// True once after a write of this session was refused by ensure_write_space, that
-      /// is, before it began. (An engine that catches a refusal asks this to tell it
-      /// from one that came from inside the write.)
-      bool take_refused_before_write() noexcept
-      {
-         const bool was        = _refused_before_write;
-         _refused_before_write = false;
-         return was;
-      }
+      /// What the last write announced, and what has been allocated since.
+      uint64_t admitted_bytes() const noexcept { return admission().admitted; }
+      uint64_t allocated_bytes() const noexcept { return admission().allocated; }
+      /// Allocations of this session that took a write past what it had announced.
+      uint64_t admission_overruns() const noexcept { return admission().overruns; }
+#endif
       /// [testing] Forget what this session was granted, so that its next write asks
       /// again (a test that changes what the pools report does this).
       void testing_forget_admission() noexcept;
@@ -284,7 +299,7 @@ namespace sal
       /// Stores a user-defined value (up to 41 bits) in the location field.
       /// Returns a ptr_address with ref count = 1.
       /// Throws sal::storage_full when every control block is in use and their files cannot
-      /// grow (it used to be noexcept over that allocation, and so ended the process).
+      /// grow.
       [[nodiscard]] ptr_address alloc_custom_cb(uint64_t user_value);
 
       /// Read the user-defined value from a custom control block.
@@ -472,10 +487,10 @@ namespace sal
       // the heap puts next to one (another thread's session, cursor or transaction) must
       // not share a cache line with its fields: the pointers at the start are read at
       // every lookup, the count of pointers to the session is written at every copy of
-      // one. Without the two guards, whether they did depended on the object's size:
-      // growing it by 24 bytes cost reads a fifth of their speed. (Guards inside the
-      // object rather than an over-aligned object: the session then stays where the heap
-      // puts the objects that are used with it.)
+      // one. The two guards keep that independent of the object's size (24 bytes more
+      // or less in the object, unguarded, is a fifth of the speed of reads). They are
+      // inside the object rather than an over-alignment of it, so that the session
+      // stays where the heap puts the objects that are used with it.
       char _guard_front[ucc::hardware_cacheline_size] = {};
 
       char*                        _block_base_ptr;
@@ -539,9 +554,6 @@ namespace sal
                     : uint32_t(bytes / fresh_allocation_capacity) + 2;
       }
       uint32_t _meta_grant           = 0;  // the size of the grant _meta_writes is left of
-      bool     _refused_before_write = false;
-      uint64_t _debug_admitted  = 0;  // maintained in debug builds only
-      uint64_t _debug_allocated = 0;
       uint32_t _reserve_ok         = 0;       // live reserve_use guards
       bool     _background         = false;   // the compactor's session
 
@@ -550,7 +562,24 @@ namespace sal
       friend class allocator;
       void end_session();
       void retain_session() { ++_ref_count; }
-      char _guard_back[ucc::hardware_cacheline_size] = {};
+      alignas(uint64_t) unsigned char _guard_back[ucc::hardware_cacheline_size] = {};
+#ifdef SAL_TRACK_ADMISSION
+      // What the last write announced (0: this session announces nothing), what has been
+      // allocated since, and how many allocations went past it.
+      struct admission_track
+      {
+         uint64_t admitted, allocated, overruns;
+      };
+      static_assert(sizeof(admission_track) <= sizeof(_guard_back));
+      admission_track& admission() noexcept
+      {
+         return *reinterpret_cast<admission_track*>(_guard_back);
+      }
+      const admission_track& admission() const noexcept
+      {
+         return *reinterpret_cast<const admission_track*>(_guard_back);
+      }
+#endif
 
    };  // end of class allocator_session
 

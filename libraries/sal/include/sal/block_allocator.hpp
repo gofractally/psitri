@@ -205,7 +205,7 @@ namespace sal
 
       /// Whether this file's filesystem reserves blocks when asked. False once a
       /// reservation was answered "not supported": growth then only extends the file,
-      /// as before, and a full disk can again surface as SIGBUS.
+      /// and a full disk surfaces as SIGBUS at the first write to a page it cannot back.
       bool reserves_blocks() const noexcept
       {
          return _reserve_on_growth.load(std::memory_order_relaxed) &&

@@ -1794,6 +1794,13 @@ namespace sal
             {
                usleep(1000);  // no room to copy into; the compactor waits, it does not stop
             }
+            catch (const std::system_error&)
+            {
+               // (the segment file could not be extended, for a reason that is not a
+               // full store: allocator::throw_cannot_give. The writers are told; the
+               // compactor waits like above.)
+               usleep(1000);
+            }
             auto t3 = clock::now();
 
             total_promote_ns += (t1 - t0).count() + (t3 - t2).count();
@@ -1828,6 +1835,13 @@ namespace sal
             catch (const storage_full&)
             {
                usleep(1000);  // no room to copy into; the compactor waits, it does not stop
+            }
+            catch (const std::system_error&)
+            {
+               // (the segment file could not be extended, for a reason that is not a
+               // full store: allocator::throw_cannot_give. The writers are told; the
+               // compactor waits like above.)
+               usleep(1000);
             }
          }
       }
@@ -1901,6 +1915,7 @@ namespace sal
       {
          ses.release(adr);
          SAL_CRASH_POINT("release_thread:posted_applied");
+         _release_steps.fetch_add(1, std::memory_order_release);
          _post_release_pending.fetch_sub(1, std::memory_order_release);
       }
       return !q.empty();
@@ -1958,6 +1973,7 @@ namespace sal
             // Claim BEFORE the pop (a poller must never observe usage already decremented
             // while in-flight still reads 0), then correct to the real batch size.
             _release_in_flight.store(1, std::memory_order_release);
+            _release_steps.fetch_add(1, std::memory_order_release);
             auto num_loaded = rqueue.pop(read_ids, 1024);
             _release_in_flight.store(num_loaded, std::memory_order_release);
             if (num_loaded)
@@ -1972,6 +1988,8 @@ namespace sal
                sesr.final_release(read_ids[i]);
                sesr.release_read_lock();
                SAL_CRASH_POINT("release_thread:released_one");
+               // (the step first: a reader that sees the lower count sees the step too)
+               _release_steps.fetch_add(1, std::memory_order_release);
                _release_in_flight.store(num_loaded - i - 1, std::memory_order_release);
             }
          }
@@ -2047,7 +2065,11 @@ namespace sal
          // A batch copies at most 1024 objects of max_cacheable_object_size. On a store
          // that has no room for that, promotion waits: the entries stay queued.
          if (!ses.try_ensure_background_space(1024ull * max_cacheable_object_size * 2))
+         {
+            if (rcache.usage() > 0)
+               _background_deferrals.fetch_add(1, std::memory_order_relaxed);
             return more_work;
+         }
          // only process up to 1024 objects so that we can yield to
          // other tasks the compactor is doing without too much delay
          auto num_loaded = rcache.pop(read_ids, 1024);
@@ -2327,6 +2349,7 @@ namespace sal
              !ses.try_ensure_background_space(std::min<uint64_t>(
                  allocator_session::fresh_allocation_capacity, live + 1024 * 1024)))
          {
+            _background_deferrals.fetch_add(1, std::memory_order_relaxed);
             usleep(1000);
             return;
          }
@@ -2438,6 +2461,13 @@ namespace sal
          // It was refused before the object's copy was allocated, so nothing is half
          // moved: what was moved is moved, the rest stays in this segment, which is
          // left as it is (compactable, not recycled) for a later pass.
+         usleep(1000);
+         return;
+      }
+      catch (const std::system_error&)
+      {
+         // The same when the file could not be extended for another reason (an I/O
+         // error): refused at the same place, nothing half moved.
          usleep(1000);
          return;
       }
@@ -2867,6 +2897,7 @@ namespace sal
       u.last_reservation_error = _last_reservation_error.load(std::memory_order_relaxed);
       u.available_segments     = _seg_avail.load(std::memory_order_relaxed);
       u.refusals_inside_writes = _refusals_inside_writes.load(std::memory_order_relaxed);
+      u.background_deferrals   = _background_deferrals.load(std::memory_order_relaxed);
       return u;
    }
 
@@ -3302,13 +3333,16 @@ namespace sal
 
    /**
     * Take a prepared segment. `promised`: the session holds a promise for it
-    * (claim_segments), so it exists and only has to reach a queue. Without a promise
-    * (an allocation no operation announced, or one that outgrew what its operation
-    * announced) the session takes whatever there is, the reserve included, and waits
-    * for the store to grow when there is nothing.
+    * (claim_segments), so it exists and only has to reach a queue.
     *
-    * Only that second case can fail: once the provider has looked and found the store
-    * unable to grow, with both queues empty, for a whole second.
+    * Without a promise (a session that announces nothing; a write that outgrew what it
+    * announced, which the engine's writes do not and debug builds assert) a writer or a
+    * remove is given one here, by the same arithmetic as any other: it leaves the
+    * reserve of its role alone, waits for the store to grow when the limits allow it,
+    * and gets storage_full when they do not. The compactor takes whatever there is.
+    *
+    * Past the promise only the compactor can fail: once the provider has looked and
+    * found the store unable to grow, with both queues empty.
     */
    segment_number allocator::acquire_segment(bool alloc_to_pinned, bool promised, space_role role)
    {
@@ -3325,8 +3359,16 @@ namespace sal
                                     : provider_state.ready_pinned_segments;
       if (!promised)
       {
-         _seg_avail.fetch_sub(1, std::memory_order_acq_rel);
-         _seg_promised.fetch_add(1, std::memory_order_relaxed);
+         if (role != space_role::background)
+         {
+            _unannounced_takes.fetch_add(1, std::memory_order_relaxed);
+            claim_segments(1, role);  // or storage_full: the reserve is not for this
+         }
+         else
+         {
+            _seg_avail.fetch_sub(1, std::memory_order_acq_rel);
+            _seg_promised.fetch_add(1, std::memory_order_relaxed);
+         }
       }
       auto taken = [&](segment_number seg) {
          _seg_promised.fetch_sub(1, std::memory_order_relaxed);

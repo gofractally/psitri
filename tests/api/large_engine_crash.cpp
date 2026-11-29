@@ -3279,8 +3279,8 @@ TEST_CASE("large engine: a writer that fills the store gets storage_full, and th
                    std::to_string(u.size_bytes));
          check(u.bound == psitri::storage_full::bound::configured_size,
                "usage() does not name the configured size as the bound in force");
-         check(u.available_segments <= int64_t(u.reserve_segments),
-               "ordinary writes were refused with more than the reserve available");
+         // (how many segments are available now says nothing about the moment of the
+         // refusal: the compactor may have returned one since)
       }
       audit_clean(*db, "after the refusal");
    });

@@ -1510,6 +1510,7 @@ namespace start_ver::kv
       detail2::free_chain_lines_(a, vl.clone_head);
       vl.reset();
       _ws->_t.allocator_mut().vtxn = 0;
+      _tx.close();  // the session may start its next transaction
    }
 
    inline void transaction::commit()
@@ -1552,6 +1553,7 @@ namespace start_ver::kv
       for (auto it = _roots.rbegin(); it != _roots.rend(); ++it)
          it->lock.unlock();
       _roots.clear();
+      _tx.close();  // the session may start its next transaction
       if (!db->_drain_thread.joinable())
          db->drain_();  // no thread: drain inline on the writer
    }

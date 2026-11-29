@@ -1017,7 +1017,6 @@ namespace detail  // implementation types & node helpers — not part of the pub
                {
                   if constexpr (WideStems) pslot = slot;
                   slot               = cs;
-                  assert(pdep_ < 72);
                   path_.ensure(pdep_ + 1);
                   path_[pdep_++] = slot;
                   ++depth;
@@ -1215,7 +1214,6 @@ namespace detail  // implementation types & node helpers — not part of the pub
                   {
                      if constexpr (WideStems) pslot = slot;
                      slot           = reinterpret_cast<packed_ptr*>(P + 2);  // the next-pointer slot
-                     assert(pdep_ < 72);
                      path_.ensure(pdep_ + 1);
                   path_[pdep_++] = slot;
                      depth += PP.size();
@@ -1290,7 +1288,6 @@ namespace detail  // implementation types & node helpers — not part of the pub
                         }
                      if constexpr (WideStems) pslot = slot;
                      slot           = &s->branch[i];
-                     assert(pdep_ < 72);
                      path_.ensure(pdep_ + 1);
                   path_[pdep_++] = slot;
                      ++depth;
@@ -1348,7 +1345,6 @@ namespace detail  // implementation types & node helpers — not part of the pub
                   {
                      if constexpr (WideStems) pslot = slot;
                      slot           = cs;
-                     assert(pdep_ < 72);
                      path_.ensure(pdep_ + 1);
                   path_[pdep_++] = slot;
                      depth += 2;
@@ -1405,7 +1401,6 @@ namespace detail  // implementation types & node helpers — not part of the pub
                   {
                      if constexpr (WideStems) pslot = slot;
                      slot           = hcs;
-                     assert(pdep_ < 72);
                      path_.ensure(pdep_ + 1);
                   path_[pdep_++] = slot;
                      ++depth;
@@ -1445,7 +1440,6 @@ namespace detail  // implementation types & node helpers — not part of the pub
                   {
                      if constexpr (WideStems) pslot = slot;
                      slot           = cs;
-                     assert(pdep_ < 72);
                      path_.ensure(pdep_ + 1);
                   path_[pdep_++] = slot;
                      ++depth;

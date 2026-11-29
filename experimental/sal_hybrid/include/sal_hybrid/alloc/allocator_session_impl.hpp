@@ -97,7 +97,7 @@ namespace sal_hybrid
    {
       assert(check_thread_ownership());
       assert(size >= sizeof(T));
-      assert(size % 64 == 0);
+      assert(size % cacheline_size == 0);  // the grain of this allocator (32 bytes)
       static_assert(std::is_base_of_v<alloc_header, T>, "T must derive from alloc_header");
 
       allocation palloc = _ptr_alloc.alloc(hint);
@@ -131,7 +131,7 @@ namespace sal_hybrid
                                                           auto&&... args)
    {
       assert(size >= sizeof(To));
-      assert(size % 64 == 0);
+      assert(size % cacheline_size == 0);  // the grain of this allocator (32 bytes)
       static_assert(std::is_base_of_v<alloc_header, To>, "To must derive from alloc_header");
       static_assert(std::is_base_of_v<alloc_header, From>, "From must derive from alloc_header");
 
@@ -169,7 +169,7 @@ namespace sal_hybrid
                                                                 auto&&... args)
    {
       assert(size >= sizeof(To));
-      assert(size % 64 == 0);
+      assert(size % cacheline_size == 0);  // the grain of this allocator (32 bytes)
       static_assert(std::is_base_of_v<alloc_header, To>, "To must derive from alloc_header");
       static_assert(std::is_base_of_v<alloc_header, From>, "From must derive from alloc_header");
 

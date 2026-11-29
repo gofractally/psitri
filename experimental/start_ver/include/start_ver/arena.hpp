@@ -196,6 +196,9 @@ namespace start_ver
       transaction_t(transaction_t&& o) noexcept : _s(o._s) { o._s = nullptr; }
       transaction_t(const transaction_t&) = delete;
       ~transaction_t();
+      /// The transaction is over (committed or aborted): the session may start its
+      /// next one while this object is still in scope.
+      void close() noexcept;
 
       line_idx alloc_lines(uint32_t n);  // 1..64, word-confined; all n refs = 1
       void     commit();
@@ -801,8 +804,14 @@ namespace start_ver
    template <class Geo>
    inline transaction_t<Geo>::~transaction_t()
    {
+      close();
+   }
+   template <class Geo>
+   inline void transaction_t<Geo>::close() noexcept
+   {
       if (_s)
          _s->_txn_open = false;
+      _s = nullptr;
    }
    template <class Geo>
    inline arena_t<Geo>& transaction_t<Geo>::store() noexcept

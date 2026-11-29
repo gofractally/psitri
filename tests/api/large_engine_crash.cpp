@@ -31,6 +31,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <execinfo.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -1791,7 +1792,15 @@ TEST_CASE("large engine: death at every crash point", "[large-crash][points]")
        {"clone:saturated_reborn", "255 live versions: the [versions] case dies here"},
        {"provider:growth_refused", "the store at its limit: the [full] case dies here"},
        {"segment:refused", "a writer refused at the limit: the [full] case dies here"},
-       {"segment:none_left", "promised room that did not come: the [full] case dies here"},
+       {"segment:none_left", "needs an allocation no operation announced, on a store that "
+                             "cannot grow: every write announces what it needs"},
+       {"open:header_built", "passed when a store is created: the [creation] case dies here"},
+       {"provider:demand_grown", "a value of many segments: the [full] case dies here"},
+       {"block:reservation_refused", "a refused reservation: the [full] case dies here"},
+       {"cb:zone_growth_refused", "a zone of control blocks the disk has no room for: the "
+                                  "[full] case dies here"},
+       {"segment:metadata_refused", "no control block left and no zone to be had: the "
+                                    "[full] case dies here"},
    };
    // Passed only when two threads race; died at when the race happens to come up.
    static const std::set<std::string> rare = {"segment:unallocated"};
@@ -1858,6 +1867,14 @@ namespace
       {
          ::close(fds[0]);
          g_out = fds[1];
+         if (env_u64("LGE_CRASH_BACKTRACE", 0))
+            for (int sig : {SIGBUS, SIGSEGV, SIGABRT})
+               ::signal(sig, [](int s) {
+                  void* frames[48];
+                  ::backtrace_symbols_fd(frames, ::backtrace(frames, 48), 2);
+                  ::signal(s, SIG_DFL);
+                  ::raise(s);
+               });
          try
          {
             fn();
@@ -3190,12 +3207,20 @@ namespace
    }
    void audit_clean(database& db, const std::string& when)
    {
+      // Releases are finished by the release thread; an object that is still queued is
+      // not a leak. Wait until every queue of every session is empty and nothing is in
+      // flight (the audit itself only waits for the engine's own session).
+      auto&      alloc    = db.underlying_allocator();
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      while (alloc.total_pending_releases() != 0 && std::chrono::steady_clock::now() < deadline)
+         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       const auto a = audit(db, true);
       check(a.error.empty(), "audit " + when + ": " + a.error);
    }
    // Run `fn(report)` in a child; `report(n)` tells the parent that n commits returned.
    template <class Fn>
-   std::string in_reporting_child(uint32_t& committed, std::vector<std::string>& notes, Fn&& fn)
+   std::string in_reporting_child(uint32_t& committed, std::vector<std::string>& notes, Fn&& fn,
+                                  int timeout_s = 120)
    {
       int fds[2];
       if (::pipe(fds) != 0)
@@ -3207,7 +3232,7 @@ namespace
             if (::write(fds[1], &n, 4) != 4)
                child_fail("cannot report");
          });
-      });
+      }, timeout_s);
       g_notes = nullptr;
       ::close(fds[1]);
       committed = 0;
@@ -3572,9 +3597,13 @@ TEST_CASE("large engine: a full store is still compacted", "[large-crash][full]"
    REQUIRE(failure == "");
 }
 
-// A limit below the store's size: the store opens (the Small Engine refuses such an open;
-// here the file is mapped whatever the limit, because the limit is not what sizes the
-// mapping), reports the limit it is over, takes no ordinary write, and can be made smaller.
+// A limit at or below the store's size. The store opens whatever the limit is (the Small
+// Engine refuses such an open; here the limit does not size the mapping) and reads; it
+// cannot grow, and max_database_size is never exceeded, not even for the reserve. So what
+// can be done to it depends on what it has free: with nothing free, as after a clean close
+// (which gives the free end of the file back), no write and no remove has a segment to
+// start in, and the ways out are to drop a root, which allocates nothing, or to give the
+// store a limit with at least its reserve (128 MiB) above its size.
 TEST_CASE("large engine: a store opened with a limit below its size opens and cannot grow",
           "[large-crash][full]")
 {
@@ -3586,14 +3615,15 @@ TEST_CASE("large engine: a store opened with a limit below its size opens and ca
       auto ws = db->start_write_session();
       std::optional<psitri::storage_full> why;
       fill(*ws, 0, 0, 200, why, report);
+      fill(*ws, 1, 0, 20, why);
    });
    REQUIRE(failure == "");
    REQUIRE(n == 200);
+   const int64_t low = int64_t(96) << 20;
    wait_for_store_lock(dir.path);
    failure = in_child([&] {
-      const int64_t low = int64_t(96) << 20;
-      auto db = database::open(dir.path, psitri::open_mode::open_existing, full_config(low));
-      const auto u = db->usage();
+      auto       db = database::open(dir.path, psitri::open_mode::open_existing, full_config(low));
+      const auto u  = db->usage();
       check(u.size_bytes > uint64_t(low) && u.limit_bytes == uint64_t(low),
             "usage() reports size " + std::to_string(u.size_bytes) + " limit " +
                 std::to_string(u.limit_bytes));
@@ -3601,24 +3631,52 @@ TEST_CASE("large engine: a store opened with a limit below its size opens and ca
       {
          auto ws = db->start_write_session();
          std::optional<psitri::storage_full> why;
-         // what the open found free is the reserve at most, and no session has a segment
-         // yet: ordinary writes are refused at once
          const uint32_t more = fill(*ws, 0, n, 400, why);
-         check(more == n, std::to_string(more - n) + " values went into a store over its limit");
          check(why.has_value() && why->which == psitri::storage_full::bound::configured_size &&
                    why->limit_bytes == uint64_t(low),
-               "writing past a lowered limit was not refused with it (" +
-                   std::to_string(more - n) + " more values fitted)");
-         // (it may add its reserve of four segments on top of the size it was opened
-         // with: there is no room for one under a limit the store is already over)
-         check(db->usage().size_bytes <= u.size_bytes + 4 * uint64_t(sal::segment_size),
-               "the store grew by more than its reserve past where it was opened");
-         for (uint32_t i = 0; i < n; ++i)
+               "writing past a lowered limit was not refused with it");
+         check(more == n, std::to_string(more - n) + " values went into a store over its limit");
+         // nothing is free, so a remove has nowhere to copy a path to either
+         bool refused = false;
          {
             auto tx = ws->start_transaction(0);
-            check(tx.remove(big_key(i)) == 0, "a committed key cannot be removed");
+            try
+            {
+               (void)tx.remove(big_key(0));
+            }
+            catch (const psitri::storage_full&)
+            {
+               refused = true;
+            }
+            tx.abort();
+         }
+         check(refused, "a remove found a segment in a store over its limit with none free");
+         check(db->usage().size_bytes == u.size_bytes, "the store grew past its limit");
+         // dropping a root needs no segment, and gives the store room again
+         {
+            auto tx = ws->start_transaction(0);
+            tx.primary().set_root({});
             tx.commit();
          }
+         uint32_t removed = 0;
+         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+         while (removed < 20 && std::chrono::steady_clock::now() < deadline)
+         {
+            auto tx = ws->start_transaction(1);
+            try
+            {
+               check(tx.remove(big_key(removed)) == 0, "a value of root 1 is missing");
+               tx.commit();
+               ++removed;
+            }
+            catch (const psitri::storage_full&)
+            {
+               tx.abort();  // (the dropped tree's segments are still on their way back)
+               std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+         }
+         check(removed == 20, "after a root was dropped, removes still found no room");
+         check(db->usage().size_bytes <= u.size_bytes, "the store grew past its limit");
       }
       audit_clean(*db, "under a lowered limit");
    });
@@ -3626,9 +3684,9 @@ TEST_CASE("large engine: a store opened with a limit below its size opens and ca
    // and read-only, with the same low limit
    wait_for_store_lock(dir.path);
    failure = in_child([&] {
-      auto db = database::open(dir.path, psitri::open_mode::read_only, full_config(int64_t(96) << 20));
+      auto db = database::open(dir.path, psitri::open_mode::read_only, full_config(low));
       auto rs = db->start_read_session();
-      auto c  = rs->create_cursor(0);
+      auto c  = rs->create_cursor(1);
       (void)c.seek_begin();
    });
    REQUIRE(failure == "");
@@ -3660,19 +3718,22 @@ TEST_CASE("large engine: a full disk refuses writes by the margin, and growth re
          check(why.has_value(), "the store kept growing on a full disk");
          note(describe(*why));
          check(why->which == psitri::storage_full::bound::disk_space, "the bound is not the disk");
-         check(why->disk_free_bytes == uint64_t(280) << 20 &&
+         check(why->disk_free_bytes <= uint64_t(280) << 20 &&
+                   why->disk_free_bytes >= uint64_t(280 - 128) << 20 &&
                    why->disk_margin_bytes == uint64_t(256) << 20 && why->os_error == 0,
                "the numbers of the refusal are not the disk's");
          check(std::string(why->what()).find("min_free_disk_space") != std::string::npos,
                "the message does not name the option");
          const auto u = db->usage();
          check(u.bound == psitri::storage_full::bound::disk_space && u.cannot_grow &&
-                   u.disk_free_bytes == uint64_t(280) << 20,
+                   u.disk_free_bytes == why->disk_free_bytes,
                "usage() does not report the disk as the bound in force");
-         check(u.limit_bytes == u.size_bytes + (uint64_t(280 - 256) << 20),
+         check(u.limit_bytes == u.size_bytes + (u.disk_free_bytes > u.min_free_disk_space
+                                                    ? u.disk_free_bytes - u.min_free_disk_space
+                                                    : 0),
                "the limit in force is not size + free - margin");
          // Ordinary writes got nothing from the disk; the reserve of four segments may
-         // come out of the margin (the seam's free space does not shrink when it does).
+         // come out of the margin.
          check(u.size_bytes <= size_then + 4 * uint64_t(sal::segment_size),
                "the store grew by " + std::to_string((u.size_bytes - size_then) >> 20) +
                    " MiB on a disk with 24 MiB above the margin");
@@ -3801,12 +3862,10 @@ TEST_CASE("large engine: raising max_database_size on an open store lets it grow
    REQUIRE(failure == "");
 }
 
-// The one place a write can be refused after it has begun: the store was promised room
-// that the filesystem then did not give (the disk filled between the check and the
-// growth). A value of many segments is the case that needs growth it cannot have ready.
-// The write is refused part-way; what it had allocated is released, and nothing leaks.
-TEST_CASE("large engine: a large value whose promised room does not materialise is refused "
-          "and leaves nothing",
+// A value of many segments needs segments the store does not keep ready. They are added
+// BEFORE the write starts (the writer is promised only segments that exist), so a disk
+// that fills up in the meantime refuses the write whole, and it has changed nothing.
+TEST_CASE("large engine: a large value the store cannot hold is refused before it is begun",
           "[large-crash][full]")
 {
    temporary_directory dir;
@@ -3820,16 +3879,10 @@ TEST_CASE("large engine: a large value whose promised room does not materialise 
          auto     ws = db->start_write_session();
          uint32_t n  = fill(*ws, 0, 0, 20, why);
          check(n == 20 && !why, "an empty store refused a write");
-         // Admitted while the limits still say the store can grow (the provider's queues
-         // are full, so it has not asked the filesystem since the failures began), then
-         // refused when the growth does not come. Whether a given attempt is refused
-         // before it starts or part-way depends on that timing; one part-way is wanted.
-         bool part_way = false;
-         for (int attempt = 0; attempt < 20 && !part_way; ++attempt)
+         const auto objects = db->engine_for_testing().object_count();
+         alloc.testing_fail_reservations(1u << 30, ENOSPC);
+         for (int attempt = 0; attempt < 3; ++attempt)
          {
-            alloc.testing_fail_reservations(0, 0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            alloc.testing_fail_reservations(1u << 30, ENOSPC);
             auto tx      = ws->start_transaction(0);
             bool refused = false;
             try
@@ -3838,14 +3891,19 @@ TEST_CASE("large engine: a large value whose promised room does not materialise 
             }
             catch (const psitri::storage_full& e)
             {
-               refused  = true;
-               part_way = std::string(e.what()).find("cannot give a segment:") != std::string::npos;
-               describe(e);
+               refused = true;
+               check(std::string(e.what()).find("cannot give a write the segments") !=
+                         std::string::npos,
+                     std::string("refused after it had begun: ") + e.what());
+               check(e.os_error == ENOSPC, "the refusal does not carry the reservation's error");
             }
             check(refused, "360 MiB went into a store that could not grow");
+            check(!tx.template get<std::string>("huge"), "the refused value is in the transaction");
             tx.abort();
          }
-         check(part_way, "no attempt was refused after it had begun");
+         db->wait_for_compactor();
+         check(db->engine_for_testing().object_count() == objects,
+               "the refused writes left objects behind");
          check(damaged_in(*db, 0, 0, n) == 0, "committed values are missing or damaged");
          alloc.testing_fail_reservations(0, 0);
          {
@@ -3857,7 +3915,7 @@ TEST_CASE("large engine: a large value whose promised room does not materialise 
          auto v  = rs->create_cursor(0).get<std::string>("huge");
          check(v && *v == huge, "the large value does not read back");
       }
-      audit_clean(*db, "after a large value was refused part-way");
+      audit_clean(*db, "after a large value was refused");
    }, 300);
    REQUIRE(failure == "");
 }
@@ -3870,13 +3928,20 @@ TEST_CASE("large engine: a large value whose promised room does not materialise 
 // claimed and lost), and the store works.
 namespace
 {
-   void die_at_the_limit(const std::string& point, uint64_t at, bool reservations_fail,
-                         bool huge_value)
+   enum limit_kind
+   {
+      at_size,           // max_database_size
+      at_reservation,    // every block reservation refused
+      at_partial,        // refused after the file had already been made longer
+      at_large_value,    // a value of many segments: the provider adds them on demand
+      at_control_blocks  // no control block left and no zone to be had
+   };
+   void die_at_the_limit(const std::string& point, uint64_t at, limit_kind kind)
    {
       temporary_directory      dir;
       uint32_t                 committed = 0;
       std::vector<std::string> notes;
-      const int64_t            limit = reservations_fail || huge_value ? int64_t(4) << 30 : ceiling;
+      const int64_t            limit = kind == at_size ? ceiling : int64_t(4) << 30;
       auto ended = in_reporting_child(committed, notes, [&](auto report) {
          crash::install();
          auto  db    = database::open(dir.path, psitri::open_mode::create_or_open, full_config(limit));
@@ -3885,31 +3950,23 @@ namespace
          std::optional<psitri::storage_full> why;
          uint32_t n = fill(*ws, 0, 0, 20, why, report);
          crash::arm(point, at);
-         if (reservations_fail)
+         if (kind == at_reservation)
             alloc.testing_fail_reservations(1u << 30, ENOSPC);
-         if (huge_value)
+         if (kind == at_partial)
+            alloc.testing_fail_reservations(1u << 30, ENOSPC, true);
+         if (kind == at_large_value)
          {
-            // The write must be admitted before the provider has met the failing
-            // reservation (after that it is refused before it starts): let the provider
-            // fill its queues, so that it asks for nothing until the write takes from them.
-            const std::string huge(size_t(360) << 20, 'h');
-            for (int attempt = 0; attempt < 20; ++attempt)
-            {
-               alloc.testing_fail_reservations(0, 0);
-               std::this_thread::sleep_for(std::chrono::milliseconds(50));
-               alloc.testing_fail_reservations(1u << 30, ENOSPC);
-               auto tx = ws->start_transaction(0);
-               try
-               {
-                  tx.upsert("huge", huge);
-               }
-               catch (const psitri::storage_full&)
-               {
-               }
-               tx.abort();
-            }
+            const std::string huge(size_t(700) << 20, 'h');
+            auto              tx = ws->start_transaction(1);
+            tx.upsert("huge", huge);
+            tx.commit();
          }
-         n = fill(*ws, 0, n, 4000, why, report);
+         if (kind == at_control_blocks)
+         {
+            alloc.testing_fail_zone_growth(1u << 30, ENOSPC);
+            alloc.testing_withhold_control_blocks(uint64_t(1) << 40);
+         }
+         n = fill(*ws, 0, n, kind == at_large_value ? 40 : 4000, why, report);
          // refused: again and again, and a remove, so that every refusal path is passed
          for (int i = 0; i < 40; ++i)
             fill(*ws, 0, n, 1, why);
@@ -3955,29 +4012,1300 @@ namespace
 TEST_CASE("large engine: death as the provider records that the store cannot grow",
           "[large-crash][full][full-death]")
 {
-   die_at_the_limit("provider:growth_refused", 1, false, false);
-   die_at_the_limit("provider:growth_refused", 25, false, false);
-   die_at_the_limit("provider:growth_refused", 3, true, false);
+   die_at_the_limit("provider:growth_refused", 1, at_size);
+   die_at_the_limit("provider:growth_refused", 25, at_size);
+   die_at_the_limit("provider:growth_refused", 3, at_reservation);
 }
 TEST_CASE("large engine: death as a writer is refused", "[large-crash][full][full-death]")
 {
-   die_at_the_limit("segment:refused", 1, false, false);
-   die_at_the_limit("segment:refused", 2, false, false);
-   die_at_the_limit("segment:refused", 1, true, false);
+   die_at_the_limit("segment:refused", 1, at_size);
+   die_at_the_limit("segment:refused", 2, at_size);
+   die_at_the_limit("segment:refused", 1, at_reservation);
 }
 TEST_CASE("large engine: death between the reservation of a segment's blocks and its use",
           "[large-crash][full][full-death]")
 {
-   die_at_the_limit("block:space_reserved", 6, false, false);
-   die_at_the_limit("provider:growing", 4, false, false);
-   die_at_the_limit("provider:file_grown", 5, false, false);
+   die_at_the_limit("block:space_reserved", 6, at_size);
+   die_at_the_limit("provider:growing", 4, at_size);
+   die_at_the_limit("provider:file_grown", 5, at_size);
 }
-TEST_CASE("large engine: death as a write gives up on room it was promised",
+// A reservation the filesystem refuses after it has already made the file longer: the
+// process dies before the file is cut back. The next open finds a file that ends inside
+// a segment, drops the partial segment and carries on.
+TEST_CASE("large engine: death between a refused reservation and the trim that follows it",
           "[large-crash][full][full-death]")
 {
-   die_at_the_limit("segment:none_left", 1, false, true);
+   die_at_the_limit("block:reservation_refused", 1, at_partial);
+   die_at_the_limit("block:reservation_refused", 7, at_partial);
+}
+TEST_CASE("large engine: death while segments are added for a value of many segments",
+          "[large-crash][full][full-death]")
+{
+   die_at_the_limit("provider:demand_grown", 1, at_large_value);
+   die_at_the_limit("provider:demand_grown", 9, at_large_value);
+}
+TEST_CASE("large engine: death as a write is refused for want of control blocks",
+          "[large-crash][full][full-death]")
+{
+   die_at_the_limit("cb:zone_growth_refused", 1, at_control_blocks);
+   die_at_the_limit("segment:metadata_refused", 1, at_control_blocks);
 }
 
+
+
+// ── more of the store at its limit ──────────────────────────────────────────────────────
+// Several writers at once, each on its own root, fill the store together and are all
+// refused; nothing any of them committed is lost, and the reserve is still there: no
+// writer's promise or segment took it.
+TEST_CASE("large engine: several writers reach the limit together", "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config());
+      constexpr uint32_t    writers = 4;
+      std::atomic<uint32_t> done[writers]{};
+      std::string           errors[writers];
+      {
+         std::vector<std::thread> threads;
+         for (uint32_t w = 0; w < writers; ++w)
+            threads.emplace_back([&, w] {
+               try
+               {
+                  auto ws = db->start_write_session();
+                  std::optional<psitri::storage_full> why;
+                  done[w] = fill(*ws, w, 0, 4000, why);
+                  if (!why)
+                     errors[w] = "was never refused";
+                  // refused: removes of its own keys still work, from the reserve
+                  for (uint32_t i = 0; i < 4 && i < done[w]; ++i)
+                  {
+                     auto tx = ws->start_transaction(w);
+                     if (tx.remove(big_key(i)) != 0)
+                        errors[w] = "a committed key is missing";
+                     tx.commit();
+                  }
+               }
+               catch (const std::exception& e)
+               {
+                  errors[w] = std::string("exception: ") + e.what();
+               }
+            });
+         for (auto& t : threads)
+            t.join();
+      }
+      uint32_t total = 0;
+      for (uint32_t w = 0; w < writers; ++w)
+      {
+         check(errors[w].empty(), "writer " + std::to_string(w) + ": " + errors[w]);
+         check(damaged_in(*db, w, 4, done[w]) == 0, "a writer's committed values are damaged");
+         total += done[w];
+      }
+      const auto u = db->usage();
+      note(std::to_string(total) + " values from 4 writers, size " +
+           std::to_string(u.size_bytes >> 20) + " MiB, " + std::to_string(u.available_segments) +
+           " segments available");
+      check(u.size_bytes <= uint64_t(ceiling), "the store grew past its limit");
+      check(total > 150, "four writers together committed only " + std::to_string(total));
+      audit_clean(*db, "after four writers were refused");
+   });
+   REQUIRE(failure == "");
+}
+
+// The reserve is for removes. A segment a remove opened out of it is not one ordinary
+// writes may go on into: however a caller alternates removes and writes, the ordinary
+// writes it gets in are those the removes made room for.
+namespace
+{
+   // Segments the session has opened so far.
+   template <class Session>
+   uint64_t ws_segments(Session& ws)
+   {
+      return ws.allocator_session_for_testing().seg_alloc_count();
+   }
+}  // namespace
+TEST_CASE("large engine: ordinary writes do not go into a segment taken from the reserve",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   std::vector<std::string> notes;
+   uint32_t                 unused = 0;
+   const auto failure = in_reporting_child(unused, notes, [&](auto) {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config());
+      // nothing is compacted: what is refused stays refused unless the reserve is used
+      db->underlying_allocator().stop_compactor_thread();
+      std::optional<psitri::storage_full> why;
+      auto     ws = db->start_write_session();
+      // keys to remove later: enough that copying their pages needs more than a segment's tail
+      uint32_t small = 6000;
+      {
+         auto tx = ws->start_transaction(2);
+         for (uint32_t i = 0; i < small; ++i)
+            tx.upsert(key_of(i), std::string(300, 's'));
+         tx.commit();
+      }
+      uint32_t n = fill(*ws, 0, 0, 4000, why);
+      check(why.has_value(), "the store did not fill");
+      // small keys until those are refused too: the session's segment has no room left
+      for (;; ++small)
+      {
+         auto tx = ws->start_transaction(2);
+         try
+         {
+            tx.upsert(key_of(small), std::string(3000, 's'));
+         }
+         catch (const psitri::storage_full&)
+         {
+            tx.abort();
+            break;
+         }
+         tx.commit();
+         check(small < 100000, "small keys never filled the session's segment");
+      }
+      check(small > 0 || n > 300, "nothing to remove");
+      const auto before = db->usage();
+      // remove, then write, again and again. The removes copy paths; when the session's
+      // segment has no room for the next copy, the remove opens a segment of the reserve.
+      uint32_t got_in = 0, removes = 0, opened = 0;
+      for (uint32_t round = 0; round < small + n; ++round)
+      {
+         const uint64_t segments_before = ws_segments(*ws);
+         bool           reserve_used_up = false;
+         {
+            auto tx = ws->start_transaction(round < small ? 2 : 0);
+            try
+            {
+               (void)tx.remove(round < small ? key_of(round) : big_key(round - small));
+               tx.commit();
+               ++removes;
+            }
+            catch (const psitri::storage_full&)
+            {
+               tx.abort();
+               reserve_used_up = true;  // (nothing is compacted here: the removes' two are gone)
+            }
+         }
+         if (reserve_used_up)
+            break;
+         opened += uint32_t(ws_segments(*ws) - segments_before);
+         std::optional<psitri::storage_full> refused;
+         got_in += fill(*ws, 1, got_in, 1, refused) - got_in;
+      }
+      const auto after = db->usage();
+      note(std::to_string(removes) + " removes, each followed by a write of 1 MiB: the removes "
+           "opened " + std::to_string(opened) + " segments of the reserve, " +
+           std::to_string(got_in) + " writes got in; segments available " +
+           std::to_string(before.available_segments) + " -> " +
+           std::to_string(after.available_segments));
+      check(opened >= 1, "no remove had to open a segment: the case was not exercised");
+      check(got_in == 0, std::to_string(got_in) +
+                             " MiB of ordinary writes went into the removes' reserve");
+      check(after.available_segments >= int64_t(sal::allocator::compactor_reserve_segments),
+            "the compactor's segments were taken");
+   });
+   for (auto& n : notes)
+      std::printf("reserve and ordinary writes: %s\n", n.c_str());
+   REQUIRE(failure == "");
+}
+
+// The calls other than upsert and remove that write: each is refused before it has
+// changed anything, and what the caller passed in is still the caller's.
+TEST_CASE("large engine: upsert_subtree, create_subtree and remove_range_counted at the limit",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto  db    = database::open(dir.path, psitri::open_mode::create_or_open,
+                                   full_config(int64_t(4) << 30));
+      auto& alloc = db->underlying_allocator();
+      auto  ws    = db->start_write_session();
+      // a root with keys, and a tree to attach, built while there is room
+      {
+         auto tx = ws->start_transaction(3);
+         for (uint32_t i = 0; i < 3000; ++i)
+            tx.upsert(key_of(i), std::string(100, char('a' + i % 26)));
+         auto& sub = tx.create_subtree("sub/kept");
+         sub.upsert("inside", "value");
+         tx.commit();
+      }
+      auto detached = ws->get_root(3).get_subtree("sub/kept");
+      check(bool(detached), "the subtree to attach is not there");
+      const auto objects = [&] {
+         db->wait_for_compactor();
+         return db->engine_for_testing().object_count();
+      };
+      const auto before = objects();
+      uint64_t   keys   = 0;
+      const auto content = [&] {
+         auto rs = db->start_read_session();
+         auto c  = rs->create_cursor(3);
+         return content_hash(c, keys);
+      };
+      const auto hash = content();
+      // no control block to be had and no zone: every write is refused at its start
+      alloc.testing_fail_zone_growth(1u << 30, ENOSPC);
+      alloc.testing_withhold_control_blocks(uint64_t(1) << 40);
+      auto refused = [&](const char* what, auto&& write) {
+         auto tx   = ws->start_transaction(3);
+         bool full = false;
+         try
+         {
+            write(tx);
+         }
+         catch (const psitri::storage_full& e)
+         {
+            full = true;
+            check(e.which == psitri::storage_full::bound::disk_space && e.os_error == ENOSPC,
+                  std::string(what) + ": the refusal does not carry the zone's error");
+         }
+         check(full, std::string(what) + " was not refused");
+         uint64_t   n = 0;
+         auto       c = tx.snapshot_cursor();
+         check(content_hash(c, n) == hash, std::string(what) + " changed the transaction's tree");
+         tx.abort();
+      };
+      refused("upsert", [](auto& tx) { tx.upsert("new", "value"); });
+      refused("remove", [](auto& tx) { (void)tx.remove(key_of(1)); });
+      refused("remove_range_counted",
+              [](auto& tx) { (void)tx.remove_range_counted("", psitri::above_every_key); });
+      {
+         // create_subtree(key) on a transaction only opens a handle (nothing is stored
+         // until commit writes it back), so it is not refused; the commit is.
+         auto tx = ws->start_transaction(3);
+         (void)tx.create_subtree("sub/new");
+         bool full = false;
+         try
+         {
+            tx.commit();
+         }
+         catch (const psitri::storage_full&)
+         {
+            full = true;
+         }
+         check(full, "a commit that had to write a new subtree back was not refused");
+      }
+      refused("upsert_subtree", [&](auto& tx) { tx.upsert_subtree("sub/again", detached); });
+      {
+         // the subtree handed over by value (moved): refused, it is still the caller's
+         auto mine = detached;
+         auto tx   = ws->start_transaction(3);
+         bool full = false;
+         try
+         {
+            tx.upsert_subtree("sub/moved", std::move(mine));
+         }
+         catch (const psitri::storage_full&)
+         {
+            full = true;
+         }
+         check(full, "upsert_subtree of a moved tree was not refused");
+         check(bool(mine), "the refused upsert_subtree took the caller's tree");
+         tx.abort();
+         auto v = mine.template get<std::string>("inside");
+         check(v && *v == "value", "the caller's tree is not what it was");
+      }
+      {
+         // commit with a subtree handle open writes the handle back: that is a write
+         alloc.testing_withhold_control_blocks(0);
+         auto  tx  = ws->start_transaction(3);
+         auto& sub = tx.open_subtree("sub/kept");
+         sub.upsert("more", "value");
+         alloc.testing_withhold_control_blocks(uint64_t(1) << 40);
+         bool full = false;
+         try
+         {
+            tx.commit();
+         }
+         catch (const psitri::storage_full&)
+         {
+            full = true;
+         }
+         check(full, "a commit that had to write a subtree back was not refused");
+      }
+      check(content() == hash, "a refused write changed the committed root");
+      check(objects() == before, "refused writes left " + std::to_string(objects() - before) +
+                                     " objects behind");
+      // room again: the same calls work
+      alloc.testing_withhold_control_blocks(0);
+      alloc.testing_fail_zone_growth(0, 0);
+      {
+         auto tx = ws->start_transaction(3);
+         tx.upsert_subtree("sub/again", detached);
+         (void)tx.create_subtree("sub/new");
+         check(tx.remove_range_counted("k/", "k0") > 0, "the range removed nothing");
+         tx.commit();
+      }
+      detached = {};
+      ws.reset();
+      audit_clean(*db, "after refused subtree and range writes");
+   });
+   REQUIRE(failure == "");
+}
+
+// A zone of control blocks that cannot be added is no reason to refuse a write while the
+// zones there are have room: the allocator goes on with them. (Before, every allocation
+// made once the first zone was half used tried to add a zone and failed with it.)
+TEST_CASE("large engine: a control-block zone the disk has no room for does not stop writes "
+          "while slots are free",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto  db    = database::open(dir.path, psitri::open_mode::create_or_open,
+                                   full_config(int64_t(4) << 30));
+      auto& alloc = db->underlying_allocator();
+      auto  ws    = db->start_write_session();
+      alloc.testing_fail_zone_growth(1u << 30, ENOSPC);
+      // free slots just above what a write is assumed to need: admitted
+      const uint64_t zone = sal::detail::ptrs_per_zone;
+      std::optional<psitri::storage_full> why;
+      alloc.testing_withhold_control_blocks(zone - 4 * sal::allocator::metadata_slots_per_write);
+      check(fill(*ws, 0, 0, 20, why) == 20 && !why, "refused with control blocks free");
+      // and below it, with no zone to be had: refused before the write starts
+      alloc.testing_withhold_control_blocks(zone - 100);
+      check(fill(*ws, 0, 20, 1, why) == 20 && why, "admitted without control blocks");
+      check(why->which == psitri::storage_full::bound::disk_space && why->os_error == ENOSPC,
+            "the refusal does not carry the zone's error");
+      // a zone can be added again: the write is admitted, and the file grew for it
+      alloc.testing_fail_zone_growth(0, 0);
+      check(fill(*ws, 0, 20, 20, why) == 40 && !why, "refused although a zone could be added");
+      alloc.testing_withhold_control_blocks(0);
+      check(damaged_in(*db, 0, 0, 40) == 0, "values are damaged");
+      ws.reset();
+      audit_clean(*db, "after a refused zone");
+   });
+   REQUIRE(failure == "");
+}
+
+// "The store is full" is one thing; "the file could not be extended" for any other reason
+// is another, and must not be reported as the first: a node stops and waits for space on
+// storage_full, and must not do that for an I/O error.
+TEST_CASE("large engine: an I/O error while growing is not storage_full", "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto  db    = database::open(dir.path, psitri::open_mode::create_or_open,
+                                   full_config(int64_t(4) << 30));
+      auto& alloc = db->underlying_allocator();
+      auto  ws    = db->start_write_session();
+      std::optional<psitri::storage_full> why;
+      uint32_t n = fill(*ws, 0, 0, 20, why);
+      alloc.testing_fail_reservations(1u << 30, EIO);
+      int  code = 0;
+      bool full = false;
+      try
+      {
+         n = fill(*ws, 0, n, 4000, why);
+         full = why.has_value();
+      }
+      catch (const std::system_error& e)
+      {
+         code = e.code().value();
+      }
+      check(!full, "an I/O error was reported as storage_full");
+      check(code == EIO, "the writer was not given the I/O error (got " + std::to_string(code) + ")");
+      check(damaged_in(*db, 0, 0, 20) == 0, "committed values are missing or damaged");
+      // the error gone, the store grows again
+      alloc.testing_fail_reservations(0, 0);
+      const uint32_t first = [&] {
+         auto rs = db->start_read_session();
+         auto c  = rs->create_cursor(0);
+         uint32_t i = 20;
+         while (c.template get<std::string>(big_key(i)))
+            ++i;
+         return i;
+      }();
+      const uint32_t end = fill_patiently(*ws, 0, first, 100, 60);
+      check(end == first + 100, "growth did not resume after the I/O error");
+      ws.reset();
+      audit_clean(*db, "after an I/O error while growing");
+   });
+   REQUIRE(failure == "");
+}
+
+// The limits are in force from the open (they are part of the config) and can be changed
+// at any time after it, also before anything has been written or any session exists.
+TEST_CASE("large engine: storage limits from the config and set before the first session",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto cfg                = full_config(int64_t(256) << 20);
+      cfg.min_free_disk_space = int64_t(7) << 20;
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, cfg);
+      auto u  = db->usage();
+      check(u.max_database_size == uint64_t(256) << 20 && u.min_free_disk_space == uint64_t(7) << 20,
+            "the limits of the config are not in force after open");
+      check(u.size_bytes <= u.max_database_size, "the open grew the store past its limit");
+      db->set_storage_limits(int64_t(384) << 20, int64_t(9) << 20);  // no session yet
+      u = db->usage();
+      check(u.max_database_size == uint64_t(384) << 20 && u.min_free_disk_space == uint64_t(9) << 20,
+            "set_storage_limits before the first session did not take");
+      std::optional<psitri::storage_full> why;
+      auto           ws = db->start_write_session();
+      const uint32_t n  = fill(*ws, 0, 0, 4000, why);
+      check(why && why->limit_bytes == uint64_t(384) << 20,
+            "the store was not refused at the limit set before its first session");
+      check(db->usage().size_bytes <= uint64_t(384) << 20, "the store grew past the limit");
+      // lowered while writers exist and raised again, from another thread
+      std::thread other([&] { db->set_storage_limits(int64_t(512) << 20, int64_t(9) << 20); });
+      other.join();
+      const uint32_t end = fill_patiently(*ws, 0, n, 60, 60);
+      check(end == n + 60, "raising the limit from another thread did not let the store grow");
+      // beyond the address space reserved at open the limit is bounded by it
+      const auto space = db->usage().address_space_bytes;
+      check(space >= uint64_t(1) << 30, "less than four times the limit was reserved");
+      ws.reset();
+      audit_clean(*db, "after the limits were changed");
+   });
+   REQUIRE(failure == "");
+}
+
+// A full store closed and opened again, many times: the file never passes
+// max_database_size. (The reserve used to be allowed on top of whatever size the file had
+// when it was opened, so every restart could add four segments.)
+TEST_CASE("large engine: a full store restarted in a loop does not grow past its limit",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   uint32_t            n = 0;
+   for (int cycle = 0; cycle < 6; ++cycle)
+   {
+      wait_for_store_lock(dir.path);
+      std::vector<std::string> notes;
+      uint32_t                 reported = 0;
+      const auto failure = in_reporting_child(reported, notes, [&](auto report) {
+         auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config());
+         check(db->usage().size_bytes <= uint64_t(ceiling), "opened past its limit");
+         check(damaged_in(*db, 0, 0, n) == 0, "committed values are missing or damaged");
+         auto ws = db->start_write_session();
+         std::optional<psitri::storage_full> why;
+         uint32_t next = fill(*ws, 0, n, 4000, why);
+         check(why.has_value(), "the store did not fill");
+         // use the reserve: removes, each followed by a write that is refused
+         for (uint32_t i = 0; i < 8; ++i)
+         {
+            auto tx = ws->start_transaction(0);
+            try
+            {
+               tx.upsert("r/" + std::to_string(cycle) + "/" + std::to_string(i), "x");
+               tx.commit();
+            }
+            catch (const psitri::storage_full&)
+            {
+               tx.abort();
+            }
+            fill(*ws, 0, next, 1, why);
+         }
+         check(db->usage().size_bytes <= uint64_t(ceiling),
+               "the store is " + std::to_string(db->usage().size_bytes >> 20) + " MiB");
+         report(next);
+      });
+      REQUIRE(failure == "");
+      REQUIRE(reported >= n);
+      n = reported;
+      INFO("cycle " << cycle);
+      REQUIRE(fs::file_size(dir.path / "segs") <= uint64_t(ceiling));
+   }
+}
+
+// What a store looks like to this build when another layout of the mapped `header` file
+// wrote it: refused at open, with an exception of its own type that says so, and nothing
+// in the store read as data or changed. (Before the header carried a stamp, such a store
+// opened, and its free-segment map and queues were read from the wrong bytes.)
+namespace
+{
+   std::string open_refusal(const fs::path& dir, psitri::open_mode mode)
+   {
+      try
+      {
+         auto db = database::open(dir, mode, store_config());
+      }
+      catch (const psitri::incompatible_store& e)
+      {
+         return std::string("incompatible: ") + e.what();
+      }
+      catch (const std::exception& e)
+      {
+         return std::string("other exception: ") + e.what();
+      }
+      return "opened";
+   }
+   std::string file_bytes(const fs::path& file)
+   {
+      std::string out(fs::file_size(file), '\0');
+      const int   fd = ::open(file.c_str(), O_RDONLY);
+      if (fd < 0 || ::read(fd, out.data(), out.size()) != ssize_t(out.size()))
+         throw std::runtime_error("cannot read " + file.string());
+      ::close(fd);
+      return out;
+   }
+}  // namespace
+
+TEST_CASE("large engine: a header of another layout is refused, not read",
+          "[large-crash][format]")
+{
+   temporary_directory dir;
+   auto failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::create_only, store_config());
+      auto ws = db->start_write_session();
+      auto tx = ws->start_transaction(0);
+      fill(tx, 0, 1, 500);
+      tx.commit();
+   });
+   REQUIRE(failure == "");
+   const auto header = dir.path / "header";
+   const auto good   = file_bytes(header);
+   // The layout this branch's first commits had, and the one of main before them: the same
+   // struct without the stamp, that is, everything 16 bytes earlier.
+   {
+      const int fd = ::open(header.c_str(), O_WRONLY);
+      REQUIRE(fd >= 0);
+      REQUIRE(::pwrite(fd, good.data() + 16, good.size() - 16, 0) == ssize_t(good.size() - 16));
+      ::close(fd);
+   }
+   const auto shifted = file_bytes(header);
+   const auto segs    = file_bytes(dir.path / "roots");
+   for (auto mode : {psitri::open_mode::open_existing, psitri::open_mode::create_or_open,
+                     psitri::open_mode::read_only})
+   {
+      const auto said = in_child([&] {
+         const auto r = open_refusal(dir.path, mode);
+         check(r.starts_with("incompatible: "), r);
+         check(r.find("must be recreated") != std::string::npos, "the message does not say what to do: " + r);
+      });
+      REQUIRE(said == "");
+   }
+   REQUIRE(file_bytes(header) == shifted);             // nothing was "rebuilt"
+   REQUIRE(file_bytes(dir.path / "roots") == segs);
+   // a stamp for a struct of another size
+   {
+      std::string other = good;
+      uint64_t    layout;
+      std::memcpy(&layout, other.data() + 8, 8);
+      layout += 8;
+      std::memcpy(other.data() + 8, &layout, 8);
+      const int fd = ::open(header.c_str(), O_WRONLY);
+      REQUIRE(fd >= 0);
+      REQUIRE(::pwrite(fd, other.data(), other.size(), 0) == ssize_t(other.size()));
+      ::close(fd);
+      const auto said = in_child([&] {
+         const auto r = open_refusal(dir.path, psitri::open_mode::open_existing);
+         check(r.starts_with("incompatible: "), r);
+      });
+      REQUIRE(said == "");
+   }
+   // the right header back: it opens, with what was committed
+   {
+      const int fd = ::open(header.c_str(), O_WRONLY);
+      REQUIRE(fd >= 0);
+      REQUIRE(::pwrite(fd, good.data(), good.size(), 0) == ssize_t(good.size()));
+      ::close(fd);
+      const auto said = in_child([&] {
+         auto db = database::open(dir.path, psitri::open_mode::open_existing, store_config());
+         const auto a = audit(*db, true);
+         check(a.error.empty(), "audit: " + a.error);
+      });
+      REQUIRE(said == "");
+   }
+   // a store still to be created: no header, or an empty one, or one a creation left
+   // unstamped
+   for (int kind = 0; kind < 3; ++kind)
+   {
+      temporary_directory fresh;
+      if (kind == 1)
+         ::close(::open((fresh.path / "header").c_str(), O_CREAT | O_WRONLY, 0644));
+      if (kind == 2)
+      {
+         const int fd = ::open((fresh.path / "header").c_str(), O_CREAT | O_WRONLY, 0644);
+         REQUIRE(::ftruncate(fd, off_t(good.size())) == 0);
+         ::close(fd);
+      }
+      const auto said = in_child([&] {
+         auto db = database::open(fresh.path, psitri::open_mode::create_or_open, store_config());
+         auto ws = db->start_write_session();
+         auto tx = ws->start_transaction(0);
+         tx.upsert("k", "v");
+         tx.commit();
+      });
+      INFO("kind " << kind);
+      REQUIRE(said == "");
+   }
+}
+
+#ifdef LGE_OLD_STORE_WRITER
+// The same with a real store: written and cleanly closed by a build of main at 9337d4c
+// (tests/api/old_store_writer.cpp compiled against that commit's sources by CMake).
+TEST_CASE("large engine: a store written by main at 9337d4c is refused at open",
+          "[large-crash][format]")
+{
+   temporary_directory dir;
+   const std::string   command =
+       std::string("\"") + LGE_OLD_STORE_WRITER + "\" \"" + dir.path.string() + "\" > /dev/null 2>&1";
+   REQUIRE(std::system(command.c_str()) == 0);
+   REQUIRE(fs::exists(dir.path / "header"));
+   const auto header = file_bytes(dir.path / "header");
+   const auto roots  = file_bytes(dir.path / "roots");
+   const auto size   = fs::file_size(dir.path / "segs");
+   for (auto mode : {psitri::open_mode::open_existing, psitri::open_mode::create_or_open,
+                     psitri::open_mode::read_only})
+   {
+      const auto said = in_child([&] {
+         const auto r = open_refusal(dir.path, mode);
+         check(r.starts_with("incompatible: "), r);
+      });
+      REQUIRE(said == "");
+   }
+   REQUIRE(file_bytes(dir.path / "header") == header);
+   REQUIRE(file_bytes(dir.path / "roots") == roots);
+   REQUIRE(fs::file_size(dir.path / "segs") == size);
+}
+#endif
+
+
+// ── a write refused at any of its allocations ───────────────────────────────────────────
+// A writer is told before a write starts whether the store has room for it (the tests
+// above), so that no write is refused once it has begun. This is the other half: what a
+// write leaves if it is refused all the same, at ANY allocation inside it. A hook in the
+// allocator (test builds only, like the crash points) throws storage_full at the n-th
+// allocation of one call; for every write of a workload of page splits, long keys, values
+// in external records and in chunks across segments, trees built on the side and attached,
+// removes (pages that empty, routers that drain) and range removes, n is swept from the
+// first allocation until the call gets through. After each throw:
+//  - the transaction's own view is exactly what it was before the call;
+//  - the store holds exactly the objects it held before the call;
+//  - the transaction knows that a write was refused inside it and refuses to commit
+//    (must_abort; a commit attempted all the same throws and publishes nothing): the
+//    engine does not rely on the first two for what it lets a caller publish;
+//  - the transaction is aborted, its writes are made again and the call is repeated.
+// At intervals and at the end every reference count is audited. Commits that write
+// subtree handles back are swept the same way: refused, they publish nothing.
+// LGE_FAULT_COUNT_ONLY=1 counts changed trees and leftovers instead of failing on them.
+// The default layout (pages under a radix) is what is swept; the engine's other layouts
+// (radix-only, buckets) are reached only through engine_for_testing() and are not.
+namespace fault
+{
+   thread_local int64_t  countdown = -1;  // < 0: not armed (other threads never are)
+   thread_local uint64_t fired     = 0;
+   thread_local const char* trace  = nullptr;  // LGE_FAULT_TRACE=1: say each attempt
+   void hook()
+   {
+      if (countdown < 0)
+         return;
+      if (countdown-- == 0)
+      {
+         countdown = -1;
+         ++fired;
+         if (env_u64("LGE_FAULT_TRACE", 0) >= 3)
+         {
+            void* frames[24];
+            ::backtrace_symbols_fd(frames, ::backtrace(frames, 24), 2);
+         }
+         throw psitri::storage_full("injected: no room for this allocation",
+                                    psitri::storage_full::bound::disk_space);
+      }
+   }
+   struct installed
+   {
+      installed() { sal::testing::alloc_fault_hook.store(&hook); }
+      ~installed() { sal::testing::alloc_fault_hook.store(nullptr); }
+   };
+   // Run `write` with a throw at its n-th allocation, for n = 0, 1, 2... until it gets
+   // through. `unchanged` is called after each throw. Returns how many throws it took.
+   template <class Write, class Unchanged>
+   uint64_t sweep(Write&& write, Unchanged&& unchanged, uint64_t most = 100000)
+   {
+      for (uint64_t n = 0;; ++n)
+      {
+         check(n < most, "a write did not get through after " + std::to_string(most) + " throws");
+         countdown = int64_t(n);
+         if (trace)
+            std::fprintf(stderr, "sweep: %s, throw at allocation %llu\n", trace,
+                         (unsigned long long)n);
+         try
+         {
+            write();
+            countdown = -1;
+            return n;
+         }
+         catch (const psitri::storage_full&)
+         {
+            countdown = -1;
+            unchanged(n);
+         }
+      }
+   }
+}  // namespace fault
+
+namespace
+{
+   template <class Cursor>
+   submap scan_subtree_of(Cursor& c)
+   {
+      submap out;
+      for (bool ok = c.seek_begin(); ok; ok = c.next())
+      {
+         auto v = c.template value<std::string>();
+         if (!v)
+            throw std::runtime_error("a key without a readable value");
+         out.emplace(std::string(c.key()), std::move(*v));
+      }
+      return out;
+   }
+   // With `no_leak` false the audit still requires every reference count to cover the
+   // references found (never fewer) and every reachable object to be whole.
+   // The audit that allows nothing; when that one objects, the one that allows objects no
+   // root reaches (and counts that are too high) but still requires every reference
+   // count to cover the references found and every reachable object to be whole. Returns
+   // what the strict audit said, empty when it was satisfied.
+   std::string audit_any(database& db, const std::string& when)
+   {
+      auto&      alloc    = db.underlying_allocator();
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      while (alloc.total_pending_releases() != 0 && std::chrono::steady_clock::now() < deadline)
+         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      const auto strict = audit(db, true);
+      if (strict.error.empty())
+         return {};
+      const auto a = audit(db, false);
+      check(a.error.empty(), "audit " + when + ": " + a.error);
+      return strict.error;
+   }
+   struct sweep_totals
+   {
+      uint64_t writes = 0, throws = 0, most = 0, audits = 0;
+      uint64_t changed = 0;      // refusals after which the transaction's tree was not as before
+      uint64_t leaking = 0;      // refusals that left objects allocated
+      uint64_t left_behind = 0;  // those objects
+      std::string audit_said;    // what the strict audit objected to, if it did
+      void     add(uint64_t n)
+      {
+         ++writes;
+         throws += n;
+         most = std::max(most, n);
+      }
+   };
+   std::string sweep_value(uint64_t i, size_t size)
+   {
+      std::string v(size, char('a' + i % 26));
+      for (size_t at = 0; at + 8 <= size; at += 61)
+      {
+         const uint64_t w = mix(i, at);
+         std::memcpy(v.data() + at, &w, 8);
+      }
+      return v;
+   }
+   // key_of's keys (short ones in every fan-out, long ones with long shared prefixes),
+   // and now and then one as long as a key may be.
+   std::string sweep_key(uint64_t i)
+   {
+      if (i % 41 == 7)
+         return "Z/" + std::string(1000 - i % 90, char('k' + i % 5)) + std::to_string(i % 13);
+      return key_of(uint32_t(mix(i, 3) % 2500));
+   }
+   size_t sweep_size(uint64_t i)
+   {
+      switch (mix(i, 9) % 16)
+      {
+         case 0:  return 0;
+         case 1:  return 3000 + mix(i, 1) % 3000;           // an external record
+         case 2:  return 9000 + mix(i, 1) % 60000;          // a large one
+         case 3:  return i % 37 == 3 ? (size_t(3) << 20) : 700;  // past the split threshold
+         default: return 8 + mix(i, 1) % 300;
+      }
+   }
+   // The whole workload on one root of `db`. `spanning`: also values of more than one
+   // segment.
+   void fault_sweep(database& db, uint32_t root, uint64_t seed, uint32_t transactions,
+                    bool spanning, sweep_totals& totals)
+   {
+      using transaction = decltype(db.start_write_session()->start_transaction(0));
+      model_map model;  // what is committed
+      auto      ws = db.start_write_session();
+      auto check_committed = [&](const std::string& when) {
+         auto rs = db.start_read_session();
+         auto c  = rs->create_cursor(root);
+         if (auto d = compare_tree(c, model, seed); !d.empty())
+            child_fail(when + ": the committed root differs from the model: " + d);
+      };
+      // Objects allocated in the store once every queued release has been carried out.
+      auto settled_objects = [&] {
+         auto&      alloc    = db.underlying_allocator();
+         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+         while (alloc.total_pending_releases() != 0 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+         return alloc.total_allocated_objects();
+      };
+      struct step
+      {
+         const char*                       what;
+         std::function<void(transaction&)> write;   // the call
+         std::function<void(model_map&)>   expect;  // what it does to the model
+      };
+      uint64_t i = seed << 20;
+      for (uint32_t t = 0; t < transactions; ++t)
+      {
+         // the transaction's writes, decided against the model before any is made
+         std::vector<step> steps;
+         model_map         planned = model;
+         const uint32_t    ops     = 4 + uint32_t(mix(t, seed) % 9);
+         for (uint32_t op = 0; op < ops; ++op, ++i)
+         {
+            const uint64_t kind = mix(i, 77) % 20;
+            if (kind < 11 || planned.size() < 30)
+            {
+               const auto key  = sweep_key(i);
+               size_t     size = sweep_size(i);
+               // One value of three segments. (Each refused attempt at it leaves the
+               // segments it had filled to the session until its next commit: one such
+               // value is swept, in a store with room for all its attempts.)
+               if (spanning && t == 5 && op == 0)
+                  size = (size_t(70) << 20) + i % 1000;
+               const auto value = std::make_shared<std::string>(sweep_value(i, size));
+               steps.push_back({"upsert", [key, value](transaction& tx) { tx.upsert(key, *value); },
+                                [key, value](model_map& m) { m[key] = entry{value, nullptr}; }});
+            }
+            else if (kind < 15)
+            {
+               // remove a key that is there (now and then one that is not)
+               auto        it  = planned.lower_bound(sweep_key(i));
+               std::string key = it == planned.end() || i % 17 == 0 ? sweep_key(i) + "!" : it->first;
+               const bool  there = planned.count(key) != 0;
+               steps.push_back({"remove",
+                                [key, there](transaction& tx) {
+                                   check((tx.remove(key) == 0) == there, "remove said the wrong thing");
+                                },
+                                [key](model_map& m) { m.erase(key); }});
+            }
+            else if (kind < 17)
+            {
+               // a range of a few dozen keys
+               auto lo = planned.lower_bound(sweep_key(i));
+               auto hi = lo;
+               for (uint32_t k = 0; k < 5 + i % 60 && hi != planned.end(); ++k)
+                  ++hi;
+               const std::string from = lo == planned.end() ? std::string("~") : lo->first;
+               const std::string to =
+                   hi == planned.end() ? std::string(psitri::above_every_key) : hi->first;
+               const uint64_t count = uint64_t(std::distance(lo, hi));
+               steps.push_back({"remove_range_counted",
+                                [from, to, count](transaction& tx) {
+                                   const auto removed = tx.remove_range_counted(from, to);
+                                   check(removed == count, "the range removed " +
+                                             std::to_string(removed) + " keys, the model " +
+                                             std::to_string(count));
+                                },
+                                [from, to](model_map& m) {
+                                   m.erase(m.lower_bound(from),
+                                           to == psitri::above_every_key ? m.end() : m.lower_bound(to));
+                                }});
+            }
+            else
+            {
+               // a tree built on the side and attached: the building is part of the write
+               auto built = std::make_shared<submap>();
+               for (uint32_t k = 0; k < 3 + i % 40; ++k)
+                  (*built)[key_of(uint32_t(mix(i, k) % 500))] =
+                      sweep_value(i + k, 20 + mix(i, k) % 2500);
+               const auto key = "S/" + std::to_string(i % 23);
+               steps.push_back({"upsert_subtree",
+                                [&ws, built, key](transaction& tx) {
+                                   auto wt = ws->start_write_transaction(ws->create_temporary_tree());
+                                   for (auto& [k, v] : *built)
+                                      wt.upsert(k, v);
+                                   auto tree = wt.get_tree();
+                                   tx.upsert_subtree(key, tree);
+                                   auto c = tree.snapshot_cursor();  // still the caller's
+                                   check(scan_subtree_of(c) == *built,
+                                         "upsert_subtree changed the caller's tree");
+                                },
+                                [built, key](model_map& m) { m[key] = entry{nullptr, built}; }});
+            }
+            steps.back().expect(planned);
+         }
+
+         std::optional<transaction> tx;
+         tx.emplace(ws->start_transaction(root));
+         model_map working = model;
+         for (size_t at = 0; at < steps.size(); ++at)
+         {
+            uint64_t objects = settled_objects();
+            if (env_u64("LGE_FAULT_TRACE", 0))
+               fault::trace = steps[at].what;
+            totals.add(fault::sweep([&] { steps[at].write(*tx); }, [&](uint64_t n) {
+               const std::string where = std::string(steps[at].what) + " refused at its allocation " +
+                                         std::to_string(n) + " (transaction " + std::to_string(t) + ")";
+               // What the refused write left in the transaction. Either the tree it had
+               // (and then nothing may have been left behind), or the engine knows that
+               // it cannot vouch for it: the transaction must then refuse to commit.
+               bool unchanged;
+               {
+                  auto c    = tx->snapshot_cursor();
+                  unchanged = compare_tree(c, working, seed + n).empty();
+               }
+               check(tx->must_abort(), where + ": the transaction does not know it must abort");
+               if (!unchanged)
+                  ++totals.changed;
+               // Nothing has been released or made again yet: what the store holds now,
+               // against what it held when the write began, is what the write left behind.
+               if (const uint64_t now = settled_objects(); now != objects)
+               {
+                  if (now < objects)
+                     child_fail(where + ": " + std::to_string(objects - now) +
+                                " objects were released that the write did not make");
+                  totals.left_behind += now - objects;
+                  ++totals.leaking;
+                  if (!env_u64("LGE_FAULT_COUNT_ONLY", 0))
+                     child_fail(where + " left " + std::to_string(now - objects) + " objects behind");
+               }
+               if (n % 5 == 0)
+               {
+                  // the commit of such a transaction is refused and publishes nothing
+                  bool refused = false;
+                  try
+                  {
+                     tx->commit();
+                  }
+                  catch (const psitri::storage_full&)
+                  {
+                     refused = true;
+                  }
+                  check(refused, where + ": the transaction committed");
+                  check_committed(where + ", after the refused commit");
+               }
+               // Abort, and make the writes before this one again: the state the refused
+               // write started from.
+               tx.reset();
+               if (env_u64("LGE_FAULT_AUDIT_THROWS", 0))
+               {
+                  // (to find a leak: audit after every refusal, with nothing else alive)
+                  ws.reset();
+                  if (auto said = audit_any(db, where); !said.empty())
+                     child_fail(where + ": " + said);
+                  ws = db.start_write_session();
+               }
+               tx.emplace(ws->start_transaction(root));
+               for (size_t before = 0; before < at; ++before)
+                  steps[before].write(*tx);
+               objects = settled_objects();  // (made again, the same writes need not build the same nodes)
+               if (!unchanged && !env_u64("LGE_FAULT_COUNT_ONLY", 0))
+                  child_fail(where + " changed the transaction's tree");
+            }));
+            steps[at].expect(working);
+         }
+         {
+            auto c = tx->snapshot_cursor();
+            if (auto d = compare_tree(c, working, seed); !d.empty())
+               child_fail("before commit, transaction " + std::to_string(t) + ": " + d);
+         }
+         if (t % 7 == 3)
+         {
+            tx->abort();  // and the next transaction starts from what is committed
+            tx.reset();
+            check_committed("after an abort");
+            continue;
+         }
+         tx->commit();
+         tx.reset();
+         model = std::move(working);
+         if (t % 16 == 15 || t + 1 == transactions)
+            check_committed("after transaction " + std::to_string(t));
+         if (t % 60 == 59)
+         {
+            ws.reset();
+            if (auto leaks = audit_any(db, "after transaction " + std::to_string(t)); !leaks.empty())
+               totals.audit_said = leaks;
+            ++totals.audits;
+            ws = db.start_write_session();
+         }
+      }
+      // subtrees opened in a transaction are written back by commit: a commit refused at
+      // any allocation of that publishes nothing, and the next one does it all
+      for (uint32_t t = 0; t < transactions / 8 + 4; ++t, ++i)
+      {
+         const auto key   = "S/open/" + std::to_string(t % 5);
+         const auto inner = key_of(uint32_t(i % 300));
+         const auto value = sweep_value(i, 30 + i % 900);
+         totals.add(fault::sweep(
+             [&] {
+                auto  tx  = ws->start_transaction(root);
+                auto& sub = model.count(key) ? tx.open_subtree(key) : tx.create_subtree(key);
+                // (the handle's own writes are made first; the commit is what is swept)
+                const int64_t armed = fault::countdown;
+                fault::countdown    = -1;
+                sub.upsert(inner, value);
+                tx.upsert("S/open/count", std::to_string(t));
+                fault::countdown = armed;
+                tx.commit();
+             },
+             [&](uint64_t n) {
+                check_committed("a commit refused at its allocation " + std::to_string(n) +
+                                " while it wrote a subtree back");
+             }));
+         auto sub = std::make_shared<submap>(model.count(key) ? *model[key].sub : submap{});
+         (*sub)[inner]         = value;
+         model[key]            = entry{nullptr, sub};
+         model["S/open/count"] = entry{std::make_shared<std::string>(std::to_string(t)), nullptr};
+      }
+      check_committed("after the subtree commits");
+      ws.reset();
+      if (auto leaks = audit_any(db, "at the end of the sweep"); !leaks.empty())
+         totals.audit_said = leaks;
+      ++totals.audits;
+   }
+}  // namespace
+
+TEST_CASE("large engine: a write refused at any of its allocations leaves the transaction as "
+          "it was and leaks nothing",
+          "[large-crash][fault]")
+{
+   temporary_directory      dir;
+   std::vector<std::string> notes;
+   uint32_t                 unused = 0;
+   const uint32_t           txns   = uint32_t(env_u64("LGE_FAULT_TXNS", 240));
+   const auto failure = in_reporting_child(unused, notes, [&](auto) {
+      fault::installed hook;
+      // An exception that cannot be delivered (thrown through a function declared not to
+      // throw, or out of a destructor) ends the process: say where.
+      std::set_terminate([] {
+         void* frames[48];
+         ::backtrace_symbols_fd(frames, ::backtrace(frames, 48), 2);
+         std::abort();
+      });
+      ::signal(SIGABRT, [](int) {
+         void* frames[48];
+         ::backtrace_symbols_fd(frames, ::backtrace(frames, 48), 2);
+         ::_exit(3);
+      });
+      auto cfg              = store_config();
+      cfg.max_database_size = int64_t(16) << 30;
+      auto         db = database::open(dir.path, psitri::open_mode::create_only, cfg);
+      sweep_totals totals;
+      fault_sweep(*db, 0, env_u64("LGE_CRASH_SEED", 1), txns, true, totals);
+      fault_sweep(*db, 1, env_u64("LGE_CRASH_SEED", 1) + 1, txns / 2, false, totals);
+      note(std::to_string(totals.writes) + " writes, " + std::to_string(totals.throws) +
+           " refused at an allocation (at most " + std::to_string(totals.most) +
+           " in one write), " + std::to_string(totals.audits) + " audits; " +
+           std::to_string(totals.changed) + " refusals left the transaction's tree changed, " +
+           std::to_string(totals.leaking) + " left objects behind (" +
+           std::to_string(totals.left_behind) + " objects)" +
+           (totals.audit_said.empty() ? std::string("; the strict audit was satisfied")
+                                      : "; the strict audit: " + totals.audit_said));
+      if (!env_u64("LGE_FAULT_COUNT_ONLY", 0))
+         check(totals.audit_said.empty(), "the audit: " + totals.audit_said);
+      check(db->usage().refusals_inside_writes == totals.throws,
+            "the store counted " + std::to_string(db->usage().refusals_inside_writes) +
+                " refusals inside writes, the test made " + std::to_string(totals.throws));
+   }, 1200);
+   for (auto& n : notes)
+      std::printf("fault sweep: %s\n", n.c_str());
+   REQUIRE(failure == "");
+}
+
+
+// What removes can and cannot do for a full store of some size. Keys are removed one per
+// commit in random order. Each remove copies the page that held the key (and the routers
+// above it) into the session's segment, taken from the removes' reserve; what it frees is a
+// few hundred bytes in a page somewhere else. So the copies fill the reserve long before
+// any one segment has much dead space in it, the compactor has nothing worth moving (it
+// needs the 64 deadest segments to hold a segment's worth between them), and the removes
+// are refused. This is measured here, not asserted to be otherwise: the test requires
+// that it ends in an ordinary refusal with everything committed intact, that removing in
+// key order (which empties whole pages and segments) or dropping the root still works,
+// and prints the numbers the documentation quotes. LGE_FULL_RANDOM_MB sets the store's
+// size (default 2048).
+TEST_CASE("large engine: random single removes on a full store are refused once the reserve "
+          "is used; ordered removes and dropping the root are not",
+          "[large-crash][full]")
+{
+   temporary_directory      dir;
+   std::vector<std::string> notes;
+   uint32_t                 unused = 0;
+   const int64_t            limit  = int64_t(env_u64("LGE_FULL_RANDOM_MB", 2048)) << 20;
+   const auto failure = in_reporting_child(unused, notes, [&](auto) {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config(limit));
+      // LGE_FULL_RANDOM_WINDOW: the compactor's window of deadest segments (64). Narrowed,
+      // a 2 GiB store behaves as a store that many times larger: 2 of 64 segments is the
+      // share 64 are of a 64 GiB store.
+      if (const auto window = env_u64("LGE_FULL_RANDOM_WINDOW", 0))
+         db->underlying_allocator().testing_set_deadest_window(size_t(window));
+      auto key = [](uint32_t i) {
+         char k[24];
+         std::snprintf(k, sizeof(k), "%08x%07x", uint32_t(mix(i, 5)), i);  // scattered, distinct
+         return std::string(k);
+      };
+      auto     ws = db->start_write_session();
+      uint32_t n  = 0;
+      for (uint32_t batch = 4096; batch; batch = batch == 4096 ? 1 : 0)
+         for (;;)
+         {
+            auto tx = ws->start_transaction(0);
+            try
+            {
+               for (uint32_t i = 0; i < batch; ++i)
+                  tx.upsert(key(n + i), std::string(200, char('a' + (n + i) % 26)));
+            }
+            catch (const psitri::storage_full&)
+            {
+               tx.abort();
+               break;
+            }
+            tx.commit();
+            n += batch;
+         }
+      const auto full = db->usage();
+      // random order, one per commit, until one is refused
+      std::mt19937_64 rng(7);
+      std::vector<uint32_t> order(n);
+      for (uint32_t i = 0; i < n; ++i)
+         order[i] = i;
+      std::shuffle(order.begin(), order.end(), rng);
+      uint32_t   removed = 0;
+      const auto t0      = std::chrono::steady_clock::now();
+      std::optional<psitri::storage_full> why;
+      for (; removed < n && !why; ++removed)
+      {
+         auto tx = ws->start_transaction(0);
+         try
+         {
+            check(tx.remove(key(order[removed])) == 0, "a key is missing");
+            tx.commit();
+         }
+         catch (const psitri::storage_full& e)
+         {
+            why = e;
+            tx.abort();
+            --removed;
+         }
+      }
+      const double seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      const auto   after = db->usage();
+      note("a " + std::to_string(limit >> 20) + " MiB store filled with " + std::to_string(n) +
+           " keys of 200 bytes (" + std::to_string(full.size_bytes >> 20) + " MiB); removed in "
+           "random order, one per commit: " + std::to_string(removed) +
+           (why ? " removes succeeded, then one was refused" : " (all of them) succeeded") +
+           " after " + std::to_string(int(seconds)) + " s; segments available " +
+           std::to_string(full.available_segments) + " -> " +
+           std::to_string(after.available_segments));
+      // whatever was not removed is intact
+      {
+         auto     rs  = db->start_read_session();
+         auto     c   = rs->create_cursor(0);
+         uint32_t bad = 0;
+         for (uint32_t i = removed + (why ? 1 : 0); i < n; i += 97)
+            bad += !c.template get<std::string>(key(order[i]));
+         for (uint32_t i = 0; i < removed; i += 97)
+            bad += bool(c.template get<std::string>(key(order[i])));
+         check(bad == 0, std::to_string(bad) + " keys are wrong after the removes");
+      }
+      if (why)
+      {
+         // In key order whole pages go: a range per commit, sized to fit the reserve.
+         uint64_t ranged = 0;
+         bool     refused_range = false;
+         for (uint32_t prefix = 0; prefix < 256 && !refused_range; ++prefix)
+         {
+            char lo[8], hi[8];
+            std::snprintf(lo, sizeof(lo), "%02x", prefix);
+            std::snprintf(hi, sizeof(hi), "%02x", prefix + 1);
+            auto tx = ws->start_transaction(0);
+            try
+            {
+               ranged += tx.remove_range_counted(lo, prefix == 255 ? std::string("g") : std::string(hi));
+               tx.commit();
+            }
+            catch (const psitri::storage_full&)
+            {
+               tx.abort();
+               refused_range = true;
+            }
+         }
+         note(std::string("then removed in key order, a 256th of the key space per commit: ") +
+              std::to_string(ranged) + " keys" +
+              (refused_range ? ", until a range was refused" : ", all that was left"));
+         // and the way that always works
+         {
+            auto tx = ws->start_transaction(0);
+            tx.primary().set_root({});
+            tx.commit();
+         }
+         std::optional<psitri::storage_full> again;
+         const uint32_t back = fill_patiently(*ws, 1, 0, 64, 120);
+         check(back == 64, "after the root was dropped the store took only " +
+                               std::to_string(back) + " MiB");
+      }
+      ws.reset();
+      audit_clean(*db, "after random removes on a full store");
+   }, 900);
+   for (auto& n : notes)
+      std::printf("random removes: %s\n", n.c_str());
+   REQUIRE(failure == "");
+}
+
+
+// "Stop, and start again when there is space": a store that could not grow keeps the
+// blocks of the segments it empties, and must find them again at the next open, on a disk
+// that is still full. (Where emptied segments are given back to the filesystem, Linux, an
+// open used to take every free segment for one without blocks, and then refused to ask
+// the full disk for them: writes were refused with gigabytes free inside the file.)
+TEST_CASE("large engine: segments a full store kept are usable after a restart on a full disk",
+          "[large-crash][full]")
+{
+   temporary_directory      dir;
+   std::vector<std::string> notes;
+   uint32_t                 n = 0;
+   auto failure = in_reporting_child(n, notes, [&](auto report) {
+      auto  db    = database::open(dir.path, psitri::open_mode::create_or_open,
+                                   full_config(int64_t(4) << 30));
+      auto& alloc = db->underlying_allocator();
+      auto  ws    = db->start_write_session();
+      std::optional<psitri::storage_full> why;
+      uint32_t written = fill(*ws, 0, 0, 400, why);
+      check(written == 400 && !why, "an empty store refused a write");
+      alloc.testing_set_free_disk_space(0);  // the disk is full from here on
+      written = fill(*ws, 0, written, 4000, why);
+      check(why && why->which == psitri::storage_full::bound::disk_space, "the disk did not fill");
+      // the oldest values go: their segments, at the start of the file, are emptied and kept
+      for (uint32_t i = 0; i < 300; ++i)
+      {
+         auto tx = ws->start_transaction(0);
+         check(tx.remove(big_key(i)) == 0, "a committed key cannot be removed");
+         tx.commit();
+      }
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+      while (db->usage().available_segments < 8 && std::chrono::steady_clock::now() < deadline)
+         std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      check(db->usage().available_segments >= 8, "the compactor returned too few segments");
+      report(written);
+   });
+   REQUIRE(failure == "");
+   wait_for_store_lock(dir.path);
+   const auto size = fs::file_size(dir.path / "segs");
+   failure = in_child([&] {
+      auto  db    = database::open(dir.path, psitri::open_mode::open_existing,
+                                   full_config(int64_t(4) << 30));
+      auto& alloc = db->underlying_allocator();
+      alloc.testing_set_free_disk_space(0);  // still full
+      const auto u = db->usage();
+      note("after the restart: " + std::to_string(u.available_segments) +
+           " segments available, size " + std::to_string(u.size_bytes >> 20) + " MiB");
+      check(u.available_segments >= 6,
+            "the store found only " + std::to_string(u.available_segments) +
+                " of the segments it had kept");
+      auto ws = db->start_write_session();
+      std::optional<psitri::storage_full> why;
+      const uint32_t more = fill(*ws, 0, n, 4000, why) - n;
+      check(why.has_value(), "the store grew on a full disk");
+      check(more >= 30, "only " + std::to_string(more) +
+                            " MiB could be written into the segments the store had kept");
+      check(db->usage().size_bytes <= size + 4 * uint64_t(sal::segment_size),
+            "the file grew on a full disk");
+      check(damaged_in(*db, 0, 300, n + more) == 0, "values are damaged");
+      ws.reset();
+      audit_clean(*db, "after a restart on a full disk");
+   });
+   REQUIRE(failure == "");
+}
 
 // ── branch-set counters at their limit ──────────────────────────────────────────────────
 // A version of a dense router shares each of its 16 ranges' branch sets with the versions
@@ -4218,4 +5546,94 @@ TEST_CASE("large engine: a segment with data and a stale free state is not hande
    REQUIRE(failure == "");
    ::close(fds[0]);
    ::close(fds[1]);
+}
+
+// OPEN DEFECT, not run by default (run it by name or with "[.bucket-fault]"). The bucket
+// layout is an experiment of the engine, reached through the tree object and not through
+// sessions and transactions, which the public engine does not use. Its inserts change
+// nodes in place over several steps (a prefix split shortens a node's prefix before the
+// node above it exists), and an insert refused between two of them loses keys: this case
+// fails at "a key that was in the tree is gone or changed". What was fixed for it: the
+// root is no longer dropped by a refused insert, and a bucket is kept until the insert
+// into its replacement has succeeded. What it should hold when the layout is made safe:
+// every key that was in stays, and the tree ends with the objects an unrefused run makes.
+TEST_CASE("large engine: bucket-layout inserts refused at any allocation", "[.bucket-fault]")
+{
+   temporary_directory      dir, clean_dir;
+   std::vector<std::string> notes;
+   uint32_t                 unused = 0;
+   const auto failure = in_reporting_child(unused, notes, [&](auto) {
+      using sal_art_ref::radix::radix_tree;
+      fault::installed hook;
+      auto run = [&](const fs::path& path, bool refuse, uint64_t& throws) {
+         radix_tree t(path);
+         t.set_bucket_mode(true);
+         std::map<std::string, std::string> model;
+         std::mt19937_64                    rng(20240608);
+         for (int i = 0; i < 12000; ++i)
+         {
+            std::string k;
+            switch (int(rng() % 3))
+            {
+               case 0:
+                  for (int j = 0, len = 1 + int(rng() % 12); j < len; ++j)
+                     k.push_back(char(uint8_t(rng())));
+                  break;
+               case 1:
+                  k = "pre";
+                  for (int j = 0, len = 1 + int(rng() % 10); j < len; ++j)
+                     k.push_back(char('a' + int(rng() % 6)));
+                  break;
+               default:
+                  k = "commonprefix/";
+                  for (int j = 0, len = 1 + int(rng() % 6); j < len; ++j)
+                     k.push_back(char(uint8_t(rng())));
+            }
+            const std::string v = sweep_value(rng(), 8 + rng() % 40);
+            if (model.count(k))
+               continue;  // (the bucket layout takes each key once)
+            auto present = [&](const char* when, uint64_t n) {
+               sal_art_ref::radix::value_view got;
+               if (t.find(k, got))
+                  child_fail(std::string("the refused key is in the tree ") + when);
+               std::mt19937_64 pick(n * 7919 + uint64_t(i));
+               auto            it = model.begin();
+               for (int s = 0; s < 40 && !model.empty(); ++s)
+               {
+                  it = model.lower_bound(std::string(1, char(pick())));
+                  if (it == model.end())
+                     it = model.begin();
+                  if (!t.find(it->first, got) || std::string(got) != it->second)
+                     child_fail(std::string("a key that was in the tree is gone or changed ") +
+                                when + " (insert " + std::to_string(i) + ", allocation " +
+                                std::to_string(n) + ")");
+               }
+            };
+            if (refuse)
+               throws += fault::sweep([&] { t.upsert(k, v); },
+                                      [&](uint64_t n) { present("after a refusal", n); });
+            else
+               t.upsert(k, v);
+            model.emplace(k, v);
+         }
+         for (auto& [k, v] : model)
+         {
+            sal_art_ref::radix::value_view got;
+            if (!t.find(k, got) || std::string(got) != v)
+               child_fail("a key is missing or changed at the end");
+         }
+         return t.object_count();
+      };
+      uint64_t       throws = 0, none = 0;
+      const uint64_t refused = run(dir.path, true, throws);
+      const uint64_t clean   = run(clean_dir.path, false, none);
+      note(std::to_string(throws) + " refusals; objects " + std::to_string(refused) +
+           " with them, " + std::to_string(clean) + " without");
+      check(refused == clean, "the refused inserts left " +
+                                  std::to_string(int64_t(refused) - int64_t(clean)) +
+                                  " objects more than an unrefused run");
+   }, 600);
+   for (auto& n : notes)
+      std::printf("bucket-layout sweep: %s\n", n.c_str());
+   REQUIRE(failure == "");
 }

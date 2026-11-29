@@ -380,10 +380,17 @@ namespace sal_art_ref::radix
          {
             check_key_contract(key.size());  // bkt_insert recurses — enforce at the entry
             _ses->ensure_write_space(write_path_budget + val.size());
-            auto        lock = _ses->lock();
-            ptr_address w    = _root.take();
-            _root = sal::smart_ptr<sal::alloc_header>(_ses, bkt_insert(w, as_bytes(key), 0,
-                                                                       as_bytes(val)));
+            auto lock = _ses->lock();
+            // The root stays owned while the insert runs: an insert that throws leaves it
+            // where it was. (bkt_insert works on the address and returns the root to keep,
+            // which is the same node unless it had to be replaced.)
+            const ptr_address before = _root.address();
+            const ptr_address after  = bkt_insert(before, as_bytes(key), 0, as_bytes(val));
+            if (after != before)
+            {
+               (void)_root.take();  // bkt_insert released or re-homed the old root itself
+               _root = sal::smart_ptr<sal::alloc_header>(_ses, after);
+            }
             return _old_value_size;
          }
          mutate_root(_root,
@@ -481,8 +488,12 @@ namespace sal_art_ref::radix
       // Attach a built subtree under `key` (consumes the handle's ref → the terminal owns it).
       int64_t upsert_subtree(key_view key, subtree&& s)
       {
-         ptr_address sub = s.consume();
+         // The handle gives up its reference only once the record holds it: a write that
+         // is refused (the store is full, the key is not accepted) leaves the caller's
+         // subtree as it was, still the caller's.
+         const ptr_address sub = s.root();
          mutate_root(_root, [&](ptr_address pre) { return attach_subtree_step(pre, key, sub); });
+         s._root.release();  // stored: the record has its own reference
          return _old_value_size;
       }
       // Is the value at `key` a subtree?  get_subtree returns it as a handle (falsy if absent).
@@ -506,11 +517,30 @@ namespace sal_art_ref::radix
          {
             nr = op(old.address());
          }
-         catch (...)
+         catch (const sal::storage_full&)
          {
             root = std::move(old);  // restore on exception (psitri's guard)
+            // Refused before the descent began (the room a write needs is asked for
+            // first): nothing was touched. Refused INSIDE the descent, which the asking
+            // is there to rule out: the descent may have changed nodes this writer owns
+            // in place before the refusal, so what the root now reaches may be neither the
+            // tree before the write nor the one after. That must never be published: the
+            // writer's transactions are marked and can only be aborted (failed_inside()).
+            if (_in_descent)
+            {
+               _in_descent = false;
+               ++_failed_inside;
+               _ses->get_allocator().note_refusal_inside_write();
+            }
             throw;
          }
+         catch (...)
+         {
+            root        = std::move(old);
+            _in_descent = false;
+            throw;
+         }
+         _in_descent = false;
          SAL_CRASH_POINT("mutate:descended");
          if (nr != old.address())
          {
@@ -547,7 +577,67 @@ namespace sal_art_ref::radix
       // session is asked for this much room, and the value's size, BEFORE the write
       // changes anything (sal::allocator_session::ensure_write_space): a store that is
       // full says so there, with sal::storage_full, and never from inside the descent.
-      static constexpr uint64_t write_path_budget = 2 * 1024 * 1024;
+      //
+      // It is a bound, not an estimate: a path has at most max_key_len + 1 routers (one
+      // per key byte), the largest router is full_radix_node (1,152 bytes) plus its share
+      // of the key as prefix (all prefixes of a path together are at most the key), and
+      // a write copies each at most twice (the copy, and a grown replacement); two or
+      // three pages on top. 1,025 x 2 x 1,152 bytes + 1,024 + pages is under 2.5 MiB.
+      static constexpr uint64_t write_path_budget = 8 * 1024 * 1024;
+      static_assert(write_path_budget >=
+                    2 * (key_val_node::max_key_len + 1) * (sizeof(full_radix_node) + 64) +
+                        key_val_node::max_key_len + 1024 * 1024);
+      /// How many writes of this writer were refused after their descent had begun.
+      uint64_t failed_inside() const noexcept { return _failed_inside; }
+
+      // ── what a descent owns while it can still throw ─────────────────────────────────────
+      // A node a descent has made (a clone, a new page, a new router) and not yet stored in a
+      // slot is the descent's alone: a raw address in a local. If a later step of the
+      // descent throws (an allocation that is refused), nothing else knows the address.
+      // `owned` releases it then; keep() is called at the store that hands it over.
+      struct owned
+      {
+         sal::allocator_session* ses;
+         ptr_address             addr;
+         owned(const sal::allocator_session_ptr& s, ptr_address a) noexcept : ses(s.get()), addr(a) {}
+         owned(const owned&)            = delete;
+         owned& operator=(const owned&) = delete;
+         ~owned()
+         {
+            if (addr != sal::null_ptr_address)
+               ses->release(addr);
+         }
+         void keep() noexcept { addr = sal::null_ptr_address; }
+         void reset(ptr_address a) noexcept { addr = a; }
+      };
+      // A change that takes more than one step along a path (a page split stores the left
+      // half in the page's slot, then adds a divider for the right half) must not be left
+      // half done by a throw between the steps. Where the path may be changed in place
+      // (the transaction owns it alone) that is what would happen. Holding one more
+      // reference on the path's root for the duration makes every step copy instead: the
+      // tree the caller has stays as it was until the last step has succeeded, and a throw
+      // drops the copies. It costs a copy of the routers above the page, once per split.
+      struct on_a_copy
+      {
+         sal::allocator_session* ses;
+         ptr_address             root;
+         on_a_copy(const sal::allocator_session_ptr& s, ptr_address r) : ses(s.get()), root(r)
+         {
+            ses->retain(root);
+         }
+         on_a_copy(const on_a_copy&)            = delete;
+         on_a_copy& operator=(const on_a_copy&) = delete;
+         ~on_a_copy() { ses->release(root); }
+      };
+
+      // Release a node this descent built that already holds `held`, which is still the
+      // caller's: the node gives up a reference to `held` as it dies, so one is taken for
+      // it first.
+      void drop_holding(ptr_address node, ptr_address held)
+      {
+         _ses->retain(held);
+         _ses->release(node);
+      }
 
       static void check_key_contract(size_t klen)
       {
@@ -565,6 +655,7 @@ namespace sal_art_ref::radix
             throw std::invalid_argument("heart: value exceeds this layout's maximum value size");
          check_key_contract(kb.size());
          _ses->ensure_write_space(write_path_budget + val.size());  // before the read lock
+         _in_descent     = true;
          auto lock       = _ses->lock();
          _old_value_size = -1;
          if (_page_mode)  // radix-indexed leaf pages (the default data layout)
@@ -739,8 +830,9 @@ namespace sal_art_ref::radix
          // that cannot grow it may take that room from the reserve ordinary writes leave.
          auto freeing = _ses->use_reserve();
          _ses->ensure_write_space(write_path_budget);  // before the read lock
-         auto lock = _ses->lock();
-         _removed  = false;
+         _in_descent = true;
+         auto lock   = _ses->lock();
+         _removed    = false;
          _emptied  = false;
          removed   = false;
          if (_page_mode)
@@ -777,6 +869,11 @@ namespace sal_art_ref::radix
          uint64_t removed = 0;
          uint8_t  kb[1024];  // stack copy of the victim key (cursor keys are <= 1024 B; no heap)
          mutate_root(root, [&](ptr_address pre) {
+            // The range is removed key by key, and each remove can be refused (it needs
+            // room for a path copy). All of the range goes or none of it: the removes are
+            // made on a copy (on_a_copy), so the tree the caller has is untouched until
+            // the last one has succeeded.
+            on_a_copy   whole(_ses, pre);
             ptr_address cur = pre;  // borrowed; intermediate roots are owned (released) in-loop
             for (;;)
             {
@@ -821,23 +918,39 @@ namespace sal_art_ref::radix
       // root's 4 address bytes; the terminal takes ownership of the caller's DONATED ref (no
       // retain here). BORROWS `root` like every *_step (the caller owns the pre-image; null is
       // the valid empty tree). Shared stash discipline: _ins_value_type set and restored.
-      // `sub` arrives as a reference its caller gave up (taken out of its owning pointer):
-      // it is this function's until a record holds it. If the insert throws (the key is
-      // refused, an allocation fails) the subtree is released here; nobody else can.
+      // The record that stores a subtree owns one reference to its root, from the moment the
+      // record (or the page copy that holds it) is built: if that node dies, in a retry or
+      // because a later step of the insert threw, it gives the reference up like any other.
+      // So the reference the record will own is taken HERE, in addition to the caller's;
+      // the caller keeps its own subtree whatever happens, and drops its reference itself
+      // when the call has succeeded. If the insert throws before anything adopted the
+      // value, the reference taken here is returned here.
       [[nodiscard]] ptr_address attach_subtree_step(ptr_address root, key_view k, ptr_address sub)
       {
-         sal::smart_ptr<sal::alloc_header> held(_ses, sub);
          struct subtree_kind  // the stashed value kind does not outlive this call, throw or not
          {
             uint8_t& kind;
             explicit subtree_kind(uint8_t& k) : kind(k) { kind = inline_value::vt_subtree; }
             ~subtree_kind() { kind = inline_value::vt_bytes; }
          } as_subtree{_ins_value_type};
-         uint32_t    raw = *sub;
-         ptr_address nr =
-             upsert_step(root, as_bytes(k), bytes{reinterpret_cast<const uint8_t*>(&raw), sizeof(raw)});
-         (void)held.take();  // stored: the record owns it now
-         return nr;
+         uint32_t raw = *sub;
+         // refused before it starts (no room): nothing has been taken yet
+         _ses->ensure_write_space(write_path_budget + sizeof(raw));
+         _value_adopted = false;
+         const bool has_root = sub != sal::null_ptr_address;  // (an empty subtree has none)
+         if (has_root)
+            _ses->retain(sub);
+         try
+         {
+            return upsert_step(root, as_bytes(k),
+                               bytes{reinterpret_cast<const uint8_t*>(&raw), sizeof(raw)});
+         }
+         catch (...)
+         {
+            if (has_root && !_value_adopted)
+               _ses->release(sub);
+            throw;
+         }
       }
 
       // ── ordered queries (this is a SORTED container, not a hash map) ────────────
@@ -1186,7 +1299,10 @@ namespace sal_art_ref::radix
          ++_cc.leaf_allocs;
          ptr_address a = _ses->alloc<leaf_node>(hint, suffix, val);
          if (_ins_value_type != inline_value::vt_bytes)  // stamp the pending value-type (subtree)
+         {
             _ses->get_ref<leaf_node>(a).modify().get()->value.value_type = _ins_value_type;
+            _value_adopted = true;
+         }
          return a;
       }
 
@@ -2306,7 +2422,7 @@ namespace sal_art_ref::radix
                   }
                   ref.modify().get()->apply(upd);
                   SAL_CRASH_POINT("page:update_in_place");
-                  (void)pending.take();
+                  (void)pending.take(), _value_adopted = true;
                   if (old_child != sal::null_ptr_address)
                      _ses->release(old_child);  // the replaced external/subtree child
                   return page;
@@ -2317,7 +2433,7 @@ namespace sal_art_ref::radix
                    _ses->alloc<leaf_page>(sal::alloc_hint{}, leaf_page::clone_op{pg});
                mut<leaf_page>(np)->apply(upd);
                SAL_CRASH_POINT("page:update_cloned");
-               (void)pending.take();
+               (void)pending.take(), _value_adopted = true;
                retain_page_children(pg, idx);
                return np;
             }
@@ -2328,7 +2444,7 @@ namespace sal_art_ref::radix
                ptr_address np =
                    _ses->alloc<leaf_page>(sal::alloc_hint{}, leaf_page::clone_update_op{pg, upd, kvres(*_ses)});
                SAL_CRASH_POINT("page:update_rebuilt");
-               (void)pending.take();
+               (void)pending.take(), _value_adopted = true;
                retain_page_children(pg, idx);
                return np;
             }
@@ -2343,13 +2459,13 @@ namespace sal_art_ref::radix
             {
                ref.modify().get()->apply(ins);
                SAL_CRASH_POINT("page:insert_in_place");
-               (void)pending.take();
+               (void)pending.take(), _value_adopted = true;
                return page;
             }
             ptr_address np = _ses->alloc<leaf_page>(sal::alloc_hint{}, leaf_page::clone_op{pg});
             mut<leaf_page>(np)->apply(ins);
             SAL_CRASH_POINT("page:insert_cloned");
-            (void)pending.take();
+            (void)pending.take(), _value_adopted = true;
             retain_page_children(pg, -1);
             return np;
          }
@@ -2358,7 +2474,7 @@ namespace sal_art_ref::radix
             ptr_address np =
                 _ses->alloc<leaf_page>(sal::alloc_hint{}, leaf_page::clone_insert_op{pg, ins});
             SAL_CRASH_POINT("page:insert_rebuilt");
-            (void)pending.take();
+            (void)pending.take(), _value_adopted = true;
             retain_page_children(pg, -1);
             return np;
          }
@@ -2474,8 +2590,10 @@ namespace sal_art_ref::radix
             ptr_address np   = op(page, mode.is_shared());
             if (np != page)
             {
-               N* n = cow<mode, N>(ref, addr);
+               owned fresh(_ses, np);  // the op's result is this router's until a slot has it
+               N*    n = cow<mode, N>(ref, addr);
                n->set_term_value(smart_address::from_pointer(np));
+               fresh.keep();
                SAL_CRASH_POINT("router:term_repointed");
                _ses->release(page);
             }
@@ -2496,7 +2614,9 @@ namespace sal_art_ref::radix
          if (nc != child)
          {
             const ptr_address pre = addr;
-            N*                n   = cow<mode, N>(ref, addr);
+            owned             fresh(_ses, nc);  // the child's new version, until a slot has it
+            N*                n = cow<mode, N>(ref, addr);
+            owned             copy(_ses, addr != pre ? addr : sal::null_ptr_address);
             SAL_CRASH_POINT("router:made_writable");
             rr_diverge<N>(n, range_of(b));
             if (!n->set_branch(b, smart_address::from_pointer(nc)))
@@ -2508,14 +2628,15 @@ namespace sal_art_ref::radix
                   ptr_address up =
                       grow_and_set<N>(addr, b, smart_address::from_pointer(nc), bytes{}, bytes{},
                                       chint);
+                  fresh.keep();  // the grown node holds it
                   SAL_CRASH_POINT("router:grown");
-                  if (addr != pre)
-                     _ses->release(addr);
-                  return up;
+                  return up;     // (`copy` goes: the grown node replaced it)
                }
             }
             else
             {
+               fresh.keep();
+               copy.keep();  // returned to the caller
                SAL_CRASH_POINT("router:branch_repointed");
                _ses->release(child);
             }
@@ -2594,7 +2715,19 @@ namespace sal_art_ref::radix
          {
             const int   bpos = hi - 1;  // branch byte into `node`
             const int   s    = bpos - branch_cap > 0 ? bpos - branch_cap : 0;
-            ptr_address up = make_node<setlist_u8>(seg.subspan(size_t(s), size_t(bpos - s)), hint);
+            ptr_address up;
+            try
+            {
+               up = make_node<setlist_u8>(seg.subspan(size_t(s), size_t(bpos - s)), hint);
+            }
+            catch (...)
+            {
+               // What is built of the chain goes; `tail`, which its lowest node holds,
+               // stays the caller's.
+               if (node != tail)
+                  drop_holding(node, tail);
+               throw;
+            }
             [[maybe_unused]] bool ok =
                 mut<setlist_u8>(up)->set_branch(seg[size_t(bpos)], smart_address::from_pointer(node));
             assert(ok && "prefix-chain node (prefix<=branch_cap) always fits one branch");
@@ -2635,16 +2768,17 @@ namespace sal_art_ref::radix
             smart_address     sab = make_divider_tail(D, depth, page, chint);
             const ptr_address pre = addr;
             N*                n   = cow<mode, N>(ref, addr);
+            // (the copy does not hold `page` until set_branch has stored it)
+            owned copy(_ses, addr != pre ? addr : sal::null_ptr_address);
             rr_diverge<N>(n, range_of(b));
             if (n->set_branch(b, sab))
-               return addr;
-            if constexpr (!std::is_same_v<N, full_radix_node>)
             {
-               ptr_address up = grow_and_set<N>(addr, b, sab, bytes{}, bytes{}, chint);
-               if (addr != pre)
-                  _ses->release(addr);
-               return up;
+               copy.keep();
+               return addr;
             }
+            if constexpr (!std::is_same_v<N, full_radix_node>)
+               return grow_and_set<N>(addr, b, sab, bytes{}, bytes{}, chint);  // `copy` goes
+            copy.keep();
             return addr;  // full_radix never fails set_branch
          }
          ptr_address child = sa.as_pointer();
@@ -2674,50 +2808,69 @@ namespace sal_art_ref::radix
             const uint32_t np_from    = depth + 1 + uint32_t(cpl) - uint32_t(np_pfx_len);
             ptr_address    np = make_node<setlist_u8>(D.subspan(np_from, size_t(np_pfx_len)), chint);
             _ses->retain(child);  // np takes np's ref on the page (balances the old slot release)
-            if (cpl == int(ptail.size()))  // P's divider ends at the shared prefix → P is np's term
-               mut<setlist_u8>(np)->set_term_value(smart_address::from_pointer(child));
-            else
+            // From here np is this function's, and from the store below it holds `page`,
+            // which is the caller's until this returns: whatever throws, np (or the chain
+            // above it) goes without taking the caller's reference to `page` with it.
+            bool        holds_page = false;
+            ptr_address nmid       = np;
+            ptr_address copied     = sal::null_ptr_address;
+            try
             {
-               [[maybe_unused]] bool okp = mut<setlist_u8>(np)->set_branch(
-                   ptail[size_t(cpl)], smart_address::from_pointer(child));
-               assert(okp && "fresh setlist always fits the first branch");
-            }
-            const uint32_t d2 = depth + 1 + uint32_t(cpl);
-            if (d2 == D.size())  // the new divider ends at the shared prefix → its page is np's term
-            {
-               assert(cpl != int(ptail.size()) && "duplicate divider");
-               mut<setlist_u8>(np)->set_term_value(smart_address::from_pointer(page));
-            }
-            else
-            {
-               smart_address         sab = make_divider_tail(D, d2, page, chint);
-               [[maybe_unused]] bool ok  = mut<setlist_u8>(np)->set_branch(D[size_t(d2)], sab);
-               assert(ok && "np (<=2 entries, capped prefix) always fits the second branch");
-            }
-            ptr_address nmid =
-                cpl <= npcap
-                    ? np
-                    : make_prefix_chain(D.subspan(depth + 1, size_t(np_from - (depth + 1))), np,
-                                        chint);
-            smart_address msa = smart_address::from_pointer(nmid);
-            const ptr_address pre = addr;
-            N*                n   = cow<mode, N>(ref, addr);
-            rr_diverge<N>(n, range_of(b));
-            if (n->set_branch(b, msa))
-            {
-               _ses->release(child);  // the old branch's ref on the page (moved into mid's term)
+               if (cpl == int(ptail.size()))  // P's divider ends at the shared prefix → P is np's term
+                  mut<setlist_u8>(np)->set_term_value(smart_address::from_pointer(child));
+               else
+               {
+                  [[maybe_unused]] bool okp = mut<setlist_u8>(np)->set_branch(
+                      ptail[size_t(cpl)], smart_address::from_pointer(child));
+                  assert(okp && "fresh setlist always fits the first branch");
+               }
+               const uint32_t d2 = depth + 1 + uint32_t(cpl);
+               if (d2 == D.size())  // the new divider ends at the shared prefix → its page is np's term
+               {
+                  assert(cpl != int(ptail.size()) && "duplicate divider");
+                  mut<setlist_u8>(np)->set_term_value(smart_address::from_pointer(page));
+               }
+               else
+               {
+                  smart_address         sab = make_divider_tail(D, d2, page, chint);
+                  [[maybe_unused]] bool ok  = mut<setlist_u8>(np)->set_branch(D[size_t(d2)], sab);
+                  assert(ok && "np (<=2 entries, capped prefix) always fits the second branch");
+               }
+               holds_page = true;
+               if (cpl > npcap)
+                  nmid = make_prefix_chain(D.subspan(depth + 1, size_t(np_from - (depth + 1))), np,
+                                           chint);
+               smart_address     msa = smart_address::from_pointer(nmid);
+               const ptr_address pre = addr;
+               N*                n   = cow<mode, N>(ref, addr);
+               copied                = addr != pre ? addr : sal::null_ptr_address;
+               rr_diverge<N>(n, range_of(b));
+               if (n->set_branch(b, msa))
+               {
+                  _ses->release(child);  // the old branch's ref on the page (moved into mid's term)
+                  return addr;
+               }
+               if constexpr (!std::is_same_v<N, full_radix_node>)
+               {
+                  // grow_and_set skips b; releasing the COW'd addr destroys it, releasing the old
+                  // page ref at b — so no manual release here.
+                  ptr_address up = grow_and_set<N>(addr, b, msa, bytes{}, bytes{}, chint);
+                  if (addr != pre)
+                     _ses->release(addr);
+                  return up;
+               }
                return addr;
             }
-            if constexpr (!std::is_same_v<N, full_radix_node>)
+            catch (...)
             {
-               // grow_and_set skips b; releasing the COW'd addr destroys it, releasing the old
-               // page ref at b — so no manual release here.
-               ptr_address up = grow_and_set<N>(addr, b, msa, bytes{}, bytes{}, chint);
-               if (addr != pre)
-                  _ses->release(addr);
-               return up;
+               if (copied != sal::null_ptr_address)
+                  _ses->release(copied);  // (it never held nmid: set_branch was not reached)
+               if (holds_page)
+                  drop_holding(nmid, page);
+               else
+                  _ses->release(nmid);
+               throw;
             }
-            return addr;
          }
          // router child → recurse
          ptr_address nc;
@@ -2729,22 +2882,36 @@ namespace sal_art_ref::radix
                      : divider_insert<mode>(child, D, depth + 1, page);
          if (nc != child)
          {
-            const ptr_address pre = addr;
-            N*                n   = cow<mode, N>(ref, addr);
-            rr_diverge<N>(n, range_of(b));
-            if (!n->set_branch(b, smart_address::from_pointer(nc)))
+            // nc, the child's new version, holds `page` somewhere below and is this
+            // function's until a slot has it.
+            const ptr_address pre    = addr;
+            ptr_address       copied = sal::null_ptr_address;
+            try
             {
-               if constexpr (!std::is_same_v<N, full_radix_node>)
+               N* n   = cow<mode, N>(ref, addr);
+               copied = addr != pre ? addr : sal::null_ptr_address;
+               rr_diverge<N>(n, range_of(b));
+               if (!n->set_branch(b, smart_address::from_pointer(nc)))
                {
-                  ptr_address up = grow_and_set<N>(addr, b, smart_address::from_pointer(nc),
-                                                   bytes{}, bytes{}, chint);
-                  if (addr != pre)
-                     _ses->release(addr);
-                  return up;
+                  if constexpr (!std::is_same_v<N, full_radix_node>)
+                  {
+                     ptr_address up = grow_and_set<N>(addr, b, smart_address::from_pointer(nc),
+                                                      bytes{}, bytes{}, chint);
+                     if (addr != pre)
+                        _ses->release(addr);
+                     return up;
+                  }
                }
+               else
+                  _ses->release(child);
             }
-            else
-               _ses->release(child);
+            catch (...)
+            {
+               if (copied != sal::null_ptr_address)
+                  _ses->release(copied);
+               drop_holding(nc, page);
+               throw;
+            }
          }
          return addr;
       }
@@ -2771,7 +2938,17 @@ namespace sal_art_ref::radix
          constexpr int     npcap       = divider_prefix_cap;
          const int         np_pfx_len  = p <= npcap ? p : npcap;
          const uint32_t    np_pfx_from = depth + uint32_t(p) - uint32_t(np_pfx_len);
-         ptr_address       np = make_node<setlist_u8>(D.subspan(np_pfx_from, size_t(np_pfx_len)));
+         ptr_address np;
+         try
+         {
+            np = make_node<setlist_u8>(D.subspan(np_pfx_from, size_t(np_pfx_len)));
+         }
+         catch (...)
+         {
+            if (dnode != addr)
+               _ses->release(dnode);  // the copy made above, which nothing holds yet
+            throw;
+         }
          mut<setlist_u8>(np)->set_branch(ob, smart_address::from_pointer(dnode));
          if (dnode == addr)
             _ses->retain(dnode);  // in-place demote: np is a 2nd parent; caller releases addr
@@ -2789,8 +2966,16 @@ namespace sal_art_ref::radix
             return np;
          // Leading chain for the common prefix bytes that did not fit in np: D[depth .. np_pfx_from)
          // (its last byte is the branch into np).
-         return make_prefix_chain(D.subspan(depth, size_t(np_pfx_from - depth)), np,
-                                  sal::alloc_hint{});
+         try
+         {
+            return make_prefix_chain(D.subspan(depth, size_t(np_pfx_from - depth)), np,
+                                     sal::alloc_hint{});
+         }
+         catch (...)
+         {
+            drop_holding(np, page);  // np holds `page`, which is still the caller's
+            throw;
+         }
       }
 
       // Remove divider D from the radix. `out_page` receives the page the slot held; when
@@ -2865,7 +3050,11 @@ namespace sal_art_ref::radix
             assert(depth + 1 == D.size() && "divider path mismatch");
             out_page = child;
             N* n     = cow<mode, N>(ref, addr);
-            rr_diverge<N>(n, range_of(b));
+            {
+               owned copy(_ses, addr != pre ? addr : sal::null_ptr_address);
+               rr_diverge<N>(n, range_of(b));
+               copy.keep();
+            }
             if (!keep)
                _ses->release(out_page);
             n->remove_branch(typename N::stem_type(b));
@@ -2881,11 +3070,19 @@ namespace sal_art_ref::radix
                      ? divider_remove<upsert_mode{upsert_mode::shared}>(child, D, depth + 1,
                                                                         out_page, keep)
                      : divider_remove<mode>(child, D, depth + 1, out_page, keep);
+         // The child's new version is this function's until this node's slot has it (or,
+         // drained, until it is released below).
+         owned fresh(_ses, nc != child ? nc : sal::null_ptr_address);
          if (_emptied)  // the child router drained → drop its branch and free it
          {
             N* n = cow<mode, N>(ref, addr);
-            rr_diverge<N>(n, range_of(b));
+            {
+               owned copy(_ses, addr != pre ? addr : sal::null_ptr_address);
+               rr_diverge<N>(n, range_of(b));
+               copy.keep();
+            }
             n->remove_branch(typename N::stem_type(b));
+            fresh.keep();
             _ses->release(nc);
             if (nc != child)
                _ses->release(child);
@@ -2895,8 +3092,13 @@ namespace sal_art_ref::radix
          if (nc != child)
          {
             N* n = cow<mode, N>(ref, addr);
-            rr_diverge<N>(n, range_of(b));
+            {
+               owned copy(_ses, addr != pre ? addr : sal::null_ptr_address);
+               rr_diverge<N>(n, range_of(b));
+               copy.keep();
+            }
             n->set_branch(b, smart_address::from_pointer(nc));
+            fresh.keep();
             _ses->release(child);
          }
          return addr;
@@ -2936,62 +3138,64 @@ namespace sal_art_ref::radix
          // The page divider rides on each half: L keeps pg's own divider (its radix slot is
          // unchanged); R's divider IS the split divider (sp.divider()), the same key inserted into
          // the radix below. This populates leaf_page::_div for the canonical-collapse read path.
-         ptr_address      L  = _ses->alloc<leaf_page>(
-             sal::alloc_hint{},
-             leaf_page::split_op{pg, 0, sp.index, kvres(*_ses), pg->divider(), plan.left_cp,
-                                 plan.left_w});
-         _ses->get_ref<leaf_page>(L).obj()->for_each_child([&](ptr_address c) { _ses->retain(c); });
-         retain_page_typed(L);
+         // Each half is this function's until a slot holds it: a throw at any later step
+         // (the other half, the new router, the divider) releases it with its children.
+         owned L(_ses, _ses->alloc<leaf_page>(
+                           sal::alloc_hint{},
+                           leaf_page::split_op{pg, 0, sp.index, kvres(*_ses), pg->divider(),
+                                               plan.left_cp, plan.left_w}));
+         _ses->get_ref<leaf_page>(L.addr).obj()->for_each_child(
+             [&](ptr_address c) { _ses->retain(c); });
+         retain_page_typed(L.addr);
          SAL_CRASH_POINT("split:left_built");
-         ptr_address R = _ses->alloc<leaf_page>(
-             sal::alloc_hint{},
-             leaf_page::split_op{pg, sp.index, uint16_t(pg->num_keys()), kvres(*_ses), sp.divider(),
-                                 plan.right_cp, plan.right_w});
-         _ses->get_ref<leaf_page>(R).obj()->for_each_child([&](ptr_address c) { _ses->retain(c); });
-         retain_page_typed(R);
+         owned R(_ses, _ses->alloc<leaf_page>(
+                           sal::alloc_hint{},
+                           leaf_page::split_op{pg, sp.index, uint16_t(pg->num_keys()),
+                                               kvres(*_ses), sp.divider(), plan.right_cp,
+                                               plan.right_w}));
+         _ses->get_ref<leaf_page>(R.addr).obj()->for_each_child(
+             [&](ptr_address c) { _ses->retain(c); });
+         retain_page_typed(R.addr);
          SAL_CRASH_POINT("split:right_built");
          ++_cc.page_splits;
          if (cur == P)  // the root IS the page → grow a radix above it
          {
-            ptr_address nr = make_node<setlist_u8>(bytes{});
-            mut<setlist_u8>(nr)->set_term_value(smart_address::from_pointer(L));  // "" divider
-            ptr_address nr2 = divider_insert<upsert_mode{}>(nr, sp.divider(), 0, R);
-            if (nr2 != nr)
-               _ses->release(nr);
+            owned top(_ses, make_node<setlist_u8>(bytes{}));
+            mut<setlist_u8>(top.addr)->set_term_value(smart_address::from_pointer(L.addr));  // "" divider
+            L.keep();  // the new root holds it
+            const ptr_address nr2 = divider_insert<upsert_mode{}>(top.addr, sp.divider(), 0, R.addr);
+            R.keep();
+            if (nr2 == top.addr)
+               top.keep();  // (else the insert replaced the node, and `top` drops the first)
             if (cur != borrowed)
                _ses->release(cur);  // an intermediate page root from an earlier pass
             return nr2;
          }
-         // (a) swap P's slot → L (releases the working claim on P; halves' retains balance)
+         // Two steps along the path: (a) P's slot → L, (b) the new divider → R. Both are
+         // done on a copy of the path (on_a_copy), so that a throw in (b) cannot leave the
+         // caller's tree with the left half in the slot and the right half nowhere.
+         on_a_copy keep(_ses, cur);
+         // (a) swap P's slot → L. The router that stores it owns it from the moment it is
+         // returned (page_router_mut).
          ptr_address c2 = page_path_mut<upsert_mode{}>(
              cur, D, 0, [&](ptr_address pgp, bool) {
                 assert(pgp == P);
                 (void)pgp;
-                return L;
+                const ptr_address l = L.addr;
+                L.keep();
+                return l;
              });
          // (b) the new divider → R. `cur` stays the caller's to release until both steps are
          // done: on a throw the caller releases it, and only the generation made here is
-         // dropped here (it was released twice before: here after (a) and again by the caller).
-         ptr_address c3;
-         try
-         {
-            c3 = divider_insert<upsert_mode{}>(c2, sp.divider(), 0, R);
-         }
-         catch (...)
-         {
-            if (c2 != cur)
-               _ses->release(c2);
-            throw;
-         }
-         if (c2 != cur)
-         {
+         // dropped here.
+         owned       made(_ses, c2 != cur ? c2 : sal::null_ptr_address);
+         ptr_address c3 = divider_insert<upsert_mode{}>(c2, sp.divider(), 0, R.addr);
+         R.keep();
+         if (c3 == c2)
+            made.keep();  // (else the insert replaced c2, and `made` drops it)
+         if (c2 != cur || c3 != cur)
             if (cur != borrowed)
                _ses->release(cur);
-            if (c3 != c2)
-               _ses->release(c2);
-         }
-         else if (c3 != cur && cur != borrowed)
-            _ses->release(cur);
          return c3;
       }
 
@@ -3090,15 +3294,17 @@ namespace sal_art_ref::radix
                _ses->release(cur);  // the loop's claim on the old page
             return nr2;
          }
+         // Up to two steps along the path, on a copy of it (on_a_copy): a throw in the
+         // second must not leave the first done in the caller's tree.
+         on_a_copy   keep(_ses, cur);
          ptr_address c2 = cur;
          if (where != side::above)  // the key's page takes the old page's slot
          {
             c2 = page_path_mut<upsert_mode{}>(cur, D, 0, [&](ptr_address pgp, bool) {
                assert(pgp == P);
                (void)pgp;
-               return in_slot;
+               return fresh.take();  // the router that stores it owns it from here
             });
-            (void)fresh.take();
             if (where == side::empty)
             {
                if (c2 != cur && cur != borrowed)
@@ -3146,6 +3352,10 @@ namespace sal_art_ref::radix
             return nr == base.address() ? base.take() : nr;
          }
          ptr_address cur = root;  // borrowed; intermediates are owned (released) in-loop
+         // The generation a split pass made is this loop's alone until it is returned or
+         // replaced: whatever throws in a later pass (the retried insert needs a record,
+         // a page, a router), it goes with the loop.
+         owned mine(_ses, sal::null_ptr_address);
          for (int pass = 0;; ++pass)
          {
             // Hard guard in EVERY build — a silent livelock is the worst failure. Each pass
@@ -3158,8 +3368,6 @@ namespace sal_art_ref::radix
                // and throw — mutate_root restores the pre-image root. (The old abort here also
                // printed *_page_split, which is always null at the loop head — split_and_attach
                // consumes the stash — so that diagnostic was itself dead.)
-               if (cur != root)
-                  _ses->release(cur);
                throw std::runtime_error("heart: page split did not converge after 512 passes (key " +
                                         std::to_string(kb.size()) + " bytes)");
             }
@@ -3179,23 +3387,22 @@ namespace sal_art_ref::radix
             }
             if (_page_split == sal::null_ptr_address)
             {
-               if (nxt != cur && cur != root)
-                  _ses->release(cur);
-               return nxt == cur ? cur : nxt;
+               if (nxt == cur)
+                  mine.keep();  // returned as it is
+               return nxt;      // (else `mine` drops the generation the insert replaced)
             }
-            const bool edge = _page_edge;
-            try
+            // Both splits release `cur` themselves when they succeed and it is not the
+            // caller's root; when they throw it is still this loop's.
+            if (_page_edge)  // the key gets a page of its own: stored, no retry
             {
-               if (edge)  // the key gets a page of its own: stored, no retry
-                  return page_edge_split(cur, root, bytes{db, dl}, kb, val);
-               cur = page_split_and_attach(cur, root, bytes{db, dl});
+               const ptr_address done = page_edge_split(cur, root, bytes{db, dl}, kb, val);
+               mine.keep();
+               return done;
             }
-            catch (...)
-            {
-               if (cur != root)  // the loop owns its intermediate generations — don't leak one
-                  _ses->release(cur);
-               throw;
-            }
+            const ptr_address next = page_split_and_attach(cur, root, bytes{db, dl});
+            mine.keep();
+            cur = next;
+            mine.reset(cur != root ? cur : sal::null_ptr_address);
          }
       }
 
@@ -4910,10 +5117,11 @@ namespace sal_art_ref::radix
          {
             for (auto& c : _children)
             {
-               root_ptr    child = c.h->flush();  // recurse bottom-up
-               ptr_address sub   = child.take();  // consume the child's ref → the terminal owns it
+               root_ptr          child = c.h->flush();  // recurse bottom-up
+               const ptr_address sub   = child.address();
                _t->mutate_root(_working, [&](ptr_address pre)
                                { return _t->attach_subtree_step(pre, c.key, sub); });
+               child.release();  // written: the terminal has its own reference
                SAL_CRASH_POINT("subtree:written_back");
             }
             _children.clear();
@@ -5019,13 +5227,22 @@ namespace sal_art_ref::radix
          {
             return _t->remove_range_counted_step(_working, lower, upper);
          }
+         // Both forms take the subtree only when it has been stored: refused (the store is
+         // full), the caller's subtree or tree is untouched and still the caller's.
          void upsert_subtree(key_view k, subtree&& s)  // attach an already-built detached subtree
          {
-            attach_subtree(k, s.consume());
+            attach_subtree(k, s.root());
+            s._root.release();
          }
-         void upsert_subtree(key_view k, tree t)  // psitri-compatible: attach an owning tree (consumes)
+         void upsert_subtree(key_view k, tree&& t)  // psitri-compatible: attach an owning tree (consumes)
          {
-            attach_subtree(k, t._root.take());
+            attach_subtree(k, t._root.address());
+            t._root.release();
+         }
+         void upsert_subtree(key_view k, const tree& t)  // attach a share of the caller's tree
+         {
+            tree share(t);
+            upsert_subtree(k, std::move(share));
          }
        private:
          void attach_subtree(key_view k, ptr_address sub)  // store a vt_subtree terminal owning `sub`
@@ -5086,6 +5303,7 @@ namespace sal_art_ref::radix
          radix_tree* _t           = nullptr;
          uint32_t    _primary_idx = 0;
          bool        _open        = false;
+         uint64_t    _failed_at_start = 0;  // _t->failed_inside() when this transaction began
          // Held from here until commit or abort, so a second writer on the root waits and
          // starts from what this one published. Declared before _primary: the root is read
          // only once the lock is held.
@@ -5145,6 +5363,7 @@ namespace sal_art_ref::radix
                _writer(t->root_writer(idx)),
                _primary(t, t->_ses->get_root<sal::alloc_header>(sal::root_object_number(idx)))
          {
+            _failed_at_start = t->failed_inside();
          }
          void unlock_roots() noexcept
          {
@@ -5178,7 +5397,8 @@ namespace sal_art_ref::radix
                _extra(std::move(o._extra)),
                _extra_writers(std::move(o._extra_writers))
          {
-            o._open = false;
+            _failed_at_start = o._failed_at_start;
+            o._open          = false;
          }
          transaction(const transaction&)                = delete;
          transaction& operator=(const transaction&)     = delete;
@@ -5195,7 +5415,8 @@ namespace sal_art_ref::radix
             return _primary.remove_range_counted(lower, upper);
          }
          void upsert_subtree(key_view k, subtree&& s) { _primary.upsert_subtree(k, std::move(s)); }
-         void upsert_subtree(key_view k, tree t) { _primary.upsert_subtree(k, std::move(t)); }  // psitri
+         void upsert_subtree(key_view k, tree&& t) { _primary.upsert_subtree(k, std::move(t)); }  // psitri
+         void upsert_subtree(key_view k, const tree& t) { _primary.upsert_subtree(k, t); }
          tree_handle& primary() { return _primary; }
          tree_handle& open_subtree(key_view k) { return _primary.open_subtree(k); }
          tree_handle& create_subtree(key_view k) { return _primary.create_subtree(k); }
@@ -5252,9 +5473,22 @@ namespace sal_art_ref::radix
             return *_extra.back().second;
          }
 
+         /// True when a write made through this transaction's session since it began was
+         /// refused part-way (see radix_tree::mutate_root): the transaction may hold a
+         /// tree that is neither the one before that write nor the one after, and can
+         /// only be aborted.
+         bool must_abort() const noexcept { return _open && _t->failed_inside() != _failed_at_start; }
          void commit()
          {
             if (!_open) return;
+            if (must_abort())
+            {
+               abort();
+               throw sal::storage_full(
+                   "sal_art_ref: a write of this transaction was refused for lack of room after "
+                   "it had begun; the transaction has been aborted and nothing of it is published",
+                   sal::storage_full::bound::disk_space);
+            }
             // Flush every root bottom-up first: a flush can throw (a subtree that cannot be
             // written back, an allocation). Only when every root's final tree exists is any
             // of them published, so a commit that throws has published nothing; it leaves
@@ -5360,11 +5594,13 @@ namespace sal_art_ref::radix
        private:
          radix_tree* _t = nullptr;
          tree        _wt;
+         uint64_t    _failed_at_start = 0;
 
         public:
          write_transaction(radix_tree* t, tree base) : _t(t), _wt(std::move(base))
          {
-            _wt._t = t;  // bind: tolerate an engine-less tree{} (e.g. a get_subtree miss)
+            _wt._t           = t;  // bind: tolerate an engine-less tree{} (e.g. a get_subtree miss)
+            _failed_at_start = t->failed_inside();
          }
          void upsert(key_view k, value_view v)
          {
@@ -5378,11 +5614,17 @@ namespace sal_art_ref::radix
             _t->mutate_root(_wt._root, [&](ptr_address pre)
                             { return _t->typed_upsert_step(pre, k, typenum, token); });
          }
-         void upsert_subtree(key_view k, tree sub)  // psitri parity: attach an owning tree (consumes)
+         void upsert_subtree(key_view k, tree&& sub)  // psitri parity: attach an owning tree (consumes)
          {
-            ptr_address donated = sub._root.take();  // the terminal owns the attached root's ref
+            const ptr_address donated = sub._root.address();
             _t->mutate_root(_wt._root, [&](ptr_address pre)
                             { return _t->attach_subtree_step(pre, k, donated); });
+            sub._root.release();  // the terminal has its own reference
+         }
+         void upsert_subtree(key_view k, const tree& sub)
+         {
+            tree share(sub);
+            upsert_subtree(k, std::move(share));
          }
          int remove(key_view k)
          {
@@ -5411,7 +5653,20 @@ namespace sal_art_ref::radix
          template <class F>
             requires std::invocable<F, uint16_t, value_view>
          bool get_any(key_view k, F&& f) const { return _wt.get_any(k, std::forward<F>(f)); }
-         tree get_tree() { return std::move(_wt); }  // hand off the built (owning) tree
+         // hand off the built (owning) tree. Not one a refused write may have left half
+         // changed (see radix_tree::mutate_root): that tree is dropped.
+         tree get_tree()
+         {
+            if (_t && _t->failed_inside() != _failed_at_start)
+            {
+               _wt = tree{};
+               throw sal::storage_full(
+                   "sal_art_ref: a write to this detached tree was refused for lack of room "
+                   "after it had begun; the tree has been dropped",
+                   sal::storage_full::bound::disk_space);
+            }
+            return std::move(_wt);
+         }
       };
 
       // ── psitri-compatible engine entry points (database/write_session delegate here) ──
@@ -7092,9 +7347,19 @@ namespace sal_art_ref::radix
                _old_value_size = r < 0 ? 0 : -1;
                return addr;
             }
-            ptr_address split = bkt_split(addr);  // bkt_split no longer frees its input
-            _ses->release(addr);                   // so THIS caller frees the consumed bucket
-            return bkt_insert(split, key, depth, val);
+            // bkt_split builds the replacement beside its input. The input is freed only
+            // once the insert into the replacement has succeeded: if that throws (no
+            // room), the replacement goes and the bucket is as it was.
+            sal::smart_ptr<sal::alloc_header> split(_ses, bkt_split(addr));
+            const ptr_address into = split.address();
+            const ptr_address done = bkt_insert(into, key, depth, val);
+            if (done == into)
+               (void)split.take();  // kept: it replaces the bucket
+            // (else bkt_insert replaced it in turn and has released it; `split` must not)
+            else
+               (void)split.take();
+            _ses->release(addr);
+            return done;
          }
          bytes     P     = _ses->get_ref<full_radix_node>(addr).obj()->prefix();
          const int avail = int(key.size() - depth);
@@ -7412,7 +7677,15 @@ namespace sal_art_ref::radix
       // at upsert/upsert_subtree, read at make_leaf/make_value_into), so the insert descent never
       // threads it. vt_bytes for a normal upsert, vt_subtree for upsert_subtree.
       std::string                     _read_buffer;
+      // Between the moment a write has been given its room (ensure_write_space returned)
+      // and the end of its descent; and how many writes of this writer were refused in
+      // that span. See mutate_root.
+      bool                            _in_descent    = false;
+      uint64_t                        _failed_inside = 0;
       uint8_t                         _ins_value_type = inline_value::vt_bytes;
+      // Set when a record or page that carries the value being inserted has been built
+      // (it owns the value's references from then on, and gives them up if it dies).
+      bool                            _value_adopted  = false;
       cow_counters                    _cc;
    };
 
@@ -7539,6 +7812,10 @@ namespace sal_art_ref::radix
       }
       uint64_t get_total_allocated_objects() const { return _t->get_total_allocated_objects(); }
       uint64_t get_pending_release_count() const { return _t->get_pending_release_count(); }
+      // [testing] this session's allocator session (segments opened, promises held) and
+      // its engine context (layout switches)
+      sal::allocator_session& allocator_session_for_testing() { return *_t->session(); }
+      radix_tree&             engine_for_testing() { return *_t; }
    };
 
    class database : public std::enable_shared_from_this<database>
@@ -7622,14 +7899,13 @@ namespace sal_art_ref::radix
       /// that is, and whether the last attempt to grow was refused. Cheap; any thread.
       sal::storage_usage usage() { return _engine.underlying_allocator().storage(); }
       /// Change the limits of an open store (max_database_size, min_free_disk_space):
-      /// they apply from the next time the store is about to grow.
+      /// they apply from the next time the store is about to grow. Callable at any time
+      /// after open, from any thread, also before the first session is started; the
+      /// limits given in the config passed to open are in force from the open itself.
       void set_storage_limits(int64_t max_database_size, int64_t min_free_disk_space)
       {
-         auto& a  = _engine.underlying_allocator();
-         auto cfg = a.get_runtime_config();
-         cfg.max_database_size   = max_database_size;
-         cfg.min_free_disk_space = min_free_disk_space;
-         a.set_runtime_config(cfg);
+         _engine.underlying_allocator().set_storage_limits(max_database_size,
+                                                           min_free_disk_space);
       }
       void sync(sal::sync_type st = sal::sync_type::msync_sync) { _engine.sync(st); }
       /// Whether the store at `dir` was closed by its last read-write owner, without

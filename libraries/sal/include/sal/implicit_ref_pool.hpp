@@ -18,6 +18,7 @@
 #include <stdexcept>
 
 #include <sal/colo_alloc.hpp>
+#include <sal/crash_point.hpp>
 
 namespace sal
 {
@@ -40,6 +41,10 @@ namespace sal
       /// ptr_address; the caller takes region_of()/offset_of() for the compact handle.
       ptr_address alloc_fresh()
       {
+#ifdef SAL_CRASH_POINTS
+         if (auto fault = ::sal::testing::alloc_fault_hook.load(std::memory_order_relaxed))
+            fault();  // [testing] a counter that cannot be had: see crash_point.hpp
+#endif
          auto a = _a.alloc();
          a.ptr->store(1, std::memory_order_relaxed);
          return a.addr_seq.address;
@@ -93,6 +98,13 @@ namespace sal
 
       uint8_t  count(ptr_address adr) { return _a.get(adr).load(std::memory_order_relaxed); }
       uint64_t used() const { return _a.used(); }
+      uint64_t free_slots() const noexcept { return _a.free_slots(); }
+      bool     try_add_zone() { return _a.try_add_zone(); }
+      int      growth_refused_error() const noexcept { return _a.growth_refused_error(); }
+      void     testing_fail_zone_growth(uint32_t count, int error)
+      {
+         _a.testing_fail_zone_growth(count, error);
+      }
 
       // ── recovery (counts reconstructed from node data alone) ──
       /// Reset: every slot free, every counter 0. Then replay live handles via retally().

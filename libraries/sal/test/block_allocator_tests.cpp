@@ -461,16 +461,75 @@ TEST_CASE("Block allocator truncate operations", "[block_allocator]")
    // Clean up
    fs::remove(temp_path);
 }
+namespace
+{
+   // A directory of its own, removed with what the test put in it however the test ends.
+   struct reservation_test_dir
+   {
+      fs::path path;
+      reservation_test_dir()
+      {
+         std::string pattern = (fs::temp_directory_path() / "sal-block-reserve-XXXXXX").string();
+         if (::mkdtemp(pattern.data()) == nullptr)
+            throw std::runtime_error("mkdtemp failed");
+         path = pattern;
+      }
+      ~reservation_test_dir()
+      {
+         std::error_code ignored;
+         fs::remove(path / "blocks", ignored);
+         fs::remove(path, ignored);
+      }
+   };
+}  // namespace
+
+// A reservation that fails after the filesystem has already made the file longer (ext4's
+// fallocate advances the size as it maps extents, then runs out) must not leave the file
+// ending inside a block: nothing trims it at a clean close, and the next open would find a
+// file that is not a whole number of blocks.
+TEST_CASE("Block allocator: a reservation refused part-way leaves the file as it was",
+          "[block_allocator][reservation]")
+{
+   reservation_test_dir dir;
+   const fs::path       file = dir.path / "blocks";
+   {
+      sal::block_allocator allocator(file, BLOCK_SIZE, 8);
+      allocator.reserve_blocks_on_growth(true);
+      REQUIRE(allocator.reserve(2) == 2);
+      allocator.testing_fail_reservations(1, ENOSPC, true);
+      REQUIRE_THROWS_AS(allocator.reserve(3), std::system_error);
+      REQUIRE(fs::file_size(file) == 2 * BLOCK_SIZE);
+      allocator.resize(2);
+      allocator.testing_fail_reservations(1, EDQUOT, true);
+      REQUIRE_THROWS_AS(allocator.alloc(), std::system_error);
+      REQUIRE(fs::file_size(file) == 2 * BLOCK_SIZE);
+      REQUIRE(allocator.num_blocks() == 2);
+      std::memset(allocator.get(sal::block_allocator::block_number(1)), 0x33, BLOCK_SIZE);
+   }
+   // A death between the refused call and the trim leaves the ragged tail on disk. The
+   // next open drops it: it was never a block.
+   REQUIRE(::truncate(file.c_str(), off_t(2 * BLOCK_SIZE + BLOCK_SIZE / 3)) == 0);
+   {
+      sal::block_allocator readonly(file, BLOCK_SIZE, 8, sal::access_mode::read_only);
+      REQUIRE(readonly.num_blocks() == 2);
+      REQUIRE(fs::file_size(file) == 2 * BLOCK_SIZE + BLOCK_SIZE / 3);  // a reader changes nothing
+   }
+   {
+      sal::block_allocator allocator(file, BLOCK_SIZE, 8);
+      REQUIRE(allocator.num_blocks() == 2);
+      REQUIRE(fs::file_size(file) == 2 * BLOCK_SIZE);
+      REQUIRE(*allocator.get<unsigned char>(sal::block_allocator::block_number(1)) == 0x33);
+   }
+}
+
 // Growing the file reserves its blocks (gofractally/psitri#48): "no space" is then
 // reported by the call that grows the file, not as SIGBUS at the first write to a page
 // the filesystem cannot back. Before, the file was only extended (ftruncate) and had no
 // blocks at all until its pages were written.
 TEST_CASE("Block allocator reserves the blocks of what it grows by", "[block_allocator][reservation]")
 {
-   std::string pattern = (fs::temp_directory_path() / "sal-block-reserve-XXXXXX").string();
-   REQUIRE(::mkdtemp(pattern.data()) != nullptr);
-   const fs::path dir  = pattern;
-   const fs::path file = dir / "blocks";
+   reservation_test_dir dir;
+   const fs::path       file = dir.path / "blocks";
    {
       sal::block_allocator allocator(file, BLOCK_SIZE, 8);
       allocator.reserve_blocks_on_growth(true);  // (off by default: the file stays sparse)
@@ -521,6 +580,4 @@ TEST_CASE("Block allocator reserves the blocks of what it grows by", "[block_all
    // A file larger than the address space reserved for it is refused, not mapped over
    // whatever follows the reservation.
    REQUIRE_THROWS_AS(sal::block_allocator(file, BLOCK_SIZE, 2), std::runtime_error);
-   fs::remove(file);
-   fs::remove(dir);
 }

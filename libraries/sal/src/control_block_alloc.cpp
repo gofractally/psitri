@@ -82,6 +82,15 @@ namespace sal
           stats.free_list.skipped_bytes, std::memory_order_relaxed);
    }
 
+   [[noreturn]] void control_block_alloc::throw_out_of_slots() const
+   {
+      const int err = growth_refused_error();
+      throw storage_full(std::string("store full: every control block is in use and the "
+                                     "control-block files cannot grow: ") +
+                             strerror(err),
+                         storage_full::bound::disk_space, 0, 0, 0, 0, err);
+   }
+
    void control_block_alloc::ensure_capacity(uint32_t req_zones)
    {
       // if average allocations is > 50% then we need to add a new zone
@@ -96,9 +105,9 @@ namespace sal
       if (azone == detail::max_allocated_zones)
          return;
 
-      // Growing reserves the blocks of both files. When the filesystem refuses, the
-      // writer that needed the control block is told the store is full; the files are
-      // as they were (a zone file that did grow is simply longer than is in use).
+      // Growing reserves the blocks of both files. When the filesystem has no room the
+      // files are as they were (a zone file that did grow is simply longer than is in
+      // use) and the allocator goes on with the zones it has: see zone_growth_gate.
       uint32_t num_zones;
       try
       {
@@ -107,13 +116,13 @@ namespace sal
       }
       catch (const std::system_error& e)
       {
-         const int err = e.code().value();
-         if (err != ENOSPC && err != EDQUOT && err != EFBIG)
+         if (!zone_growth_gate::is_full(e.code().value()))
             throw;
-         throw storage_full(std::string("store full: the control-block files cannot grow: ") +
-                                e.what(),
-                            storage_full::bound::disk_space, 0, 0, 0, 0, err);
+         _growth.was_refused(e.code().value());
+         SAL_CRASH_POINT("cb:zone_growth_refused");
+         return;
       }
+      _growth.worked();
       _zone_free_list->resize(num_zones);
       _zone_allocator->resize(num_zones);
       SAL_CRASH_POINT("cb:zone_files_grown");

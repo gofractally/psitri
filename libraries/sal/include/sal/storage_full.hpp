@@ -16,6 +16,13 @@ namespace sal
     * or a snapshot, never from a read-only open, and never by the background threads. The
     * transaction it was thrown into is intact: abort it (everything it wrote is released)
     * or commit what it holds so far. The store stays open for reads and for removes.
+    *
+    * One call differs: commit() of a Large Engine transaction that has subtree handles
+    * open writes them back, can be refused doing so, and then leaves the transaction
+    * aborted (nothing of it is published).
+    *
+    * An I/O error is not this: a file that could not be extended for any reason other
+    * than "no space", "over quota" or "file too large" is reported as std::system_error.
     */
    struct storage_full : std::runtime_error
    {
@@ -56,6 +63,16 @@ namespace sal
       int      os_error;           ///< errno of a refused block reservation, else 0
    };
 
+   /**
+    * The files of a store were written by a version of the storage format this build
+    * does not read. Thrown by an open, before anything in the store has been read as
+    * data or changed; the store has to be recreated (there is no conversion).
+    */
+   struct incompatible_store : std::runtime_error
+   {
+      using std::runtime_error::runtime_error;
+   };
+
    /// Where a store stands against its limits (allocator::storage(), the Large Engine's
    /// database::usage()).
    struct storage_usage
@@ -82,6 +99,13 @@ namespace sal
       uint32_t reserve_segments = 0;
       /// Segments the limits would still let the store add.
       uint64_t growable_segments = 0;
+      /// The most the segment file can reach in this open (the address space reserved for
+      /// it): max_database_size can be raised up to here without reopening.
+      uint64_t address_space_bytes = 0;
+      /// Writes refused after they had begun (their transactions could only be aborted).
+      /// A write asks for the room it needs before it starts, so this stays 0; a node
+      /// should report it if it does not.
+      uint64_t refusals_inside_writes = 0;
       uint64_t segment_bytes     = 0;
    };
 }  // namespace sal

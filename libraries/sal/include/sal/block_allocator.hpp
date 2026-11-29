@@ -197,6 +197,12 @@ namespace sal
       /// @return 0, or the errno of the refusal (ENOSPC, EDQUOT, EFBIG...)
       int back_blocks(block_number block, uint32_t count = 1) noexcept;
 
+      /// Whether the filesystem holds storage for a block of the file (false: it is a
+      /// hole, as punch_hole leaves it). Asked of the filesystem, which changes nothing.
+      /// Always true where holes are never made (not Linux); false when the filesystem
+      /// will not say, which costs one harmless request for blocks it may already have.
+      bool has_storage(block_number block) const noexcept;
+
       /// Whether this file's filesystem reserves blocks when asked. False once a
       /// reservation was answered "not supported": growth then only extends the file,
       /// as before, and a full disk can again surface as SIGBUS.
@@ -207,13 +213,23 @@ namespace sal
       }
 
       uint64_t file_size() const noexcept { return _file_size.load(std::memory_order_relaxed); }
+      /// Bytes of storage the filesystem has given the file (fstat st_blocks); 0 if it
+      /// cannot be asked.
+      uint64_t allocated_bytes() const noexcept
+      {
+         struct stat st;
+         return ::fstat(_fd, &st) == 0 ? uint64_t(st.st_blocks) * 512 : 0;
+      }
       uint64_t max_blocks() const noexcept { return _max_blocks; }
 
       /// [testing] The next `count` block reservations (growth or back_blocks) fail
       /// with `error`, as if the filesystem had refused them.
-      void testing_fail_reservations(uint32_t count, int error) noexcept
+      /// `partial`: a refused extension first makes the file longer by part of what was
+      /// asked for, as ext4's fallocate does when it runs out of blocks part-way.
+      void testing_fail_reservations(uint32_t count, int error, bool partial = false) noexcept
       {
          _testing_fail_errno.store(error, std::memory_order_relaxed);
+         _testing_fail_partial.store(partial, std::memory_order_relaxed);
          _testing_fail_count.store(count, std::memory_order_release);
       }
 
@@ -319,11 +335,13 @@ namespace sal
       // 0, or the errno of the refusal. `extend`: [offset, offset+len) starts at the
       // end of the file and the file is to end at offset+len afterwards.
       int reserve_file_range(uint64_t offset, uint64_t len, bool extend) noexcept;
+      int refused_extension(uint64_t old_size, bool extend, int err) noexcept;
 
       std::atomic<bool>     _reserve_on_growth{false};
       std::atomic<bool>     _reservation_unsupported{false};
       std::atomic<uint32_t> _testing_fail_count{0};
       std::atomic<int>      _testing_fail_errno{0};
+      std::atomic<bool>     _testing_fail_partial{false};
 
       std::filesystem::path _filename;
       uint64_t              _block_size;

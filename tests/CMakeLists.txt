@@ -97,6 +97,59 @@ if(Catch2_FOUND)
     target_link_libraries(large-engine-crash-tests PRIVATE adb ucc Catch2::Catch2WithMain)
     target_compile_features(large-engine-crash-tests PRIVATE cxx_std_23)
     set_target_properties(large-engine-crash-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    # A store written by main at 9337d4c, the last commit before the mapped `header` file
+    # carried a layout stamp: the [format] tests open one and must be refused. The helper
+    # is built from that commit's own sources, taken out of this repository's history;
+    # where the history is not there (a source archive, a shallow clone) the case that
+    # needs it is left out and the synthetic one still runs.
+    set(_lge_old_commit 9337d4c)
+    set(_lge_old_dir "${CMAKE_CURRENT_BINARY_DIR}/store_format_${_lge_old_commit}")
+    find_package(Git QUIET)
+    set(_lge_old_ok FALSE)
+    if(GIT_FOUND)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${PSITRI_SOURCE_DIR}" cat-file -e "${_lge_old_commit}^{commit}"
+            RESULT_VARIABLE _lge_old_missing OUTPUT_QUIET ERROR_QUIET)
+        if(_lge_old_missing EQUAL 0)
+            if(NOT EXISTS "${_lge_old_dir}/libraries/sal/src/allocator.cpp")
+                file(MAKE_DIRECTORY "${_lge_old_dir}")
+                execute_process(
+                    COMMAND "${GIT_EXECUTABLE}" -C "${PSITRI_SOURCE_DIR}" archive
+                            -o "${_lge_old_dir}/sources.tar" "${_lge_old_commit}"
+                            libraries/sal libraries/sal_art_ref libraries/adb libraries/psitri_api
+                    RESULT_VARIABLE _lge_old_failed OUTPUT_QUIET ERROR_QUIET)
+                if(_lge_old_failed EQUAL 0)
+                    execute_process(
+                        COMMAND "${CMAKE_COMMAND}" -E tar xf "${_lge_old_dir}/sources.tar"
+                        WORKING_DIRECTORY "${_lge_old_dir}"
+                        OUTPUT_QUIET ERROR_QUIET)
+                endif()
+            endif()
+            if(EXISTS "${_lge_old_dir}/libraries/sal/src/allocator.cpp")
+                set(_lge_old_ok TRUE)
+            endif()
+        endif()
+    endif()
+    if(_lge_old_ok)
+        set(_lge_old_sources api/old_store_writer.cpp)
+        foreach(_src ${_lge_sal_sources})
+            list(APPEND _lge_old_sources "${_lge_old_dir}/libraries/sal/${_src}")
+        endforeach()
+        add_executable(old-store-writer ${_lge_old_sources})
+        target_compile_definitions(old-store-writer PRIVATE XXH_INLINE_ALL)
+        target_include_directories(old-store-writer PRIVATE
+            "${_lge_old_dir}/libraries/sal/include"
+            "${_lge_old_dir}/libraries/sal_art_ref/include"
+            "${_lge_old_dir}/libraries/psitri_api/include"
+            "${_lge_old_dir}/libraries/adb/include")
+        target_link_libraries(old-store-writer PRIVATE ucc)
+        target_compile_features(old-store-writer PRIVATE cxx_std_23)
+        set_target_properties(old-store-writer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+        add_dependencies(large-engine-crash-tests old-store-writer)
+        target_compile_definitions(large-engine-crash-tests PRIVATE
+            LGE_OLD_STORE_WRITER="$<TARGET_FILE:old-store-writer>")
+    else()
+        message(STATUS "large-engine-crash-tests: commit ${_lge_old_commit} is not in this checkout; the test of a store written by it is left out")
+    endif()
     add_test(NAME large-engine-crash-tests COMMAND large-engine-crash-tests)
     set_tests_properties(large-engine-crash-tests PROPERTIES TIMEOUT 900)
 

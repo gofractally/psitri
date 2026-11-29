@@ -127,12 +127,10 @@ namespace sal
        * the allocator; no segment is touched) and keeps the promise until it opens them.
        * Not on the path of a lookup or of a commit.
        */
-      void ensure_write_space(uint64_t bytes)
-      {
-         if (_alloc_seg_ptr && current_allocation_capacity() >= bytes) [[likely]]
-            return;
-         claim_write_space(bytes);
-      }
+      inline void ensure_write_space(uint64_t bytes);
+      /// Keep at most `keep` promised segments (after an operation that asked for many
+      /// and did not open them all).
+      void trim_promises(uint32_t keep = 1) noexcept;
       /// The same for a background thread: false instead of an exception, and only
       /// segments that exist are promised.
       bool try_ensure_background_space(uint64_t bytes);
@@ -249,7 +247,9 @@ namespace sal
       /// Allocate a custom control block with no segment-backed data.
       /// Stores a user-defined value (up to 41 bits) in the location field.
       /// Returns a ptr_address with ref count = 1.
-      [[nodiscard]] ptr_address alloc_custom_cb(uint64_t user_value) noexcept;
+      /// Throws sal::storage_full when every control block is in use and their files cannot
+      /// grow (it used to be noexcept over that allocation, and so ended the process).
+      [[nodiscard]] ptr_address alloc_custom_cb(uint64_t user_value);
 
       /// Read the user-defined value from a custom control block.
       /// Precondition: adr was allocated via alloc_custom_cb().
@@ -470,6 +470,10 @@ namespace sal
       // Segments the allocator has promised this session (allocator::claim_segments).
       uint32_t _seg_promises       = 0;
       bool     _promises_of_reserve = false;  // given to a remove: not for other writes
+      // The active segment was opened for a remove while the store could not grow: it
+      // is part of the reserve, and ordinary writes do not go into it until the store
+      // can grow again.
+      bool     _segment_of_reserve = false;
       uint32_t _reserve_ok         = 0;       // live reserve_use guards
       bool     _background         = false;   // the compactor's session
 

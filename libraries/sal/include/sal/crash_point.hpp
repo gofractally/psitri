@@ -25,6 +25,15 @@ namespace sal::testing
    // For the test that shows what an open did before it repaired the segment provider's
    // state (gofractally/psitri#45): true makes the allocator skip that repair.
    inline std::atomic<bool> skip_provider_repair{false};
+   // Called at every allocation a session makes (data, and the share counters of the
+   // engine). A test installs one that throws sal::storage_full at the n-th call, to
+   // show that a write refused at any of its allocations leaves its transaction as it
+   // was and leaks nothing.
+   using alloc_fault_fn = void (*)();
+   inline std::atomic<alloc_fault_fn> alloc_fault_hook{nullptr};
+   // Set while an allocation is past the point where it can be refused (its segment and
+   // its control block are had): the hook is not called again for the same allocation.
+   inline thread_local bool alloc_fault_passed = false;
 }  // namespace sal::testing
 
 #define SAL_CRASH_POINT(name)                                                              \

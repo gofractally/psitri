@@ -281,12 +281,13 @@ describes the supported policies and current validation coverage.
 ### Bounding and watching storage
 
 The Large Engine keeps its data in one file of 32 MiB segments (`segs`) that grows a
-segment at a time. Two options bound it:
+segment at a time. Two options bound it; both are part of the config passed to `open`
+and are in force from the open itself:
 
 | Option | Meaning | Default |
 |---|---|---|
-| `max_database_size` | The operator's limit on the size of the segment file. May be far below the free space of the disk. | none (32 TiB, the most the format addresses) |
-| `min_free_disk_space` | Space the store never takes from its filesystem for ordinary writes. | 1 GiB |
+| `max_database_size` | The operator's limit on the size of the segment file. May be far below the free space of the disk. The file never exceeds it. | none (32 TiB, the most the format addresses) |
+| `min_free_disk_space` | Space the store leaves free on its filesystem. | 1 GiB |
 
 **The limit in force** is the smaller of the two bounds:
 
@@ -298,8 +299,17 @@ Free space is what the filesystem reports as available to the process (`statvfs`
 `f_bavail`), not its capacity, and it is read again **each time the store is about to
 grow by a segment**: other programs fill the disk while the store is open. Growing
 reserves the segment's blocks (`fallocate` on Linux, `F_PREALLOCATE` on macOS), so a
-filesystem that has no room says so at that call. `db->usage()` reports where the store
-stands; it costs one `statvfs` and may be called from any thread:
+filesystem that has no room says so at that call.
+
+`db->set_storage_limits(max_database_size, min_free_disk_space)` changes both on an open
+store, at any time after `open` (also before the first session exists) and from any
+thread. The address space for the segment file is reserved at open and bounds how far
+`max_database_size` can be raised without reopening: four times the configured limit
+(at least 64 GiB); with no limit configured, the filesystem's capacity; never more than
+32 TiB. `usage().address_space_bytes` says what it is.
+
+`db->usage()` reports where the store stands; it costs one `statvfs` and may be called
+from any thread:
 
 | Field | Meaning |
 |---|---|
@@ -308,75 +318,117 @@ stands; it costs one `statvfs` and may be called from any thread:
 | `bound` | Which bound that is: `configured_size` or `disk_space` |
 | `max_database_size`, `min_free_disk_space` | As configured |
 | `disk_free_bytes`, `disk_free_known` | What the filesystem reported |
-| `cannot_grow` | The last attempt to add a segment was refused (cleared when one succeeds) |
+| `cannot_grow` | The last attempt to add a segment was refused (cleared when one succeeds or the limits allow one) |
 | `last_reservation_error` | `errno` of the last refused block reservation, 0 if none since the store last grew |
-| `available_segments` | Segments that exist and are nobody's, less those promised to writers |
+| `available_segments` | Segments that exist with their storage and are nobody's, less those promised to writers |
 | `reserve_segments` | Segments ordinary writes leave alone once the store cannot grow (4) |
+| `address_space_bytes` | The most the file can reach in this open |
 | `blocks_reserved` | False when the filesystem does not reserve blocks (see [operations](operations.md#a-full-store-or-a-full-disk)) |
+| `refusals_inside_writes` | Writes refused after they had begun; stays 0 (see below) |
 
 **What a caller sees.** A write that needs room the store cannot give throws
 `psitri::storage_full` (`psitri::big_engine::storage_full` is the same type; the Small
 Engine's derives from it). It carries which bound refused (`which`), the limit, the
 store's size, and for the disk bound the free space, the margin and the `errno` of a
-refused reservation; `what()` says the same in words and names the option. It is thrown:
+refused reservation; `what()` says the same in words and names the option.
 
-- only by calls that write: `upsert`, `upsert_typed`, `upsert_subtree`, `remove`,
-  `remove_range_counted`, `create_subtree`, on a transaction, a savepoint frame, a
-  subtree handle or a detached tree; and by `commit()` of a transaction that has subtree
-  handles open, because commit writes them back into their parents (that commit has
-  published nothing and leaves the transaction aborted);
-- **before the call has changed anything.** The room a write may need (its value plus
-  2 MiB for the copies of the path to its key) is asked for when the call starts. The
-  transaction holds everything written before the refused call: abort it (everything is
-  released) or commit what it has. The one exception is a write that was told the store
-  could still grow and whose growth the filesystem then refused, which in practice
-  takes a value of several segments: it is refused part-way, what it had allocated is
-  released, and the transaction is likewise intact;
-- never to a reader, a cursor, a snapshot or a read-only open, and never from `open`.
-  The background threads never throw it and never stop for it: the compactor waits for
-  room and goes on.
+- It is thrown by the calls that write: `upsert`, `upsert_typed`, `upsert_subtree`,
+  `remove`, `remove_range_counted`, on a transaction, a savepoint frame, a subtree handle
+  or a detached tree. `create_subtree(key)` and `open_subtree(key)` only open a handle
+  and do not throw it.
+- It is thrown **before the call has changed anything**. A write asks for what it may
+  need before it starts: segments for its value and for the copies of the path to its
+  key (8 MiB, a bound for a key of the greatest length), and free control blocks. It
+  is promised only segments that exist with their storage, so a value of many segments
+  makes the store grow first and is refused whole if it cannot. The transaction holds
+  everything written before the refused call: abort it (everything is released) or
+  commit what it has.
+- `upsert_subtree` refused leaves the tree or subtree that was passed in with the
+  caller, as it was, also when it was passed by `std::move`.
+- `remove_range_counted` removes all of its range or nothing.
+- `commit()` throws it only when the transaction has subtree handles open, because
+  commit writes them back into their parents. That is the one case in which the
+  transaction does not survive the refusal: the commit has published nothing and the
+  transaction is aborted.
+- It is never thrown to a reader, a cursor, a snapshot or a read-only open, and never
+  from `open`. The background threads never throw it and never stop for it.
+- An I/O error while the file grows (`EIO`, a read-only filesystem, no address space) is
+  not `storage_full`: the writer that needed the growth gets `std::system_error`.
+  Only "no space", "over quota" and "file too large" are a full store.
 
-Once the store cannot grow, the last four free segments (128 MiB) are the **reserve**.
-Ordinary writes are refused while no more than those are available. Two of the four
-are for removes: `remove` and `remove_range_counted` copy the path to a key before the
-old path is freed, and may take a segment from the reserve for it. The last two are for
-the compactor alone, which needs room to copy the live part of a segment before the
-segment can be reused. On a store that cannot grow the compactor also moves any segment
-of which an eighth is dead, whatever the configured thresholds.
+A write is not refused once it has begun, because what it needs was promised first. The
+engine does not rest on that alone. Every allocation inside a write is tested to be a
+point at which a refusal leaves the transaction's tree exactly as it was before the call
+and leaves no object behind (`tests/api/large_engine_crash.cpp`, `[fault]`: 13,000
+refusals injected at each allocation of 3,000 writes). And a transaction through which
+such a refusal has passed knows it (`must_abort()`): its `commit()` throws
+`storage_full` and publishes nothing. `usage().refusals_inside_writes` counts them; it
+is expected to stay 0.
 
-A full store is never stuck:
+**The reserve.** Once the store cannot grow, the last four free segments (128 MiB) are
+kept out of ordinary writes: ordinary writes are refused while no more than four
+segments are free or still obtainable. They lie inside `max_database_size`; on the disk
+they may come out of the last 128 MiB of `min_free_disk_space`. Two of the four are for
+removes: `remove` and `remove_range_counted` copy the path to a key before the old path
+is freed, and may open a segment of the reserve for it. A segment opened that way takes
+no ordinary write for as long as the store cannot grow. The last two are for the
+compactor alone, which needs room to copy the live part of a segment before the segment
+can be reused. On a store that cannot grow the compactor takes the deadest segments
+whatever the configured thresholds, as long as the 64 deadest hold a whole segment of
+dead space between them; a segment with nothing live in it comes back without needing
+any room.
 
-- **Remove keys.** Removes go on working at the limit, one per commit or many. What
-  they free comes back as whole segments once the compactor has moved what is still
-  live in them and no reader holds a version that uses the old ones; a remove that finds
-  the reserve used up waits up to a second for that before it is refused. In the tests a
-  512 MiB store filled to refusal with 878,848 small keys was emptied one remove and one
-  commit at a time, with never fewer than the compactor's two segments available, and
-  then filled again.
-- **Drop the root.** `tx.primary().set_root({})` followed by `commit()` allocates
-  nothing and frees the whole tree.
-- **Raise the limit, or free disk space.** Growth resumes in the same open: the limits
-  are evaluated at the next attempt to grow. `db->set_storage_limits(max_database_size,
-  min_free_disk_space)` changes them on an open store.
-- **Reopen.** A store at its limit opens read-write like any other, so that it can be
-  made smaller. So does a store whose `max_database_size` is now below its size (the
-  Small Engine refuses that open; here the limit does not size the mapping): it cannot
-  grow, except by its reserve of four segments on top of the size it was opened with,
-  without which nothing could be removed from it.
+**What is guaranteed on a store that cannot grow**
 
-Not guaranteed: a remove on a store whose reserve is used up and whose segments are
-all live (nothing for the compactor to return) is refused like any write; drop keys in
-larger steps (`remove_range_counted`), drop the root, or raise the limit. A segment a
-remove took from the reserve stays that session's segment until it is full, and the
-session's later writes of any kind go into it: a caller that answers every refused
-write with one remove and a retry can use the removes' two segments for writes. The
-compactor's two are never lent.
+- Readers, cursors and snapshots are unaffected.
+- **Dropping a root** (`tx.primary().set_root({})` and `commit()`) allocates nothing,
+  always works, and gives its tree's segments back.
+- **Raising the limit or freeing disk space** makes the store grow again in the same
+  open; nothing has to be reopened.
+- **Reopening**: a store at its limit opens read-write like any other. The free end of
+  the file is given back at a clean close, so it comes up with room for its reserve
+  under the same limit. Segments the store had kept are found again at the next open
+  and are usable however full the disk is.
+- **Removes** work while the session has room in its segment or the reserve has a
+  segment for it, and what they free comes back as segments once the compactor has moved
+  what is still live in them and no reader holds a version that uses the old ones. A
+  remove that finds the reserve used up waits up to a second for that and is then
+  refused, like any write.
+
+**What is not guaranteed**
+
+- That removes can always empty a full store. Every remove copies the page that held
+  its key (2 to 4 KiB) and the routers above it into the session's segment, and what it
+  frees lies in a page somewhere else. When the removes' two segments are full of such
+  copies and no segment has become dead enough to be worth moving, removes are refused.
+  In the tests a 512 MiB store of about 900,000 keys and a 2 GiB store of 3.4 to 5.9 million
+  keys were emptied one remove and one commit at a time, in key order and in random
+  order, without a refusal. The larger the store, the thinner scattered removes spread
+  the dead space; a store of hundreds of GiB has not been tested and should be expected
+  to refuse scattered single removes after some thousands. What then helps is removing
+  in key order (which empties whole pages and segments), dropping a root, raising the
+  limit, or freeing disk space.
+- `remove_range_counted` on a large range. It is all or nothing and copies every page
+  it touches, so a range that needs more copies than the reserve holds is refused, and
+  refused again on every retry. Remove a large range in several transactions.
+- More than two sessions removing at once on a store that cannot grow: the removes'
+  two segments go to the first two sessions that need one, and a third session's removes
+  are refused until one comes back.
+- A store whose `max_database_size` is set below its size, or less than 128 MiB above
+  it, has no room for a reserve under its limit. It opens and reads (the Small Engine
+  refuses that open; here the limit does not size the mapping), but if it has no free
+  segment nothing can be written or removed until a root is dropped or the limit is
+  raised.
+- A write session that is idle keeps at most one promised segment until it is
+  destroyed.
 
 `tests/api/large_engine_crash.cpp` (`[full]`) fills stores to refusal at the configured
-size, at the disk bound, with refused reservations and under a process file size limit;
-checks the exception and `usage()`; audits every reference count and segment after each
-refusal; empties and refills; raises the limit on an open store; reopens at and below
-the limit; and kills the process at each step of the refusal and of the reservation.
+size, at the disk bound, with refused reservations, with no control block left and under
+a process file size limit; with one writer and with four; checks the exception and
+`usage()`; audits every reference count and segment after each refusal; empties and
+refills; removes in random order; raises the limit on an open store; reopens at and
+below the limit and in a loop; and kills the process at each step of the refusal and of
+the reservation.
 
 ## Model application revisions with owned trees
 

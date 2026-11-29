@@ -149,7 +149,7 @@ Choose `Engine::config`, not another engine's config type. Set it before open.
 | Large Engine: `max_pinned_cache_size_mb` | Budget for pinned SAL segments; not a total RSS cap |
 | Large Engine: `enable_read_cache` | Enable read-driven hot object promotion; profile default false |
 | Large Engine: `read_cache_window_sec` | Access-decay interval used for hot object promotion |
-| Large Engine: `max_database_size` | The operator's limit on the size of the store, in bytes. Default: none (32 TiB, the most the format addresses). Writes that need more throw `storage_full`; see [a full store or a full disk](#a-full-store-or-a-full-disk). |
+| Large Engine: `max_database_size` | The operator's limit on the size of the store, in bytes; the segment file never exceeds it. Default: none (32 TiB, the most the format addresses). Writes that need more throw `storage_full`; see [a full store or a full disk](#a-full-store-or-a-full-disk). Also sizes the address space reserved at open: four times the limit, at least 64 GiB. |
 | Large Engine: `min_free_disk_space` | Space the store leaves free on its filesystem, in bytes; default 1 GiB. The limit in force is the smaller of `max_database_size` and store size + free space − this. |
 
 Both profiles default to `sync_mode::none`. The Large Engine's profile defaults disable
@@ -203,8 +203,10 @@ and warn before `size_bytes` reaches `limit_bytes`.
 **What the embedder does.** Catch `psitri::storage_full` around the writes of a unit
 of work (it comes from the write calls and from `commit()` of a transaction with open
 subtree handles; never from a read, a cursor, a snapshot or `open`). It is its own
-type: a corrupt store or an I/O failure never arrives as `storage_full`, and a failed
-flush still ends the process with exit code 74 (below). To stop cleanly:
+type: a corrupt store never arrives as `storage_full`; an I/O error while the file
+grows arrives as `std::system_error`; a failed flush still ends the process with exit
+code 74 (below); and a store written by an incompatible version of the format is
+refused at `open` with `psitri::incompatible_store`. To stop cleanly:
 
 ```cpp
 try
@@ -225,10 +227,18 @@ catch (const psitri::storage_full& full)
 ```
 
 Closing is an ordinary clean close. The node starts again once there is room: a
-higher `max_database_size`, a lower margin, or space on the disk. If neither can be
-had, start it and remove data: a store at or over its limit opens read-write, and
-removes work from a reserve of four segments that ordinary writes leave alone. Raising
-the limit does not need a restart (`db->set_storage_limits`).
+higher `max_database_size`, a lower margin, or space on the disk. The limits are read
+from the config at `open`, and `db->set_storage_limits` changes them on an open store,
+before or after the first session. Give the store a `max_database_size` at least
+128 MiB above its size: under a limit closer than that it has no room for the reserve
+that removes work from. What removes can and cannot do for a full store is set out
+under [bounding and watching storage](engines.md#bounding-and-watching-storage-1).
+
+**Stores written by an older build.** The mapped `header` file carries a stamp of its
+layout. A store whose header has another layout (any store written before the stamp
+existed, which includes every store written by main up to 9337d4c) is refused at
+`open`, read-write or read-only, with `psitri::incompatible_store`; nothing in it is
+read as data, changed or "rebuilt". It has to be recreated: there is no conversion.
 
 **Where a full disk can still end the process.** Reserving blocks protects the files
 that grow with the data: the segment file, the control-block files (`ptrs/`) and the
@@ -243,6 +253,9 @@ share-counter files (`iref/`). It does not cover:
 - A process file size limit (`RLIMIT_FSIZE`): the kernel sends `SIGXFSZ`, whose
   default action ends the process, before the call returns `EFBIG`. Ignore that
   signal; the refusal then arrives as `storage_full` with `os_error == EFBIG`.
+- A control-block or counter file that cannot grow is not an error while slots are
+  free in what it has; when fewer than 8,192 are free and no zone can be added, writes
+  are refused before they start, like any full store.
 - The `header` file: about 90 MiB of per-segment and per-session bookkeeping, sparse,
   of which a store uses the pages its segment numbers and session slots reach (one
   page per 256 to 1,024 segments, so one per 8 to 32 GiB of growth). Its blocks are
@@ -256,7 +269,12 @@ share-counter files (`iref/`). It does not cover:
 - On Linux a segment that has been emptied is given back to the filesystem (a hole is
   punched) and asked for again before it is reused; that request can be refused like
   any growth, and is reported the same way. While a store cannot grow it keeps its
-  emptied segments instead.
+  emptied segments instead, and finds them again (it asks the filesystem which free
+  segments have their blocks) when it is next opened.
+- A reservation the filesystem refuses after it has already made the file longer
+  (ext4 can) is undone by cutting the file back; a process that dies between the two
+  leaves a file ending inside a segment, which the next open trims. This is tested
+  with a simulated refusal, not on a filesystem that is really full.
 
 The margin is there so that these cases stay theoretical: with `min_free_disk_space`
 above what the other writers on the filesystem can take between two looks, the store

@@ -62,6 +62,14 @@ namespace sal
       auto loc  = location::from_absolute_address((char*)head - _block_base_ptr);
       return {loc, head};
    }
+   inline void allocator_session::ensure_write_space(uint64_t bytes)
+   {
+      if (_alloc_seg_ptr && !_segment_of_reserve && current_allocation_capacity() >= bytes &&
+          _sega.metadata_headroom()) [[likely]]
+         return;
+      claim_write_space(bytes);
+   }
+
    // Make the active segment one that can take `size` bytes. The only step of an
    // allocation that can find the store full (init_active_segment throws storage_full);
    // when it does, the session is as it was, with its old segment still active.
@@ -70,6 +78,13 @@ namespace sal
       assert(size <= fresh_allocation_capacity);
       assert(size == ucc::round_up_multiple<cacheline_size>(size));
 
+#ifdef SAL_CRASH_POINTS
+      // [testing] every allocation inside a write is a place where the store can be
+      // found full; the hook throws there to show what the write leaves behind.
+      if (!::sal::testing::alloc_fault_passed)
+         if (auto fault = ::sal::testing::alloc_fault_hook.load(std::memory_order_relaxed))
+            fault();
+#endif
       if (not _alloc_seg_ptr) [[unlikely]]
          init_active_segment();
       else if (not _alloc_seg_ptr->can_alloc(size)) [[unlikely]]
@@ -110,8 +125,14 @@ namespace sal
       allocation palloc = _ptr_alloc.alloc(hint);
       SAL_CRASH_POINT("alloc:cb_claimed");
 
+#ifdef SAL_CRASH_POINTS
+      ::sal::testing::alloc_fault_passed = true;  // (the room was had above)
+#endif
       auto [loc, node_ptr] =
           alloc_data<T>(size, palloc.addr_seq, std::forward<decltype(args)>(args)...);
+#ifdef SAL_CRASH_POINTS
+      ::sal::testing::alloc_fault_passed = false;
+#endif
       SAL_CRASH_POINT("alloc:data_written");
 
       palloc.ptr->store(control_block_data().set_loc(loc).set_ref(1),
@@ -315,7 +336,7 @@ namespace sal
       return _sega._mapped_state->_cache_difficulty_state.should_cache(
           get_random() ^ uint64_t(*adr), size);
    }
-   inline ptr_address allocator_session::alloc_custom_cb(uint64_t user_value) noexcept
+   inline ptr_address allocator_session::alloc_custom_cb(uint64_t user_value)
    {
       allocation palloc = _ptr_alloc.alloc(alloc_hint{});
 

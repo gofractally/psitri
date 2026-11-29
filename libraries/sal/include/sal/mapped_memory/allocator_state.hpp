@@ -17,6 +17,22 @@ namespace sal
        */
       struct allocator_state
       {
+         /// What says that a `header` file holds THIS struct. The file is mapped and its
+         /// fields are used where they lie, so a file written with any other layout
+         /// (another version of this struct, of runtime_config or of anything it
+         /// contains) must be refused, never read: its free-segment map and queues
+         /// would be taken from the wrong bytes. The stamp is the first thing in the
+         /// file. `layout` changes with the size of the struct; `layout_version` is to
+         /// be raised by hand for a change that keeps the size.
+         static constexpr uint64_t header_magic   = 0x316864722d6c6173ull;  // "sal-rdh1"
+         static constexpr uint64_t layout_version = 1;
+         static constexpr uint64_t layout_stamp(uint64_t struct_size) noexcept
+         {
+            return (layout_version << 48) | struct_size;
+         }
+         uint64_t magic  = 0;  // set last, once the rest of a new header is in place
+         uint64_t layout = 0;
+
          // set to 0 just before exit, set to 1 when opening database
          std::atomic<bool> clean_exit_flag;
          runtime_config    _config;

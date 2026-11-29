@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <optional>
 #include <sal/block_allocator.hpp>
+#include <sal/storage_full.hpp>
 #include <sal/control_block.hpp>
 #include <sal/crash_point.hpp>
 #include <sal/debug.hpp>
@@ -178,6 +179,41 @@ namespace sal
    };
 
    /**
+    * What a zoned slot file (control blocks, share counters) remembers about a zone it
+    * could not add because the filesystem had no room. Such a refusal is no reason to
+    * fail an allocation while the zones there are have free slots: the allocator goes on
+    * using them, asks again at most every tenth of a second, and says "full" only when
+    * no slot is left.
+    */
+   struct zone_growth_gate
+   {
+      std::atomic<int>     refused{0};   // errno of the refusal, 0 when the last try worked
+      std::atomic<int64_t> retry_at{0};  // steady_clock ticks: not before this
+      static int64_t now() noexcept
+      {
+         return std::chrono::steady_clock::now().time_since_epoch().count();
+      }
+      bool may_try() const noexcept
+      {
+         return refused.load(std::memory_order_relaxed) == 0 ||
+                now() >= retry_at.load(std::memory_order_relaxed);
+      }
+      void was_refused(int err) noexcept
+      {
+         retry_at.store(now() + std::chrono::steady_clock::duration(
+                                    std::chrono::milliseconds(100))
+                                    .count(),
+                        std::memory_order_relaxed);
+         refused.store(err, std::memory_order_release);
+      }
+      void worked() noexcept { refused.store(0, std::memory_order_release); }
+      static bool is_full(int err) noexcept
+      {
+         return err == ENOSPC || err == EDQUOT || err == EFBIG;
+      }
+   };
+
+   /**
     * This allocator is used to manage the storage of shared pointers to
     * objects in shared memory. Traditionally there are two places where
     * std::control_block's state (its control block) is stored, with the object
@@ -251,9 +287,16 @@ namespace sal
          int                              cas_failures = 0;
          do
          {
-            // if average allocations is > 50% then we need to add a new zone
+            // if average allocations is > 50% then we need to add a new zone. A zone the
+            // filesystem has no room for is not asked for again at every allocation, and
+            // is no failure while there are free slots (zone_growth_gate).
             if (_header_ptr->average_allocations() > detail::ptrs_per_zone / 2) [[unlikely]]
-               ensure_capacity(num_allocated_zones() + 1);
+            {
+               if (_growth.may_try())
+                  ensure_capacity(num_allocated_zones() + 1);
+               else if (free_slots() == 0)
+                  throw_out_of_slots();
+            }
 
             auto  min_zone       = _header_ptr->min_alloc_zone.load(std::memory_order_relaxed);
             auto* zone_free_base = _free_list_base + ((detail::ptrs_per_zone / 64) * min_zone);
@@ -551,6 +594,40 @@ namespace sal
          return _header_ptr->allocated_zones.load(std::memory_order_relaxed);
       }
 
+      /// Slots not in use in the zones there are.
+      uint64_t free_slots() const noexcept
+      {
+         const uint64_t capacity = uint64_t(num_allocated_zones()) * detail::ptrs_per_zone;
+         const uint64_t used = _header_ptr->total_allocations.load(std::memory_order_relaxed) +
+                               _testing_slots_withheld.load(std::memory_order_relaxed);
+         return capacity > used ? capacity - used : 0;
+      }
+      /// [testing] Count `slots` more as in use when asked how many are free (a zone
+      /// holds millions: a test cannot fill one to see what a full one does).
+      void testing_withhold_slots(uint64_t slots) noexcept
+      {
+         _testing_slots_withheld.store(slots, std::memory_order_relaxed);
+      }
+      /// Add a zone now if the files can grow. False when they cannot (growth_refused_error
+      /// says why, 0 meaning they are at their largest).
+      bool try_add_zone()
+      {
+         const auto before = num_allocated_zones();
+         if (before < detail::max_allocated_zones)
+            ensure_capacity(before + 1);
+         return num_allocated_zones() > before;
+      }
+      int growth_refused_error() const noexcept
+      {
+         return _growth.refused.load(std::memory_order_relaxed);
+      }
+      /// [testing] The next `count` attempts to add a zone are refused with `error`.
+      void testing_fail_zone_growth(uint32_t count, int error)
+      {
+         _zone_allocator->testing_fail_reservations(count, error);
+         _growth.retry_at.store(0, std::memory_order_relaxed);
+      }
+
       /// the maximum address that could be allocated without
       /// resizing the file.
       uint32_t current_max_address_count() const
@@ -661,5 +738,8 @@ namespace sal
       control_block*                   _ptr_base       = nullptr;
       std::atomic<uint64_t>*           _free_list_base = nullptr;
       std::mutex                       _grow_mutex;
+      zone_growth_gate                 _growth;
+      std::atomic<uint64_t>            _testing_slots_withheld{0};
+      [[noreturn]] void                throw_out_of_slots() const;
    };
 }  // namespace sal

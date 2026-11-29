@@ -93,8 +93,12 @@ storage the store cannot take throws `psitri::storage_full` in both engines
 (`Engine::storage_full`; the Small Engine's is derived from it): the Small Engine
 when the write would exceed `max_segments`, the Large Engine when the store has
 reached `max_database_size` or its filesystem has no more than
-`min_free_disk_space` free. Abort the transaction and carry on; the store stays
-usable, and `which` says which bound refused. See
+`min_free_disk_space` free. It is thrown before the write has changed anything:
+abort the transaction or commit what it holds; the store stays usable, and `which`
+says which bound refused. (`commit()` of a Large Engine transaction with open subtree
+handles can throw it too, and then leaves the transaction aborted.) `open` throws
+`psitri::incompatible_store` for a store written by an incompatible version of the
+storage format. See
 [a full store or a full disk](operations.md#a-full-store-or-a-full-disk). The Small Engine throws
 `std::invalid_argument` for an oversized key or value,
 and `std::logic_error` for a second transaction on a session that has one open.

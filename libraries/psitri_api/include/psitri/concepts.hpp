@@ -17,6 +17,9 @@ namespace psitri
    /// Small Engine a type derived from it), only from a writer's calls, with the
    /// transaction intact; `which` says whether the configured size or the disk refused.
    using storage_full = sal::storage_full;
+   /// Thrown by `open` for a store written by an incompatible version of the storage
+   /// format: nothing was read from it or changed; it must be recreated.
+   using incompatible_store = sal::incompatible_store;
 
    namespace detail
    {

@@ -233,30 +233,99 @@ namespace sal
    }  // namespace mapped_memory
    static_assert(__cplusplus >= 202002L, "C++20 or later required");
 
-   // How much address space to reserve for the segment file: what the filesystem could
-   // ever hold, at most what the format addresses. This is not the store's size limit
-   // (runtime_config::max_database_size, which can change while the store is open and
-   // is checked each time the store grows); it only bounds it.
-   static int64_t address_space_for(const std::filesystem::path& dir)
+   /**
+    * How much address space to reserve for the segment file. It is fixed for the life of
+    * the open and bounds how far max_database_size can be raised without reopening.
+    *
+    *  - No limit configured (max_database_size at sal::max_database_size): what the
+    *    filesystem could ever hold, at most what the format addresses.
+    *  - A limit configured: four times the limit, at least 64 GiB (so that the limit can
+    *    be raised on an open store), at most what the format addresses.
+    *  - Never less than the file already is.
+    *
+    * Reserved address space costs no memory, but the reservation is not free to set up
+    * and take down, and a process has a finite amount: a store with a limit does not
+    * take the terabytes one without a limit does.
+    */
+   static int64_t address_space_for(const std::filesystem::path& dir, const runtime_config& cfg)
    {
-      int64_t         most = static_cast<int64_t>(sal::max_database_size);
+      const int64_t most = static_cast<int64_t>(sal::max_database_size);
+      int64_t       want = most;
+      if (cfg.max_database_size > 0 && cfg.max_database_size < most)
+         want = std::min<int64_t>(
+             most, std::max<int64_t>(cfg.max_database_size > most / 4 ? most
+                                                                      : cfg.max_database_size * 4,
+                                     int64_t(64) << 30));
+      else
+      {
+         std::error_code ec;
+         auto            si = std::filesystem::space(dir, ec);
+         if (!ec && si.capacity != static_cast<std::uintmax_t>(-1) && si.capacity != 0)
+            want = static_cast<int64_t>(
+                std::min<std::uintmax_t>(si.capacity, static_cast<std::uintmax_t>(most)));
+      }
       std::error_code ec;
-      auto            si = std::filesystem::space(dir, ec);
-      if (ec || si.capacity == static_cast<std::uintmax_t>(-1) || si.capacity == 0)
-         return most;
-      const auto capacity = static_cast<int64_t>(
-          std::min<std::uintmax_t>(si.capacity, static_cast<std::uintmax_t>(most)));
+      const auto      existing = std::filesystem::file_size(dir / "segs", ec);
+      if (!ec)
+         want = std::max<int64_t>(want, std::min<int64_t>(most, int64_t(existing)));
       // whole segments, and never nothing
-      return std::max<int64_t>((capacity / segment_size) * segment_size, 8 * segment_size);
+      return std::max<int64_t>((want / segment_size) * segment_size, 8 * segment_size);
+   }
+
+   /**
+    * Before any file of the store is mapped: is its `header` one this build can use?
+    * A header of another layout is not looked at further. An absent or empty header is
+    * a store still to be created, and so is one whose stamp was never written (an owner
+    * died while creating it: the stamp is the last thing a creation stores).
+    */
+   static mapped_memory::allocator_state* check_store_format(const std::filesystem::path& dir)
+   {
+      using state = mapped_memory::allocator_state;
+      const auto      file = dir / "header";
+      std::error_code ec;
+      const auto      size = std::filesystem::file_size(file, ec);
+      if (ec || size == 0)
+         return nullptr;
+      uint64_t stamp[2] = {0, 0};
+      {
+         std::ifstream in(file, std::ios::binary);
+         in.read(reinterpret_cast<char*>(stamp), sizeof(stamp));
+         if (!in.good())
+            stamp[0] = ~uint64_t(0);  // too short to be a header of this format
+      }
+      const uint64_t expect = state::layout_stamp(sizeof(state));
+      if (stamp[0] == state::header_magic && stamp[1] == expect && size >= sizeof(state))
+         return nullptr;
+      if (stamp[0] == 0 && stamp[1] == expect)
+         return nullptr;  // this build was creating it and died before the last store
+      if (stamp[0] == 0 && stamp[1] == 0)
+      {
+         // Never stamped. An interrupted creation left a header that is zero as far as
+         // the configuration reaches; a header of an older format has its
+         // configuration (which is never all zero) there.
+         char          head[256] = {};
+         std::ifstream in(file, std::ios::binary);
+         in.read(head, sizeof(head));
+         if (std::all_of(std::begin(head) + 16, std::end(head), [](char c) { return c == 0; }))
+            return nullptr;
+      }
+      throw incompatible_store(
+          "sal: the store at " + dir.generic_string() +
+          " was written by an incompatible version of the storage format (its `header` file "
+          "does not carry this version's layout stamp " +
+          std::to_string(expect) + "; found " + std::to_string(stamp[1]) +
+          "). It cannot be opened by this build and must be recreated; nothing in it was "
+          "read or changed.");
    }
 
    allocator::allocator(std::filesystem::path dir, runtime_config cfg, bool start_threads_now)
-       : _ptr_alloc(dir / "ptrs",
+       : _mapped_state(check_store_format(dir)),
+         _ptr_alloc(dir / "ptrs",
                     cfg.read_only ? access_mode::read_only : access_mode::read_write),
          _iref(dir / "iref",
                cfg.read_only ? access_mode::read_only : access_mode::read_write),
          _block_alloc(dir / "segs", segment_size,
-                      static_cast<uint32_t>(address_space_for(dir) / segment_size),
+                      static_cast<uint32_t>(address_space_for(dir, cfg) / segment_size),
                       cfg.read_only ? access_mode::read_only : access_mode::read_write),
          _seg_alloc_state_file(dir / "header",
                                cfg.read_only ? access_mode::copy_on_write
@@ -278,18 +347,32 @@ namespace sal
       _block_alloc.reserve_blocks_on_growth(true);
       _max_database_size.store(cfg.max_database_size, std::memory_order_relaxed);
       _min_free_disk_space.store(cfg.min_free_disk_space, std::memory_order_relaxed);
-      _over_limit_base.store(_block_alloc.file_size(), std::memory_order_relaxed);
       _type_ops.fill(&default_object_type_ops<alloc_header>());
 
       _allocator_index = alloc_allocator_index();
       _types_file      = dir / "types.bin";
       if (_read_only && (_seg_alloc_state_file.size() == 0 || _root_object_file.size() == 0))
          throw std::runtime_error("sal: cannot open an empty/uninitialized database read-only");
-      if (_seg_alloc_state_file.size() == 0)
+      bool new_header = _seg_alloc_state_file.size() == 0;
+      if (!new_header)
       {
-         _seg_alloc_state_file.resize(
-             system_config::round_to_page(sizeof(mapped_memory::allocator_state)));
-         new (_seg_alloc_state_file.data()) mapped_memory::allocator_state();
+         // (check_store_format let it through: stamped for this layout, or never stamped)
+         auto* found =
+             reinterpret_cast<mapped_memory::allocator_state*>(_seg_alloc_state_file.data());
+         new_header = found->magic != mapped_memory::allocator_state::header_magic;
+         if (new_header && _read_only)
+            throw std::runtime_error("sal: cannot open an empty/uninitialized database read-only");
+      }
+      if (new_header)
+      {
+         const auto size = system_config::round_to_page(sizeof(mapped_memory::allocator_state));
+         if (_seg_alloc_state_file.size() < size)
+            _seg_alloc_state_file.resize(size);
+         auto* fresh  = new (_seg_alloc_state_file.data()) mapped_memory::allocator_state();
+         fresh->layout =
+             mapped_memory::allocator_state::layout_stamp(sizeof(mapped_memory::allocator_state));
+         SAL_CRASH_POINT("open:header_built");
+         fresh->magic = mapped_memory::allocator_state::header_magic;  // last
       }
       if (_root_object_file.size() == 0)
       {
@@ -1705,6 +1788,7 @@ namespace sal
                t2 = clock::now();
                compactor_promote_rcache_data(sesr);
                compact_unpinned_segment(sesr, &thread);
+               compact_deadest_segments(sesr, &thread);
             }
             catch (const storage_full&)
             {
@@ -1739,6 +1823,7 @@ namespace sal
                compact_pinned_segment(sesr, &thread);
                compactor_promote_rcache_data(sesr);
                compact_unpinned_segment(sesr, &thread);
+               compact_deadest_segments(sesr, &thread);
             }
             catch (const storage_full&)
             {
@@ -1746,6 +1831,55 @@ namespace sal
             }
          }
       }
+   }
+
+   /**
+    * On a store that cannot grow, space is what is short, not write volume: the
+    * configured thresholds (how dead a segment must be to be worth moving) do not apply.
+    * Take the deadest segments, whatever they are, as long as moving them gives back at
+    * least one whole segment: the 64 deadest must hold a segment's worth of dead space
+    * between them. Their live parts go into the compactor's own segments one after
+    * another, and each emptied source comes back before the next destination is needed,
+    * so two segments of working room are enough for any number of sources.
+    *
+    * Where the dead space is spread thinner than that (half a MiB a segment), nothing is
+    * moved: giving back one segment would mean rewriting more than 2 GiB.
+    */
+   bool allocator::compact_deadest_segments(allocator_session& ses, const segment_thread* thread)
+   {
+      if (!_grow_refused.load(std::memory_order_relaxed))
+         return false;
+      const size_t most       = _deadest_window.load(std::memory_order_relaxed);
+      const auto   total_segs = _block_alloc.num_blocks();
+      const auto&      seg_data   = _mapped_state->_segment_data;
+      std::vector<std::pair<uint32_t, segment_number>> dead;  // (freed bytes, segment)
+      try
+      {
+         dead.reserve(total_segs);
+      }
+      catch (...)
+      {
+         return false;
+      }
+      for (segment_number i{0}; i < total_segs; ++i)
+         if (seg_data.may_compact(i))
+            if (const auto freed = seg_data.get_freed_space(i); freed >= 64 * 1024)
+               dead.emplace_back(uint32_t(freed), i);
+      const size_t n = std::min(most, dead.size());
+      std::partial_sort(dead.begin(), dead.begin() + n, dead.end(),
+                        [](const auto& a, const auto& b) { return a.first > b.first; });
+      uint64_t sum = 0;
+      for (size_t i = 0; i < n; ++i)
+         sum += dead[i].first;
+      if (sum < segment_size)
+         return false;
+      for (size_t i = 0; i < n; ++i)
+      {
+         if (thread && thread->get_stop_flag().load(std::memory_order_relaxed))
+            return false;
+         compact_segment(ses, dead[i].second, thread);
+      }
+      return true;
    }
    /**
     * Dedicated release thread loop — processes deferred object releases from all
@@ -2025,8 +2159,7 @@ namespace sal
          if (not seg_data.may_compact(i) or not seg_data.is_pinned(i))
             continue;
          const auto freed_space = seg_data.get_freed_space(i);
-         if (freed_space < compaction_threshold(
-                               _mapped_state->_config.compact_pinned_unused_threshold_mb))
+         if (freed_space < _mapped_state->_config.compact_pinned_unused_threshold_mb * 1024 * 1024)
             continue;
 
          int64_t vage = seg_data.get_vage(i);
@@ -2091,7 +2224,7 @@ namespace sal
             continue;
          }
          if (freed_space <
-             compaction_threshold(_mapped_state->_config.compact_unpinned_unused_threshold_mb))
+             _mapped_state->_config.compact_unpinned_unused_threshold_mb * 1024 * 1024)
          {
             if constexpr (debug_compactor)
                ++below_threshold;
@@ -2186,7 +2319,12 @@ namespace sal
          const uint64_t live =
              segment_size - std::min<uint64_t>(segment_size,
                                                _mapped_state->_segment_data.get_freed_space(seg_num));
-         if (!ses.try_ensure_background_space(std::min<uint64_t>(
+         // (A segment with nothing live in it needs no room at all: it must come back
+         // even when the store has not one segment to promise. Should the count be off
+         // and an object turn up, its copy is refused below and the segment is left.)
+         const bool nothing_live = live <= mapped_memory::segment_footer_size;
+         if (!nothing_live &&
+             !ses.try_ensure_background_space(std::min<uint64_t>(
                  allocator_session::fresh_allocation_capacity, live + 1024 * 1024)))
          {
             usleep(1000);
@@ -2572,9 +2710,14 @@ namespace sal
             provider_state.free_segments.set(*segs[i]);
             SAL_CRASH_POINT("provider:recycled_bit_set");
             _mapped_state->_segment_data.added_to_free_segments(segs[i]);
-            provider_mark_backed(segs[i], !punched);
-            if (!punched)
+            provider_set_backing(segs[i], punched ? backing_no : backing_yes);
+            if (punched)
+               ++_free_unbacked;
+            else
+            {
+               ++_free_backed;
                _seg_avail.fetch_add(1, std::memory_order_release);
+            }
             SAL_CRASH_POINT("provider:recycled_freed");
          }
       }
@@ -2586,71 +2729,75 @@ namespace sal
       for (auto seg : provider_state.free_segments)
       {
          if (provider_state.mlock_segments.test(seg) &&
-             !(seg < _unbacked.size() && _unbacked[seg]))
+             (seg >= _backing.size() || _backing[seg] == backing_yes))
             return segment_number(seg);
       }
       return std::nullopt;
    }
 
-   void allocator::provider_mark_backed(segment_number seg, bool backed)
+   void allocator::provider_set_backing(segment_number seg, uint8_t state)
    {
-      if (*seg >= _unbacked.size())
-         _unbacked.resize(std::max<size_t>(*seg + 1, _unbacked.size() * 2), false);
-      _unbacked[*seg] = !backed;
-      if (backed)
-         ++_free_backed;
-      else
-         ++_free_unbacked;
-   }
-
-   // What sessions are told the store can still add: segments the file may grow by plus
-   // free segments that only need their storage back, as far as the disk bound allows.
-   void allocator::provider_publish_limits(const storage_usage& now)
-   {
-      const uint64_t configured =
-          std::min<uint64_t>(now.max_database_size, _block_alloc.max_blocks() * segment_size);
-      int64_t room = configured > now.size_bytes
-                         ? int64_t((configured - now.size_bytes) / segment_size)
-                         : 0;
-      room += _free_unbacked;
-      if (now.disk_free_known)
-         room = std::min<int64_t>(room, now.disk_free_bytes > now.min_free_disk_space
-                                            ? int64_t((now.disk_free_bytes -
-                                                       now.min_free_disk_space) /
-                                                      segment_size)
-                                            : 0);
-      // A filesystem that has just refused a reservation has no room, whatever it
-      // reports as free (a quota, a file size limit, blocks held back for root).
-      if (_last_reservation_error.load(std::memory_order_relaxed))
-         room = 0;
-      _seg_growable.store(room, std::memory_order_release);
-      _last_limit_evaluation = std::chrono::steady_clock::now();
+      if (*seg >= _backing.size())
+         _backing.resize(std::max<size_t>(*seg + 1, _backing.size() * 2), backing_yes);
+      _backing[*seg] = state;
    }
 
    // The free map is as the open (or a recovery, or a truncation) left it and nothing is
    // being prepared: start the count of what can be handed out from it. Where the
    // platform gives a recycled segment's storage back to the filesystem, a free segment
-   // found here may have none; it is treated as having none, which costs one
-   // reservation call when it is next used.
+   // found here may or may not have its blocks (a store that could not grow kept them,
+   // so that it can use them after a restart on a disk that is still full): the
+   // filesystem is asked, segment by segment, which it is.
    void allocator::reset_pool_accounting()
    {
       auto& provider_state = _mapped_state->_segment_provider;
-#if defined(__linux__)
-      const bool free_have_blocks = false;
-#else
-      const bool free_have_blocks = true;
-#endif
-      _unbacked.assign(_block_alloc.num_blocks(), false);
+      _backing.assign(_block_alloc.num_blocks(), backing_yes);
       _free_backed   = 0;
       _free_unbacked = 0;
       for (auto seg : provider_state.free_segments)
-         provider_mark_backed(segment_number(seg), free_have_blocks);
+      {
+         const bool has = !_block_alloc.reserves_blocks() ||
+                          _block_alloc.has_storage(block_allocator::block_number(seg));
+         provider_set_backing(segment_number(seg), has ? backing_yes : backing_no);
+         (has ? _free_backed : _free_unbacked) += 1;
+      }
       const int64_t pool = _free_backed +
                            int64_t(provider_state.ready_pinned_segments.usage()) +
                            int64_t(provider_state.ready_unpinned_segments.usage());
       _seg_avail.store(pool - _seg_promised.load(std::memory_order_relaxed),
                        std::memory_order_release);
-      provider_publish_limits(evaluate_limits());
+      provider_publish_room(evaluate_limits());
+   }
+
+   // How many more segments the store could still be given, by anyone: what
+   // max_database_size leaves above the file (plus free segments that only need their
+   // blocks back), as far as the disk goes when all but the last part of the margin that
+   // the reserve may use is left alone. Writers are admitted against this and what
+   // exists (claim_segments).
+   void allocator::provider_publish_room(const storage_usage& now)
+   {
+      const uint64_t reserve_bytes = uint64_t(reserve_segments) * segment_size;
+      const uint64_t configured    = std::min(now.max_database_size, now.address_space_bytes);
+      int64_t room = configured > now.size_bytes
+                         ? int64_t((configured - now.size_bytes) / segment_size)
+                         : 0;
+      room += _free_unbacked;
+      if (now.disk_free_known)
+      {
+         const uint64_t keep =
+             now.min_free_disk_space > reserve_bytes ? now.min_free_disk_space - reserve_bytes : 0;
+         room = std::min<int64_t>(
+             room, now.disk_free_bytes > keep
+                       ? int64_t((now.disk_free_bytes - keep) / segment_size)
+                       : 0);
+      }
+      // A filesystem that has just refused a reservation has no room, whatever it
+      // reports as free (a quota, a file size limit, blocks held back for root).
+      if (_last_reservation_error.load(std::memory_order_relaxed) ||
+          _growth_io_error.load(std::memory_order_relaxed))
+         room = 0;
+      _seg_room.store(room, std::memory_order_release);
+      _last_limit_evaluation = std::chrono::steady_clock::now();
    }
 
    void allocator::provider_notify() noexcept
@@ -2670,18 +2817,22 @@ namespace sal
           std::max<int64_t>(0, _min_free_disk_space.load(std::memory_order_relaxed)));
       u.reserve_segments    = uint32_t(reserve_segments);
       u.blocks_reserved     = _block_alloc.reserves_blocks();
+      u.address_space_bytes = address_space_bytes();
 
       // the configured bound, itself bounded by the address space reserved at open
-      const uint64_t address_space = _block_alloc.max_blocks() * segment_size;
-      const uint64_t configured    = std::min(u.max_database_size, address_space);
+      const uint64_t configured = std::min(u.max_database_size, u.address_space_bytes);
 
       // the disk bound
       bool&   disk_known = u.disk_free_known;
       int64_t fake       = _testing_free_disk.load(std::memory_order_acquire);
       if (fake >= 0)
       {
-         u.disk_free_bytes = uint64_t(fake);
-         disk_known        = true;
+         // [testing] the pretended free space goes down as the file grows from the size
+         // it had when the pretence began, as a real filesystem's would
+         const uint64_t then  = _testing_free_disk_at_size.load(std::memory_order_relaxed);
+         const uint64_t taken = u.size_bytes > then ? u.size_bytes - then : 0;
+         u.disk_free_bytes    = uint64_t(fake) > taken ? uint64_t(fake) - taken : 0;
+         disk_known           = true;
       }
       else
       {
@@ -2715,7 +2866,20 @@ namespace sal
       u.cannot_grow            = _grow_refused.load(std::memory_order_relaxed);
       u.last_reservation_error = _last_reservation_error.load(std::memory_order_relaxed);
       u.available_segments     = _seg_avail.load(std::memory_order_relaxed);
+      u.refusals_inside_writes = _refusals_inside_writes.load(std::memory_order_relaxed);
       return u;
+   }
+
+   void allocator::set_storage_limits(int64_t max_database_size,
+                                      int64_t min_free_disk_space) noexcept
+   {
+      // Two independent words, each read whole by the provider when it next looks: no
+      // pass sees a limit that was never set. The copy in the mapped configuration is
+      // for inspection only.
+      _max_database_size.store(max_database_size, std::memory_order_release);
+      _min_free_disk_space.store(min_free_disk_space, std::memory_order_release);
+      _mapped_state->_config.max_database_size   = max_database_size;
+      _mapped_state->_config.min_free_disk_space = min_free_disk_space;
    }
 
    [[noreturn]] void allocator::throw_storage_full(const char* what_needed) const
@@ -2728,8 +2892,16 @@ namespace sal
       std::string msg  = "store full: " + _dir.generic_string() + " cannot give " + what_needed +
                          ": ";
       if (which == storage_full::bound::configured_size)
-         msg += "the store is " + mib(u.size_bytes) + " and its configured limit " +
-                "(max_database_size) is " + mib(std::min(u.limit_bytes, u.max_database_size));
+      {
+         if (u.max_database_size <= u.address_space_bytes)
+            msg += "the store is " + mib(u.size_bytes) + " and its configured limit " +
+                   "(max_database_size) is " + mib(u.max_database_size);
+         else
+            msg += "the store is " + mib(u.size_bytes) + " and the address space reserved " +
+                   "for it when it was opened is " + mib(u.address_space_bytes) +
+                   " (max_database_size is " + mib(u.max_database_size) +
+                   ": close and reopen the store to use it)";
+      }
       else
       {
          msg += "the filesystem has " + mib(u.disk_free_bytes) + " free and " +
@@ -2745,13 +2917,23 @@ namespace sal
                          u.min_free_disk_space, err);
    }
 
+   // The store has no segment for a session. Why decides what the session is told: a
+   // store that is full says storage_full; a segment file that could not be extended
+   // for any other reason (an I/O error, a read-only filesystem, no address space) is
+   // not "full", and is reported as the system error it is.
+   [[noreturn]] void allocator::throw_cannot_give(const char* what_needed) const
+   {
+      if (const int io = _growth_io_error.load(std::memory_order_acquire))
+         throw std::system_error(io > 0 ? io : EIO, std::generic_category(),
+                                 "sal: the segment file of " + _dir.generic_string() +
+                                     " could not be extended (this is not a full store)");
+      throw_storage_full(what_needed);
+   }
+
    void allocator::provider_record_refusal(const storage_usage& at, int os_error)
    {
       if (os_error)
-      {
          _last_reservation_error.store(os_error, std::memory_order_relaxed);
-         _seg_growable.store(0, std::memory_order_release);
-      }
       const bool first = !_grow_refused.exchange(true, std::memory_order_release);
       SAL_CRASH_POINT("provider:growth_refused");
       if (first)
@@ -2765,13 +2947,124 @@ namespace sal
                   os_error ? ": " : "", os_error ? strerror(os_error) : "");
    }
 
+   void allocator::provider_record_io_failure(int os_error, const char* what)
+   {
+      if (_growth_io_error.exchange(os_error ? os_error : -1, std::memory_order_release) == 0)
+         SAL_ERROR("the segment file of {} could not be extended: {}", _dir.generic_string(),
+                   what);
+   }
+
+   /**
+    * One more segment with its storage, from the filesystem: a free segment that needs
+    * its blocks back, or a new one at the end of the file. Nothing when the limits do
+    * not allow it or the filesystem refuses; why is recorded for the writers. The
+    * limits are evaluated here, every time: other programs fill the disk while the
+    * store is open.
+    *
+    * The file never grows past max_database_size. On the disk, growth that only keeps
+    * the queues stocked (`for_demand` false) leaves min_free_disk_space alone; growth a
+    * writer was admitted for, and growth that keeps the reserve (fewer than
+    * reserve_segments segments are nobody's), may take the last reserve_segments' worth
+    * of that margin. The admission arithmetic (claim_segments) is what keeps ordinary
+    * writes out of the reserve; this only says what the filesystem may be asked for.
+    *
+    * The segment returned is not in the free map and is counted in _seg_avail.
+    */
+   std::optional<segment_number> allocator::provider_obtain_storage(bool for_demand)
+   {
+      auto&      provider_state = _mapped_state->_segment_provider;
+      const auto now            = evaluate_limits();
+      provider_publish_room(now);
+
+      const uint64_t reserve_bytes = uint64_t(reserve_segments) * segment_size;
+      const uint64_t configured    = std::min(now.max_database_size, now.address_space_bytes);
+      const int64_t  pool = _free_backed + int64_t(provider_state.ready_pinned_segments.usage()) +
+                            int64_t(provider_state.ready_unpinned_segments.usage());
+      const bool disk_ordinary = !now.disk_free_known ||
+                                 now.disk_free_bytes >= now.min_free_disk_space + segment_size;
+      const bool disk_reserve  = now.disk_free_bytes + reserve_bytes >=
+                                     now.min_free_disk_space + segment_size &&
+                                 now.disk_free_bytes >= segment_size;
+      const bool into_margin   = for_demand || pool < reserve_segments;
+      const bool disk_ok       = disk_ordinary || (into_margin && disk_reserve);
+
+      auto refuse = [&](storage_full::bound which, int err) {
+         auto at  = now;
+         at.bound = which;
+         if (for_demand)
+            _demand_refused.store(true, std::memory_order_release);
+         provider_record_refusal(at, err);
+         provider_publish_room(now);
+         return std::nullopt;
+      };
+      // What the filesystem's answer to a reservation means: only "no space", "over
+      // quota" and "file too large" are a full store.
+      auto failed = [&](int err) -> std::optional<segment_number> {
+         if (zone_growth_gate::is_full(err))
+            return refuse(storage_full::bound::disk_space, err);
+         if (for_demand)
+            _demand_refused.store(true, std::memory_order_release);
+         provider_record_io_failure(err, strerror(err));
+         provider_publish_room(now);
+         return std::nullopt;
+      };
+      auto succeeded = [&](segment_number seg) {
+         _last_reservation_error.store(0, std::memory_order_relaxed);
+         _growth_io_error.store(0, std::memory_order_release);
+         _demand_refused.store(false, std::memory_order_release);
+         if (disk_ordinary)
+            _grow_refused.store(false, std::memory_order_release);
+         provider_set_backing(seg, backing_yes);
+         _seg_avail.fetch_add(1, std::memory_order_release);
+         return seg;
+      };
+
+      // 1. A free segment whose storage was given back. It does not make the file
+      //    longer: only the disk matters.
+      for (auto idx : provider_state.free_segments)
+      {
+         if (idx >= _backing.size() || _backing[idx] == backing_yes)
+            continue;
+         if (!disk_ok)
+            return refuse(storage_full::bound::disk_space, 0);
+         if (int err = _block_alloc.back_blocks(block_allocator::block_number(idx)))
+            return failed(err);
+         provider_state.free_segments.reset(idx);
+         --_free_unbacked;
+         return succeeded(segment_number(idx));
+      }
+
+      // 2. A new segment at the end of the file.
+      if (now.size_bytes + segment_size > configured)
+         return refuse(storage_full::bound::configured_size, 0);
+      if (!disk_ok)
+         return refuse(storage_full::bound::disk_space, 0);
+      SAL_CRASH_POINT("provider:growing");
+      segment_number seg;
+      try
+      {
+         seg = segment_number(*_block_alloc.alloc().first);
+      }
+      catch (const std::system_error& e)
+      {
+         return failed(e.code().value() ? e.code().value() : EIO);
+      }
+      catch (const std::exception& e)
+      {
+         // (the new part of the file could not be mapped)
+         if (for_demand)
+            _demand_refused.store(true, std::memory_order_release);
+         provider_record_io_failure(-1, e.what());
+         return std::nullopt;
+      }
+      SAL_CRASH_POINT("provider:file_grown");
+      return succeeded(seg);
+   }
+
    /**
     * A segment for one of the ready queues, or nothing when the store has none and may
     * not grow. In order: a free segment that has its storage; (for the pinned queue) one
-    * from the other queue; a free segment that needs storage, or a new one at the end of
-    * the file. The last two take blocks from the filesystem and are subject to the
-    * limits, which are evaluated here, each time: other programs fill the disk while the
-    * store is open.
+    * from the other queue; one from the filesystem.
     */
    std::optional<segment_number> allocator::provider_take_segment(bool for_pinned)
    {
@@ -2781,9 +3074,8 @@ namespace sal
       else
          SAL_CRASH_POINT("provider:spare_take_free");
 
-      auto take_backed = [&]() -> std::optional<segment_number> {
-         if (_free_backed <= 0)
-            return std::nullopt;
+      if (_free_backed > 0)
+      {
          if (for_pinned)
             if (auto seg = find_first_free_and_pinned_segment())
             {
@@ -2792,102 +3084,38 @@ namespace sal
                return seg;
             }
          for (auto seg : provider_state.free_segments)
-            if (!(seg < _unbacked.size() && _unbacked[seg]))
+            if (seg >= _backing.size() || _backing[seg] == backing_yes)
             {
                provider_state.free_segments.reset(seg);
                --_free_backed;
                return segment_number(seg);
             }
          _free_backed = 0;  // (the count was ahead of the map)
-         return std::nullopt;
-      };
-      if (auto seg = take_backed())
-         return seg;
+      }
       if (for_pinned)
          if (auto seg = provider_state.ready_unpinned_segments.try_pop())
             return *seg;
+      return provider_obtain_storage(false);
+   }
 
-      // Storage has to come from the filesystem.
-      const auto now = evaluate_limits();
-      provider_publish_limits(now);
-
-      std::optional<segment_number> unbacked;
-      for (auto seg : provider_state.free_segments)
+   // Sessions are waiting to be promised more segments than exist (a value of many
+   // segments; several writers at once): add them, as free segments with their storage,
+   // up to the level asked for or as far as the limits go.
+   void allocator::provider_grow_on_demand()
+   {
+      auto&         provider_state = _mapped_state->_segment_provider;
+      const int64_t wanted         = _seg_wanted.exchange(0, std::memory_order_acq_rel);
+      for (int added = 0;
+           added < 64 && _seg_avail.load(std::memory_order_acquire) < wanted; ++added)
       {
-         unbacked = segment_number(seg);  // every free segment left needs storage
-         break;
+         auto seg = provider_obtain_storage(true);
+         if (!seg)
+            break;
+         SAL_CRASH_POINT("provider:demand_grown");
+         provider_state.free_segments.set(**seg);
+         _mapped_state->_segment_data.added_to_free_segments(*seg);
+         ++_free_backed;
       }
-      // A free segment that needs storage does not make the file longer: only the disk
-      // bound applies to it. And the reserve may come out of the disk margin, by as
-      // much as the reserve is large: that is what lets a store on a full disk be made
-      // smaller.
-      const uint64_t reserve_bytes = uint64_t(reserve_segments) * segment_size;
-      const uint64_t floor_for_reserve =
-          now.min_free_disk_space > reserve_bytes ? now.min_free_disk_space - reserve_bytes : 0;
-      const int64_t pool = _free_backed + int64_t(provider_state.ready_pinned_segments.usage()) +
-                           int64_t(provider_state.ready_unpinned_segments.usage());
-      const bool disk_ordinary = !now.disk_free_known ||
-                                 now.disk_free_bytes >= now.min_free_disk_space + segment_size;
-      const bool disk_reserve  = now.disk_free_bytes >= floor_for_reserve + segment_size;
-      const uint64_t address_space = _block_alloc.max_blocks() * segment_size;
-      const uint64_t configured    = std::min<uint64_t>(now.max_database_size, address_space);
-      const bool     within_limit  = unbacked || now.size_bytes + segment_size <= configured;
-      // A store that was opened (or given a limit) with its file at or above the limit
-      // has no room inside the limit for a reserve. It may put one on top of the size it
-      // had then, whatever the limit: without it nothing could be removed from such a
-      // store. (So the file can exceed max_database_size by the reserve, 128 MiB, and
-      // only when it was opened that close to the limit or over it.)
-      const uint64_t base = _over_limit_base.load(std::memory_order_relaxed);
-      const bool     above_for_reserve =
-          now.size_bytes + segment_size <= std::min(address_space, base + reserve_bytes);
-      const bool ordinary    = disk_ordinary && within_limit;
-      const bool for_reserve = pool < reserve_segments && (disk_ordinary || disk_reserve) &&
-                               (within_limit || above_for_reserve);
-
-      if (!ordinary)
-      {
-         auto at  = now;
-         at.bound = within_limit ? storage_full::bound::disk_space
-                                 : storage_full::bound::configured_size;
-         provider_record_refusal(at, 0);
-         if (!for_reserve)
-            return std::nullopt;
-      }
-
-      segment_number seg;
-      if (unbacked)
-      {
-         provider_state.free_segments.reset(**unbacked);
-         if (int err = _block_alloc.back_blocks(block_allocator::block_number(**unbacked)))
-         {
-            provider_state.free_segments.set(**unbacked);
-            provider_record_refusal(now, err);
-            return std::nullopt;
-         }
-         _unbacked[**unbacked] = false;
-         --_free_unbacked;
-         seg                   = *unbacked;
-      }
-      else
-      {
-         SAL_CRASH_POINT("provider:growing");
-         try
-         {
-            seg = segment_number(*_block_alloc.alloc().first);
-         }
-         catch (const std::system_error& e)
-         {
-            // the reservation of the new segment's blocks was refused
-            provider_record_refusal(now, e.code().value() ? e.code().value() : ENOSPC);
-            return std::nullopt;
-         }
-         SAL_CRASH_POINT("provider:file_grown");
-      }
-      _last_reservation_error.store(0, std::memory_order_relaxed);
-      if (ordinary)
-         _grow_refused.store(false, std::memory_order_release);
-      _seg_avail.fetch_add(1, std::memory_order_release);
-      return seg;
    }
 
    void allocator::provider_loop(segment_thread& thread)
@@ -2907,20 +3135,34 @@ namespace sal
 
          provider_populate_pinned_segments();
          provider_populate_unpinned_segments();
+         provider_grow_on_demand();
 
-         // Keep what sessions are told about the limits no older than a quarter second
-         // (the disk fills and empties without the store growing), and tell a session
-         // that is waiting for room that a whole pass has looked for it.
-         if (waited_for || std::chrono::steady_clock::now() - _last_limit_evaluation > std::chrono::milliseconds(250))
+         // Keep what writers are admitted against no older than a quarter second, or
+         // than this pass when one is waiting (the disk fills and empties without the
+         // store growing); and a store that could not grow finds out here when it can.
+         if (waited_for || std::chrono::steady_clock::now() - _last_limit_evaluation >
+                               std::chrono::milliseconds(250))
          {
-         {
-            provider_publish_limits(evaluate_limits());
-            // The limits allow growth again (the limit was raised, the disk emptied):
-            // the store is no longer one that cannot grow.
-            if (_seg_growable.load(std::memory_order_relaxed) > 0 &&
+            // After a refused reservation (or an I/O error) nothing is admitted against
+            // growth, so nothing would ask for it again: ask here, so that the store
+            // notices when the filesystem gives again.
+            if (_last_reservation_error.load(std::memory_order_relaxed) ||
+                _growth_io_error.load(std::memory_order_relaxed))
+               if (auto seg = provider_obtain_storage(false))
+               {
+                  _mapped_state->_segment_provider.free_segments.set(**seg);
+                  _mapped_state->_segment_data.added_to_free_segments(*seg);
+                  ++_free_backed;
+               }
+            const auto now = evaluate_limits();
+            provider_publish_room(now);
+            const uint64_t configured = std::min(now.max_database_size, now.address_space_bytes);
+            if (_grow_refused.load(std::memory_order_relaxed) &&
+                now.size_bytes + segment_size <= configured &&
+                (!now.disk_free_known ||
+                 now.disk_free_bytes >= now.min_free_disk_space + segment_size) &&
                 !_last_reservation_error.load(std::memory_order_relaxed))
                _grow_refused.store(false, std::memory_order_release);
-         }
          }
          if (waited_for)
          {
@@ -2975,34 +3217,42 @@ namespace sal
    /**
     * Promise `count` segments to a session, before it starts an operation that may need
     * them. The promise is a number, not a segment: nothing in the files changes, and a
-    * session that dies with promises takes them with it.
+    * session that dies with promises takes them with it. But it is a promise of segments
+    * that EXIST, with their storage: what is promised is taken from _seg_avail, and a
+    * session that is short asks the provider to add segments and waits for them here,
+    * before its operation has touched anything. So the operation's own allocations do
+    * not meet a full store.
     *
-    * What can be promised is what exists and is nobody's (_seg_avail) plus what the
-    * limits would still let the store add, less the reserve its role must leave. A
-    * session that is refused first waits for the provider to look once more (it takes
-    * back recycled segments and asks the filesystem again): for one pass, or, for a
-    * remove, for up to a second while the compactor may still be returning segments.
+    * Two conditions. The arithmetic: after this promise, what exists and is nobody's
+    * plus what the store could still be given must not fall below the reserve the role
+    * has to leave (reserve_segments for an ordinary write, compactor_reserve_segments
+    * for a remove). And the segments promised must exist. A session that fails the
+    * first waits for the provider to look twice (it takes back recycled segments and
+    * asks the filesystem again), a remove up to a second longer while the compactor may
+    * still be returning segments, and is then refused. A session that only fails the
+    * second waits for the provider to add the segments, and is refused if it cannot.
     */
    bool allocator::claim_segments(uint32_t count, space_role role)
    {
+      const int64_t n     = int64_t(count);
       const int64_t floor = role == space_role::ordinary  ? reserve_segments
                             : role == space_role::freeing ? compactor_reserve_segments
                                                           : 0;
+      bool admitted  = false;  // the arithmetic allows it; the segments may not exist yet
       auto try_claim = [&] {
          int64_t avail = _seg_avail.load(std::memory_order_acquire);
          for (;;)
          {
-            // The compactor is promised only what exists: it cannot wait for the store
-            // to grow, and must not be told to rely on it.
+            // The compactor is promised only what exists and never waits for more.
             const int64_t room = role == space_role::background
                                      ? 0
-                                     : _seg_growable.load(std::memory_order_acquire);
-            if (avail + room - int64_t(count) < floor)
+                                     : _seg_room.load(std::memory_order_acquire);
+            admitted = avail + room - n >= floor;
+            if (!admitted || avail < n)
                return false;
-            if (_seg_avail.compare_exchange_weak(avail, avail - int64_t(count),
-                                                 std::memory_order_acq_rel))
+            if (_seg_avail.compare_exchange_weak(avail, avail - n, std::memory_order_acq_rel))
             {
-               _seg_promised.fetch_add(count, std::memory_order_relaxed);
+               _seg_promised.fetch_add(n, std::memory_order_relaxed);
                return true;
             }
          }
@@ -3025,9 +3275,19 @@ namespace sal
             const auto ev = _provider_events.load(std::memory_order_acquire);
             if ((got = try_claim()))
                break;
-            // two passes: one may have been under way when this session arrived
-            if (_provider_passes.load(std::memory_order_acquire) >= first_pass + 2 &&
-                std::chrono::steady_clock::now() >= deadline)
+            const bool looked_twice =
+                _provider_passes.load(std::memory_order_acquire) >= first_pass + 2;
+            if (admitted)
+            {
+               // tell the provider how many are wanted (the highest of what is asked)
+               for (int64_t w = _seg_wanted.load(std::memory_order_relaxed);
+                    w < n && !_seg_wanted.compare_exchange_weak(w, n);)
+               {
+               }
+               if (looked_twice && _demand_refused.load(std::memory_order_acquire))
+                  break;  // the filesystem would not give what the limits allow
+            }
+            else if (looked_twice && std::chrono::steady_clock::now() >= deadline)
                break;
             _provider_events.wait(ev, std::memory_order_acquire);
          }
@@ -3036,20 +3296,19 @@ namespace sal
             return true;
       }
       SAL_CRASH_POINT("segment:refused");
-      throw_storage_full(role == space_role::freeing ? "a remove the segment it may need"
-                                                     : "a write the segment it may need");
+      throw_cannot_give(role == space_role::freeing ? "a remove the segment it may need"
+                                                    : "a write the segments it may need");
    }
 
    /**
     * Take a prepared segment. `promised`: the session holds a promise for it
-    * (claim_segments), so one exists or the limits said the store can grow by it.
-    * Without a promise (an allocation no operation announced, or one that outgrew what
-    * its operation announced) the session takes whatever there is, the reserve included.
+    * (claim_segments), so it exists and only has to reach a queue. Without a promise
+    * (an allocation no operation announced, or one that outgrew what its operation
+    * announced) the session takes whatever there is, the reserve included, and waits
+    * for the store to grow when there is nothing.
     *
-    * It waits for the provider as long as the provider can still produce a segment.
-    * Once the provider has looked and found the store unable to grow, with both queues
-    * empty, for a whole second, the store has nothing for this session: storage_full.
-    * (A promise can fail like that when the disk filled up after it was given.)
+    * Only that second case can fail: once the provider has looked and found the store
+    * unable to grow, with both queues empty, for a whole second.
     */
    segment_number allocator::acquire_segment(bool alloc_to_pinned, bool promised, space_role role)
    {
@@ -3085,7 +3344,8 @@ namespace sal
          const auto ev = _provider_events.load(std::memory_order_acquire);
          if ((got = own.try_pop()))
             break;
-         const bool refused = _grow_refused.load(std::memory_order_acquire);
+         const bool refused = _grow_refused.load(std::memory_order_acquire) ||
+                              _growth_io_error.load(std::memory_order_acquire) != 0;
          // the provider feeds the pinned queue from the other one; nothing feeds the
          // unpinned queue from the pinned one
          if (refused && (got = other.try_pop()))
@@ -3111,7 +3371,31 @@ namespace sal
       _seg_promised.fetch_sub(1, std::memory_order_relaxed);
       _seg_avail.fetch_add(1, std::memory_order_release);
       SAL_CRASH_POINT("segment:none_left");
-      throw_storage_full("a segment");
+      throw_cannot_give("a segment");
+   }
+
+   // Control blocks and share counters for one write. Their files grow by zones; a zone
+   // that cannot be added is no reason to refuse while the zones there are have room.
+   // Refused here, before the write starts, when they have not.
+   void allocator::admit_metadata()
+   {
+      if (_ptr_alloc.free_slots() < metadata_slots_per_write)
+         _ptr_alloc.try_add_zone();
+      if (_iref.free_slots() < metadata_slots_per_write)
+         _iref.try_add_zone();
+      if (metadata_headroom())
+         return;
+      SAL_CRASH_POINT("segment:metadata_refused");
+      const int  err = std::max(_ptr_alloc.growth_refused_error(), _iref.growth_refused_error());
+      const auto u   = evaluate_limits();
+      throw storage_full("store full: " + _dir.generic_string() +
+                             " cannot add a zone of control blocks or share counters (" +
+                             std::string(err ? strerror(err) : "the files are at their largest") +
+                             ") and fewer than " + std::to_string(metadata_slots_per_write) +
+                             " slots are free; the filesystem has " +
+                             std::to_string(u.disk_free_bytes >> 20) + " MiB free",
+                         storage_full::bound::disk_space, u.limit_bytes, u.size_bytes,
+                         u.disk_free_bytes, u.min_free_disk_space, err);
    }
 
    void allocator::provider_prepare_segment(segment_number seg_num, bool pin)
@@ -3377,7 +3661,6 @@ namespace sal
       // grows again, without being reopened, once they allow it.
       _max_database_size.store(cfg.max_database_size, std::memory_order_release);
       _min_free_disk_space.store(cfg.min_free_disk_space, std::memory_order_release);
-      _over_limit_base.store(_block_alloc.file_size(), std::memory_order_release);
       _mapped_state->_config = cfg;
       _mapped_state->_cache_difficulty_state.configure_cache(
           cfg.max_pinned_cache_size_mb * 1024ULL * 1024ULL, cfg.read_cache_window_sec);

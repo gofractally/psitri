@@ -197,12 +197,34 @@ namespace sal
       /// (-1: ask the filesystem). The seam for "the disk is full".
       void testing_set_free_disk_space(int64_t bytes) noexcept
       {
+         _testing_free_disk_at_size.store(_block_alloc.file_size(), std::memory_order_relaxed);
          _testing_free_disk.store(bytes, std::memory_order_release);
       }
-      /// [testing] The next `count` block reservations of the segment file fail with `error`.
-      void testing_fail_reservations(uint32_t count, int error) noexcept
+      /// [testing] How many of the deadest segments a store that cannot grow considers
+      /// together (64). A test narrows it to see on a small store what a large one does:
+      /// what matters is the share of the store's segments the window covers.
+      void testing_set_deadest_window(size_t segments) noexcept
       {
-         _block_alloc.testing_fail_reservations(count, error);
+         _deadest_window.store(segments, std::memory_order_relaxed);
+      }
+      /// [testing] Count `slots` control blocks more as in use (control_block_alloc).
+      void testing_withhold_control_blocks(uint64_t slots) noexcept
+      {
+         _ptr_alloc.testing_withhold_slots(slots);
+      }
+      /// [testing] The next `count` attempts to add a zone of control blocks (or, with
+      /// `counters`, of share counters) are refused with `error`.
+      void testing_fail_zone_growth(uint32_t count, int error, bool counters = false)
+      {
+         if (counters)
+            _iref.testing_fail_zone_growth(count, error);
+         else
+            _ptr_alloc.testing_fail_zone_growth(count, error);
+      }
+      /// [testing] The next `count` block reservations of the segment file fail with `error`.
+      void testing_fail_reservations(uint32_t count, int error, bool partial = false) noexcept
+      {
+         _block_alloc.testing_fail_reservations(count, error, partial);
       }
 
       /// Walk all objects reachable from root objects and sum their allocated sizes.
@@ -819,23 +841,31 @@ namespace sal
       void                          provider_populate_unpinned_segments();
       std::optional<segment_number> find_first_free_and_pinned_segment();
       std::optional<segment_number> provider_take_segment(bool for_pinned);
+      std::optional<segment_number> provider_obtain_storage(bool for_demand);
+      void                          provider_publish_room(const storage_usage& now);
+      void                          provider_grow_on_demand();
       void                          provider_record_refusal(const storage_usage& at, int os_error);
-      void                          provider_mark_backed(segment_number seg, bool backed);
+      void                          provider_record_io_failure(int os_error, const char* what);
+      void                          provider_set_backing(segment_number seg, uint8_t state);
       void                          reset_pool_accounting();
       void                          provider_notify() noexcept;
+      bool                          compact_deadest_segments(allocator_session&    ses,
+                                                             const segment_thread* thread);
 
       // ── the store against its limits (process state; nothing of it is stored) ──
       // What a session may do when it needs a segment the store may not be able to give.
       enum class space_role : uint8_t
       {
-         ordinary,    // any write: leaves reserve_segments
+         ordinary,    // any write: leaves reserve_segments once the store cannot grow
          freeing,     // a remove: leaves compactor_reserve_segments
          background,  // the compactor: may take the last one; never waits, never throws out
       };
       storage_usage evaluate_limits() const;
       // Promise `count` segments to a session (see allocator_session::ensure_write_space).
-      // ordinary/freeing: throws storage_full when the store cannot give them.
-      // background: returns false instead.
+      // Only segments that exist with their storage are promised: the session's later
+      // allocations cannot find the store full. ordinary/freeing: waits for the provider
+      // to add them, throws storage_full when the store cannot. background: returns
+      // false instead of waiting or throwing.
       bool claim_segments(uint32_t count, space_role role);
       void return_claims(uint32_t count) noexcept
       {
@@ -845,47 +875,84 @@ namespace sal
             _seg_avail.fetch_add(count, std::memory_order_release);
          }
       }
+      // Control blocks and share counters for one write: enough free slots, or the
+      // files grown, or storage_full before the write starts.
+      void admit_metadata();
+      bool metadata_headroom() const noexcept
+      {
+         return _ptr_alloc.free_slots() >= metadata_slots_per_write &&
+                _iref.free_slots() >= metadata_slots_per_write;
+      }
       [[noreturn]] void throw_storage_full(const char* what_needed) const;
+      [[noreturn]] void throw_cannot_give(const char* what_needed) const;
 
+     public:
+      /// Slots (control blocks, share counters) a write is assumed to need at most: one
+      /// per node on the path to a key of the greatest length, several times over.
+      static constexpr uint64_t metadata_slots_per_write = 8192;
+      /// [engine] A write was refused after its descent had begun. The room a write
+      /// needs is asked for before it starts, so this is not expected to happen; it is
+      /// counted so that it is seen if it does (storage_usage::refusals_inside_writes).
+      void note_refusal_inside_write() noexcept
+      {
+         _refusals_inside_writes.fetch_add(1, std::memory_order_relaxed);
+      }
+      /// Change the limits of an open store. May be called at any time, from any
+      /// thread, also before the first session exists; the provider applies them at its
+      /// next pass. (max_database_size beyond the address space reserved at open is
+      /// bounded by it; see address_space_bytes().)
+      void set_storage_limits(int64_t max_database_size, int64_t min_free_disk_space) noexcept;
+      /// The most the segment file can grow to in this open, whatever the limits.
+      uint64_t address_space_bytes() const noexcept
+      {
+         return _block_alloc.max_blocks() * segment_size;
+      }
+
+     private:
       // Segments that exist with their storage and are nobody's (free with blocks, being
       // prepared, or ready), less those promised to sessions. Negative while sessions
-      // wait for the store to grow.
+      // without a promise wait for the store to grow.
       std::atomic<int64_t> _seg_avail{0};
       // Promises outstanding (and sessions waiting without one): what _seg_avail has
       // had subtracted, for when the pool is counted afresh.
       std::atomic<int64_t> _seg_promised{0};
-      // Segments the limits would let the provider add, as it last evaluated them.
-      std::atomic<int64_t> _seg_growable{0};
+      // The level of _seg_avail a waiting session needs; the provider adds segments up
+      // to it (within the limits) at its next pass.
+      std::atomic<int64_t> _seg_wanted{0};
+      // Segments the store could still be given, as the provider last worked it out
+      // (provider_publish_room), and whether the last attempt to add one for a waiting
+      // session was refused.
+      std::atomic<int64_t> _seg_room{0};
+      std::atomic<bool>    _demand_refused{false};
       // Bumped (and notified) by the provider each time it queues a segment and at the
       // end of each pass that ran while a session was waiting.
       std::atomic<uint32_t> _provider_events{0};
       std::atomic<uint64_t> _provider_passes{0};
       std::atomic<uint32_t> _space_waiters{0};
+      // Ordinary growth was refused when last tried (cleared when it succeeds or the
+      // limits allow it again). While set, ordinary writes leave the reserve alone.
       std::atomic<bool>     _grow_refused{false};
       std::atomic<int>      _last_reservation_error{0};
+      // Growing failed for a reason that is not "full" (EIO, EROFS, no address space):
+      // the errno, or -1. Writers that need the growth get a std::system_error.
+      std::atomic<int>      _growth_io_error{0};
       std::atomic<int64_t>  _max_database_size{0};
       std::atomic<int64_t>  _min_free_disk_space{0};
       std::atomic<int64_t>  _testing_free_disk{-1};
-      // The file's size when the limits were last set (the open, set_runtime_config).
-      std::atomic<uint64_t> _over_limit_base{0};
-      // How much of a segment must be dead before the compactor moves the rest. On a
-      // store that cannot grow, space is what is short, not write volume: an eighth of
-      // a segment is then enough, whatever the configured threshold.
-      uint64_t compaction_threshold(uint32_t configured_mb) const noexcept
-      {
-         const uint64_t configured = uint64_t(configured_mb) * 1024 * 1024;
-         return _grow_refused.load(std::memory_order_relaxed)
-                    ? std::min<uint64_t>(configured, segment_size / 8)
-                    : configured;
-      }
+      std::atomic<uint64_t> _refusals_inside_writes{0};
+      std::atomic<size_t>   _deadest_window{64};
+      std::atomic<uint64_t> _testing_free_disk_at_size{0};
       std::filesystem::path _dir;
-      // Free segments whose storage was given back to the filesystem (punch_hole), or
-      // may have been by an earlier owner: they need blocks before they are written.
-      // Provider thread only (and whoever runs with the threads stopped).
-      std::vector<bool> _unbacked;
-      int64_t           _free_backed   = 0;  // free segments that have their blocks
-      int64_t           _free_unbacked = 0;  // free segments that need them
-      void              provider_publish_limits(const storage_usage& now);
+      // Whether each free segment has its storage. Provider thread only (and whoever
+      // runs with the threads stopped).
+      enum : uint8_t
+      {
+         backing_yes = 0,
+         backing_no  = 1,  // given back to the filesystem (punch_hole)
+      };
+      std::vector<uint8_t> _backing;
+      int64_t              _free_backed   = 0;  // free segments that have their blocks
+      int64_t              _free_unbacked = 0;  // free segments that need them back
       std::chrono::steady_clock::time_point _last_limit_evaluation{};
 
       /**

@@ -149,7 +149,16 @@ namespace sal
          do
          {
             if (_header_ptr->average_allocations() > detail::ptrs_per_zone / 2) [[unlikely]]
-               ensure_capacity(num_allocated_zones() + 1);
+            {
+               if (_growth.may_try())
+                  ensure_capacity(num_allocated_zones() + 1);
+               else if (free_slots() == 0)
+                  throw storage_full(
+                      std::string("store full: every share counter is in use and the counter "
+                                  "files cannot grow: ") +
+                          strerror(growth_refused_error()),
+                      storage_full::bound::disk_space, 0, 0, 0, 0, growth_refused_error());
+            }
 
             auto  min_zone       = _header_ptr->min_alloc_zone.load(std::memory_order_relaxed);
             auto* zone_free_base = _free_list_base + ((detail::ptrs_per_zone / 64) * min_zone);
@@ -308,6 +317,28 @@ namespace sal
       }
 
       uint64_t used() const { return _header_ptr->total_allocations.load(std::memory_order_relaxed); }
+      uint64_t free_slots() const noexcept
+      {
+         const uint64_t capacity = uint64_t(num_allocated_zones()) * detail::ptrs_per_zone;
+         const uint64_t in_use   = used();
+         return capacity > in_use ? capacity - in_use : 0;
+      }
+      bool try_add_zone()
+      {
+         const auto before = num_allocated_zones();
+         if (before < detail::max_allocated_zones)
+            ensure_capacity(before + 1);
+         return num_allocated_zones() > before;
+      }
+      int growth_refused_error() const noexcept
+      {
+         return _growth.refused.load(std::memory_order_relaxed);
+      }
+      void testing_fail_zone_growth(uint32_t count, int error)
+      {
+         _zone_allocator->testing_fail_reservations(count, error);
+         _growth.retry_at.store(0, std::memory_order_relaxed);
+      }
       uint32_t num_allocated_zones() const
       {
          return _header_ptr->allocated_zones.load(std::memory_order_relaxed);
@@ -440,8 +471,8 @@ namespace sal
             return;
 
          // As for the control blocks (control_block_alloc::ensure_capacity): the zone is
-         // written whole below, so its blocks are reserved first, and a filesystem
-         // without room is the store being full, said to the writer that needed the slot.
+         // written whole below, so its blocks are reserved first; a filesystem without
+         // room leaves the files as they were and the pool goes on with what it has.
          _zone_allocator->reserve_blocks_on_growth(true);
          _zone_free_list->reserve_blocks_on_growth(true);
          uint32_t num_zones;
@@ -452,12 +483,12 @@ namespace sal
          }
          catch (const std::system_error& e)
          {
-            const int err = e.code().value();
-            if (err != ENOSPC && err != EDQUOT && err != EFBIG)
+            if (!zone_growth_gate::is_full(e.code().value()))
                throw;
-            throw storage_full(std::string("store full: a counter file cannot grow: ") + e.what(),
-                               storage_full::bound::disk_space, 0, 0, 0, 0, err);
+            _growth.was_refused(e.code().value());  // go on with the zones there are
+            return;
          }
+         _growth.worked();
          _zone_free_list->resize(num_zones);
          _zone_allocator->resize(num_zones);
 
@@ -509,5 +540,6 @@ namespace sal
       T*                               _ptr_base       = nullptr;
       std::atomic<uint64_t>*           _free_list_base = nullptr;
       std::mutex                       _grow_mutex;
+      zone_growth_gate                 _growth;
    };
 }  // namespace sal

@@ -109,24 +109,63 @@ namespace sal
       _alloc_seg_num = new_num;
    }
 
+   void allocator_session::trim_promises(uint32_t keep) noexcept
+   {
+      if (_seg_promises > keep)
+      {
+         _sega.return_claims(_seg_promises - keep);
+         _seg_promises = keep;
+      }
+   }
+
+   // The slow side of ensure_write_space. Everything here happens before the operation
+   // has touched anything, outside its read lock; whatever is refused is refused here.
    void allocator_session::claim_write_space(uint64_t bytes)
    {
+      if (!_sega.metadata_headroom())
+         _sega.admit_metadata();  // control blocks, share counters: or storage_full
+
       const uint32_t want    = segments_for(bytes);
       const bool     freeing = _reserve_ok != 0;
+      const bool     tight   = _sega._grow_refused.load(std::memory_order_acquire);
+      trim_promises(want);
+
+      if (_alloc_seg_ptr && current_allocation_capacity() >= bytes)
+      {
+         if (!_segment_of_reserve || freeing)
+            return;
+         if (!tight)
+         {
+            _segment_of_reserve = false;  // the store can grow again: a segment like any
+            return;
+         }
+         // An ordinary write, a store that cannot grow, and a segment that was opened
+         // for a remove out of the reserve: the write needs a segment of its own (and
+         // is refused when there is none above the reserve), or the reserve would
+         // drain into ordinary writes one remove at a time.
+         if (_seg_promises && _promises_of_reserve)
+            trim_promises(0);
+         if (!_seg_promises)
+         {
+            _sega.claim_segments(want, allocator::space_role::ordinary);  // throws
+            _seg_promises        = want;
+            _promises_of_reserve = false;
+         }
+         replace_active_segment();
+         return;
+      }
+
       // A promise a remove was given out of the reserve is not one an ordinary write
       // may use: give it back and ask as what this operation is.
       if (_seg_promises && _promises_of_reserve && !freeing)
-      {
-         _sega.return_claims(_seg_promises);
-         _seg_promises = 0;
-      }
+         trim_promises(0);
       if (_seg_promises >= want)
          return;
       _sega.claim_segments(want - _seg_promises,
                            freeing ? allocator::space_role::freeing
                                    : allocator::space_role::ordinary);  // throws storage_full
       _seg_promises        = want;
-      _promises_of_reserve = freeing;
+      _promises_of_reserve = freeing && tight;
    }
 
    bool allocator_session::try_ensure_background_space(uint64_t bytes)
@@ -150,11 +189,13 @@ namespace sal
       const bool promised = _seg_promises != 0;
       if (promised)
          --_seg_promises;
+      const bool of_reserve = promised && _promises_of_reserve;
       auto [num, ptr] = _sega.get_new_segment(
           _alloc_to_pinned, promised,
           _background ? allocator::space_role::background : allocator::space_role::ordinary);
-      _alloc_seg_num  = num;
-      _alloc_seg_ptr  = ptr;
+      _alloc_seg_num      = num;
+      _alloc_seg_ptr      = ptr;
+      _segment_of_reserve = of_reserve;
       SAL_CRASH_POINT("segment:handed_out");
 
       // Initialize segment header with session information

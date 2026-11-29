@@ -7,6 +7,9 @@
 
 #ifdef __linux__
 #include <linux/falloc.h>  // FALLOC_FL_PUNCH_HOLE, FALLOC_FL_KEEP_SIZE
+#include <linux/fiemap.h>
+#include <linux/fs.h>      // FS_IOC_FIEMAP
+#include <sys/ioctl.h>
 #endif
 
 // MAP_NORESERVE prevents file-backed MAP_SHARED mappings from consuming
@@ -235,16 +238,24 @@ namespace sal
       }
 
       _file_size.store(statbuf->st_size, std::memory_order_relaxed);
-      if (_file_size.load(std::memory_order_relaxed) % block_size != 0)
+      if (const uint64_t tail = _file_size.load(std::memory_order_relaxed) % block_size)
       {
-         // Clean up the reservation before throwing
-         if (_reserved_base && _reserved_base != MAP_FAILED)
+         // The file ends inside a block: an owner died between a refused reservation
+         // and the trim that follows it (refused_extension). What is past the last whole
+         // block was never a block and holds nothing. A writer drops it; a reader maps
+         // the whole blocks and leaves the file alone.
+         const uint64_t whole = _file_size.load(std::memory_order_relaxed) - tail;
+         if (read_write && ::ftruncate(_fd, static_cast<off_t>(whole)) != 0)
          {
-            ::munmap(_reserved_base, _reservation_size);
+            const int err = errno;
+            if (_reserved_base && _reserved_base != MAP_FAILED)
+               ::munmap(_reserved_base, _reservation_size);
+            ::close(_fd);
+            throw std::system_error(err, std::generic_category(),
+                                    "cannot trim the partial last block of " +
+                                        file.generic_string());
          }
-
-         ::close(_fd);
-         throw std::runtime_error("block file isn't a multiple of block size");
+         _file_size.store(whole, std::memory_order_relaxed);
       }
 
       if (_file_size.load(std::memory_order_relaxed) > _reservation_size)
@@ -514,12 +525,32 @@ namespace sal
       }
    }
 
+   // A reservation that was to extend the file was refused. The filesystem may have made
+   // the file longer before it gave up (ext4 advances the size as it maps extents; macOS
+   // keeps what F_PREALLOCATE got): put the end back where it was, so that the file never
+   // ends inside a block. A death before the trim leaves the tail; the next open drops it.
+   int block_allocator::refused_extension(uint64_t old_size, bool extend, int err) noexcept
+   {
+      if (!extend)
+         return err;
+      SAL_CRASH_POINT("block:reservation_refused");
+      if (::ftruncate(_fd, static_cast<off_t>(old_size)) != 0)
+         SAL_ERROR("{}: cannot restore the size of the file after a refused reservation: {}",
+                   _filename.native(), strerror(errno));
+      return err;
+   }
+
    int block_allocator::reserve_file_range(uint64_t offset, uint64_t len, bool extend) noexcept
    {
       if (uint32_t n = _testing_fail_count.load(std::memory_order_acquire))
       {
          if (_testing_fail_count.compare_exchange_strong(n, n - 1, std::memory_order_acq_rel))
-            return _testing_fail_errno.load(std::memory_order_relaxed);
+         {
+            if (extend && _testing_fail_partial.load(std::memory_order_relaxed))
+               (void)::ftruncate(_fd, static_cast<off_t>(offset + len / 3));
+            return refused_extension(offset, extend,
+                                     _testing_fail_errno.load(std::memory_order_relaxed));
+         }
       }
       auto unsupported = [](int e) {
          return e == EOPNOTSUPP || e == ENOTSUP || e == ENOSYS || e == EINVAL;
@@ -537,7 +568,7 @@ namespace sal
          if (r == 0)
             return 0;
          if (!unsupported(errno))
-            return errno;
+            return refused_extension(offset, extend, errno);
 #elif defined(__APPLE__)
          if (!extend)
             return 0;  // no storage is ever given back inside the file here (punch_hole)
@@ -548,21 +579,21 @@ namespace sal
          store.fst_offset  = 0;
          store.fst_length  = static_cast<off_t>(len);
          int r             = ::fcntl(_fd, F_PREALLOCATE, &store);
-         if (r == -1 && errno != ENOSPC && errno != EDQUOT)
+         if (r == -1)
          {
-            store.fst_flags = F_ALLOCATEALL;  // not contiguous, then
+            // Not in one piece, then: a disk with 32 MiB free but no 32 MiB run answers
+            // the contiguous request with ENOSPC too.
+            store.fst_flags = F_ALLOCATEALL;
             r               = ::fcntl(_fd, F_PREALLOCATE, &store);
          }
          if (r != -1)
          {
             if (::ftruncate(_fd, static_cast<off_t>(offset + len)) == 0)
                return 0;
-            const int err = errno;  // (RLIMIT_FSIZE: EFBIG)
-            (void)::ftruncate(_fd, static_cast<off_t>(offset));  // drop what was allocated
-            return err;
+            return refused_extension(offset, extend, errno);  // (RLIMIT_FSIZE: EFBIG)
          }
          if (!unsupported(errno))
-            return errno;
+            return refused_extension(offset, extend, errno);
 #endif
          if (!_reservation_unsupported.exchange(true))
             SAL_WARN("{}: this filesystem does not reserve blocks ({}); the file is only "
@@ -570,8 +601,30 @@ namespace sal
                      _filename.native(), strerror(errno));
       }
       if (extend && ::ftruncate(_fd, static_cast<off_t>(offset + len)) < 0)
-         return errno;
+         return refused_extension(offset, extend, errno);
       return 0;
+   }
+
+   bool block_allocator::has_storage(block_number block) const noexcept
+   {
+#ifdef __linux__
+      // One extent of the block's range is enough to know: a punched block has none, and
+      // a block that was kept has all of its own (reserved-and-unwritten extents count).
+      struct
+      {
+         struct fiemap        head;
+         struct fiemap_extent extent[1];
+      } map{};
+      map.head.fm_start        = *block * _block_size;
+      map.head.fm_length       = _block_size;
+      map.head.fm_extent_count = 1;
+      if (::ioctl(_fd, FS_IOC_FIEMAP, &map) != 0)
+         return false;  // cannot tell: treat it as needing its blocks (asking again is harmless)
+      return map.head.fm_mapped_extents != 0;
+#else
+      (void)block;
+      return true;
+#endif
    }
 
    int block_allocator::back_blocks(block_number block, uint32_t count) noexcept

@@ -152,6 +152,15 @@ namespace sal
       {
          return _debug_allocated + more <= _debug_admitted;
       }
+      /// True once after a write of this session was refused by ensure_write_space, that
+      /// is, before it began. (An engine that catches a refusal asks this to tell it
+      /// from one that came from inside the write.)
+      bool take_refused_before_write() noexcept
+      {
+         const bool was        = _refused_before_write;
+         _refused_before_write = false;
+         return was;
+      }
       /// [testing] Forget what this session was granted, so that its next write asks
       /// again (a test that changes what the pools report does this).
       void testing_forget_admission() noexcept;
@@ -459,6 +468,16 @@ namespace sal
 
       // cache these pointers from sega._block_allocator()... and sega._control_block_alloc...
       // so that users of the session can have faster indexing with less indirection.
+      // Sessions are separate heap objects, each used by one thread at a time. Whatever
+      // the heap puts next to one (another thread's session, cursor or transaction) must
+      // not share a cache line with its fields: the pointers at the start are read at
+      // every lookup, the count of pointers to the session is written at every copy of
+      // one. Without the two guards, whether they did depended on the object's size:
+      // growing it by 24 bytes cost reads a fifth of their speed. (Guards inside the
+      // object rather than an over-aligned object: the session then stays where the heap
+      // puts the objects that are used with it.)
+      char _guard_front[ucc::hardware_cacheline_size] = {};
+
       char*                        _block_base_ptr;
       control_block*               _control_block_base_ptr;
       int                          _nested_read_lock = 0;
@@ -470,20 +489,45 @@ namespace sal
       mapped_memory::segment*      _alloc_seg_ptr  = nullptr;
       mapped_memory::segment_meta* _alloc_seg_meta = nullptr;
 
-      // separate cacheline starts here...
-      // RNG for cache decisions - initialized with session number for reproducibility
-      lehmer64_rng _session_rng;  // 32 bytes..
-
+      // The rest of what a write touches at every operation, kept together with the
+      // pointers above (within 128 bytes of them): the queue of segments to sync, this
+      // session's read lock, the admission state, the destroy budget and the count of
+      // pointers to the session.
       mapped_memory::dirty_segment_queue& _dirty_segments;
+      // Reference to the session read lock from read_lock_queue
+      mapped_memory::session_rlock&       _session_rlock;
       segment_number                      _alloc_seg_num   = segment_number(-1);
       bool                                _alloc_to_pinned = true;
+      // What a write's admission looks at (ensure_write_space) beside the segment
+      // pointer.
+      // The active segment was opened for a remove while the store could not grow: it
+      // is part of the reserve, and ordinary writes do not go into it until the store
+      // can grow again.
+      bool     _segment_of_reserve  = false;
+      bool     _promises_of_reserve = false;  // promises given to a remove: not for other writes
+      /// When set (read sessions), EVERY last-ref release spills to the background release
+      /// thread instead of destroying inline: a reader dropping a pinned snapshot must not run
+      /// the dead lineage's destroy cascade on its own thread (that is the writer's garbage).
+      bool _defer_destroy = false;
+      // Writes this session may still start without asking the allocator for control
+      // blocks and counters.
+      uint32_t _meta_writes = 0;
+      // Segments the allocator has promised this session (allocator::claim_segments).
+      uint32_t _seg_promises = 0;
+      // Remaining inline-destroy node budget for the release cascade currently unwinding on THIS
+      // session (single-thread-owned, so a plain member is the right scope — no TLS/global).
+      // UINT32_MAX = not in a cascade; the recursive type_ops.destroy → release(child) chain seeds
+      // it on the top-level call, decrements per node, and spills the remainder to the background
+      // release thread once it hits 0 so one drop can't stall the writer unboundedly.
+      uint32_t _destroy_budget = UINT32_MAX;
+      int      _ref_count      = 1;
+
+      // RNG for cache decisions - initialized with session number for reproducibility
+      lehmer64_rng _session_rng;  // 32 bytes..
 
       // ── Segment allocation stats (for profiling merge drain) ───────
       uint64_t _seg_alloc_count   = 0;  ///< Number of init_active_segment() calls.
       uint64_t _seg_alloc_ns      = 0;  ///< Cumulative nanoseconds in init_active_segment().
-      // Reference to the session read lock from read_lock_queue
-      mapped_memory::session_rlock& _session_rlock;
-
       void prepare_alloc(uint32_t size, msec_timestamp vage);
       void reserve_data_space(uint32_t size);
       void replace_active_segment();
@@ -494,38 +538,19 @@ namespace sal
                     ? 1
                     : uint32_t(bytes / fresh_allocation_capacity) + 2;
       }
-      // Segments the allocator has promised this session (allocator::claim_segments).
-      uint32_t _seg_promises       = 0;
-      bool     _promises_of_reserve = false;  // given to a remove: not for other writes
-      // The active segment was opened for a remove while the store could not grow: it
-      // is part of the reserve, and ordinary writes do not go into it until the store
-      // can grow again.
-      bool     _segment_of_reserve = false;
-      // Writes this session may still start without asking the allocator for control
-      // blocks and counters, and the size of the grant they are what is left of.
-      uint32_t _meta_writes = 0;
-      uint32_t _meta_grant  = 0;
+      uint32_t _meta_grant           = 0;  // the size of the grant _meta_writes is left of
+      bool     _refused_before_write = false;
       uint64_t _debug_admitted  = 0;  // maintained in debug builds only
       uint64_t _debug_allocated = 0;
       uint32_t _reserve_ok         = 0;       // live reserve_use guards
       bool     _background         = false;   // the compactor's session
 
-      // Remaining inline-destroy node budget for the release cascade currently unwinding on THIS
-      // session (single-thread-owned, so a plain member is the right scope — no TLS/global).
-      // UINT32_MAX = not in a cascade; the recursive type_ops.destroy → release(child) chain seeds
-      // it on the top-level call, decrements per node, and spills the remainder to the background
-      // release thread once it hits 0 so one drop can't stall the writer unboundedly.
-      uint32_t _destroy_budget = UINT32_MAX;
-      /// When set (read sessions), EVERY last-ref release spills to the background release
-      /// thread instead of destroying inline: a reader dropping a pinned snapshot must not run
-      /// the dead lineage's destroy cascade on its own thread (that is the writer's garbage).
-      bool _defer_destroy = false;
 
       friend class allocator_session_ptr;
       friend class allocator;
       void end_session();
       void retain_session() { ++_ref_count; }
-      int  _ref_count = 1;
+      char _guard_back[ucc::hardware_cacheline_size] = {};
 
    };  // end of class allocator_session
 

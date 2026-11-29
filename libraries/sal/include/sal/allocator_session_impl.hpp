@@ -94,9 +94,8 @@ namespace sal
 #ifdef SAL_CRASH_POINTS
       // [testing] every allocation inside a write is a place where the store can be
       // found full; the hook throws there to show what the write leaves behind.
-      if (!::sal::testing::alloc_fault_passed)
-         if (auto fault = ::sal::testing::alloc_fault_hook.load(std::memory_order_relaxed))
-            fault();
+      if (auto fault = ::sal::testing::alloc_fault_hook.load(std::memory_order_relaxed))
+         fault();
 #endif
       if (not _alloc_seg_ptr) [[unlikely]]
          init_active_segment();
@@ -134,18 +133,16 @@ namespace sal
       // into (storage_full when the store has none), then the control block (the same,
       // when its file cannot grow). Past this point nothing is claimed that an
       // exception could leave behind.
-      reserve_data_space(ucc::round_up_multiple<cacheline_size>(size));
+      size = ucc::round_up_multiple<cacheline_size>(size);  // every object is grain-aligned
+      reserve_data_space(size);
       allocation palloc = _ptr_alloc.alloc(hint);
       SAL_CRASH_POINT("alloc:cb_claimed");
 
-#ifdef SAL_CRASH_POINTS
-      ::sal::testing::alloc_fault_passed = true;  // (the room was had above)
-#endif
-      auto [loc, node_ptr] =
-          alloc_data<T>(size, palloc.addr_seq, std::forward<decltype(args)>(args)...);
-#ifdef SAL_CRASH_POINTS
-      ::sal::testing::alloc_fault_passed = false;
-#endif
+      // (alloc_data without its own look at the segment: the room was had above)
+      _alloc_seg_ptr->age_accumulator.add(size, *get_current_time_msec());
+      auto* node_ptr =
+          _alloc_seg_ptr->alloc<T>(size, palloc.addr_seq, std::forward<decltype(args)>(args)...);
+      const auto loc = location::from_absolute_address((char*)node_ptr - _block_base_ptr);
       SAL_CRASH_POINT("alloc:data_written");
 
       palloc.ptr->store(control_block_data().set_loc(loc).set_ref(1),

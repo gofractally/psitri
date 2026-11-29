@@ -20,12 +20,12 @@ namespace sal
          _sega(a),
          _ptr_alloc(a._ptr_alloc),
          _alloc_seg_ptr(nullptr),
+         _dirty_segments(a._mapped_state->_session_data.dirty_segments(ses_num)),
+         _session_rlock(a.get_session_rlock(ses_num)),
+         _alloc_seg_num(-1),
          _session_rng(uint64_t(reinterpret_cast<uintptr_t>(this)) ^
                       (uint64_t(reinterpret_cast<uintptr_t>(&a)) << 17) ^
-                      (uint64_t(*ses_num) << 32) ^ 0xABBA7777ull),
-         _dirty_segments(a._mapped_state->_session_data.dirty_segments(ses_num)),
-         _alloc_seg_num(-1),
-         _session_rlock(a.get_session_rlock(ses_num))
+                      (uint64_t(*ses_num) << 32) ^ 0xABBA7777ull)
    {
       SAL_INFO("allocator_session: constructor: {} {} ref: {}", this, ses_num, _ref_count);
       _block_base_ptr = a._block_alloc.get(offset_ptr(0));
@@ -139,6 +139,13 @@ namespace sal
    // has touched anything, outside its read lock; whatever is refused is refused here.
    void allocator_session::claim_write_space(uint64_t bytes)
    {
+      // Whatever throws out of here is a refusal before the write has begun.
+      struct mark
+      {
+         bool& flag;
+         int   exceptions = std::uncaught_exceptions();
+         ~mark() { flag = std::uncaught_exceptions() > exceptions; }
+      } refused{_refused_before_write};
       if (!_meta_writes)
       {
          // control blocks and share counters for the next writes: or storage_full

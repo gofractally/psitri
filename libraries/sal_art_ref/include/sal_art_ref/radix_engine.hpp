@@ -481,7 +481,15 @@ namespace sal_art_ref::radix
       };
       subtree create_subtree()
       {
-         _ses->ensure_write_space(write_path_budget);
+         try
+         {
+            _ses->ensure_write_space(write_path_budget);
+         }
+         catch (...)
+         {
+            (void)_ses->take_refused_before_write();  // (no mutate_root here to take it)
+            throw;
+         }
          return subtree(this, _page_mode ? make_page() : make_node<setlist_u8>(bytes{}));
       }
 
@@ -526,9 +534,9 @@ namespace sal_art_ref::radix
             // in place before the refusal, so what the root now reaches may be neither the
             // tree before the write nor the one after. That must never be published: the
             // writer's transactions are marked and can only be aborted (failed_inside()).
-            if (_in_descent)
+            // (The session knows which it was: ensure_write_space marks its refusals.)
+            if (!_ses->take_refused_before_write())
             {
-               _in_descent = false;
                ++_failed_inside;
                _ses->get_allocator().note_refusal_inside_write();
             }
@@ -536,11 +544,9 @@ namespace sal_art_ref::radix
          }
          catch (...)
          {
-            root        = std::move(old);
-            _in_descent = false;
+            root = std::move(old);
             throw;
          }
-         _in_descent = false;
          SAL_CRASH_POINT("mutate:descended");
          if (nr != old.address())
          {
@@ -677,7 +683,6 @@ namespace sal_art_ref::radix
             throw std::invalid_argument("heart: value exceeds this layout's maximum value size");
          check_key_contract(kb.size());
          _ses->ensure_write_space(write_path_budget + val.size());  // before the read lock
-         _in_descent     = true;
          auto lock       = _ses->lock();
          _old_value_size = -1;
          if (_page_mode)  // radix-indexed leaf pages (the default data layout)
@@ -852,9 +857,8 @@ namespace sal_art_ref::radix
          // that cannot grow it may take that room from the reserve ordinary writes leave.
          auto freeing = _ses->use_reserve();
          _ses->ensure_write_space(write_path_budget);  // before the read lock
-         _in_descent = true;
-         auto lock   = _ses->lock();
-         _removed    = false;
+         auto lock = _ses->lock();
+         _removed  = false;
          _emptied  = false;
          removed   = false;
          if (_page_mode)
@@ -2444,7 +2448,7 @@ namespace sal_art_ref::radix
                   }
                   ref.modify().get()->apply(upd);
                   SAL_CRASH_POINT("page:update_in_place");
-                  (void)pending.take(), _value_adopted = true;
+                  (void)pending.take(), adopted();
                   if (old_child != sal::null_ptr_address)
                      _ses->release(old_child);  // the replaced external/subtree child
                   return page;
@@ -2455,7 +2459,7 @@ namespace sal_art_ref::radix
                    _ses->alloc<leaf_page>(sal::alloc_hint{}, leaf_page::clone_op{pg});
                mut<leaf_page>(np)->apply(upd);
                SAL_CRASH_POINT("page:update_cloned");
-               (void)pending.take(), _value_adopted = true;
+               (void)pending.take(), adopted();
                retain_page_children(pg, idx);
                return np;
             }
@@ -2466,7 +2470,7 @@ namespace sal_art_ref::radix
                ptr_address np =
                    _ses->alloc<leaf_page>(sal::alloc_hint{}, leaf_page::clone_update_op{pg, upd, kvres(*_ses)});
                SAL_CRASH_POINT("page:update_rebuilt");
-               (void)pending.take(), _value_adopted = true;
+               (void)pending.take(), adopted();
                retain_page_children(pg, idx);
                return np;
             }
@@ -2481,13 +2485,13 @@ namespace sal_art_ref::radix
             {
                ref.modify().get()->apply(ins);
                SAL_CRASH_POINT("page:insert_in_place");
-               (void)pending.take(), _value_adopted = true;
+               (void)pending.take(), adopted();
                return page;
             }
             ptr_address np = _ses->alloc<leaf_page>(sal::alloc_hint{}, leaf_page::clone_op{pg});
             mut<leaf_page>(np)->apply(ins);
             SAL_CRASH_POINT("page:insert_cloned");
-            (void)pending.take(), _value_adopted = true;
+            (void)pending.take(), adopted();
             retain_page_children(pg, -1);
             return np;
          }
@@ -2496,7 +2500,7 @@ namespace sal_art_ref::radix
             ptr_address np =
                 _ses->alloc<leaf_page>(sal::alloc_hint{}, leaf_page::clone_insert_op{pg, ins});
             SAL_CRASH_POINT("page:insert_rebuilt");
-            (void)pending.take(), _value_adopted = true;
+            (void)pending.take(), adopted();
             retain_page_children(pg, -1);
             return np;
          }
@@ -7699,15 +7703,18 @@ namespace sal_art_ref::radix
       // at upsert/upsert_subtree, read at make_leaf/make_value_into), so the insert descent never
       // threads it. vt_bytes for a normal upsert, vt_subtree for upsert_subtree.
       std::string                     _read_buffer;
-      // Between the moment a write has been given its room (ensure_write_space returned)
-      // and the end of its descent; and how many writes of this writer were refused in
-      // that span. See mutate_root.
-      bool                            _in_descent    = false;
+      // How many writes of this writer were refused after they had been given their room
+      // (ensure_write_space had returned). See mutate_root.
       uint64_t                        _failed_inside = 0;
       uint8_t                         _ins_value_type = inline_value::vt_bytes;
       // Set when a record or page that carries the value being inserted has been built
       // (it owns the value's references from then on, and gives them up if it dies).
       bool                            _value_adopted  = false;
+      void adopted() noexcept
+      {
+         if (_ins_value_type != inline_value::vt_bytes) [[unlikely]]
+            _value_adopted = true;
+      }
       cow_counters                    _cc;
    };
 

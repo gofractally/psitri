@@ -2,6 +2,9 @@
 #include <sal/control_block.hpp>
 #include <sal/control_block_alloc.hpp>
 #include <sal/debug.hpp>
+#include <sal/storage_full.hpp>
+
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1128,5 +1131,55 @@ TEST_CASE("control_block::set_type is atomic and preserves ref/loc", "[control_b
       REQUIRE(cb.get_type() == t);
       REQUIRE(cb.ref() == 5);                              // ref untouched
       REQUIRE(cb.loc() == sal::location::from_cacheline(777));  // loc untouched
+   }
+}
+
+// A zone the filesystem has no room for is no reason to fail an allocation while the zones
+// there are have free slots (gofractally/psitri#48). The allocator asks for a new zone
+// once its zones are half used on average; when that request was refused with "no space",
+// every allocation from then on used to fail, with half the slots free.
+TEST_CASE("control_block_alloc: a zone that cannot be added does not fail allocations while "
+          "slots are free",
+          "[sal][control_block_alloc]")
+{
+   std::string pattern = (fs::temp_directory_path() / "sal-cb-zone-XXXXXX").string();
+   REQUIRE(::mkdtemp(pattern.data()) != nullptr);
+   const fs::path dir = pattern;
+   struct cleanup
+   {
+      fs::path dir;
+      ~cleanup()
+      {
+         std::error_code ignored;
+         fs::remove_all(dir, ignored);
+      }
+   } remove_dir{dir};
+   {
+      sal::control_block_alloc alloc(dir);
+      const uint64_t           zone = sal::detail::ptrs_per_zone;
+      REQUIRE(alloc.num_allocated_zones() == 1);
+      alloc.testing_fail_zone_growth(1u << 30, ENOSPC);
+      // past half of the only zone: each of these allocations finds the zone half used
+      uint64_t made = 0;
+      bool     full = false;
+      try
+      {
+         for (; made < zone / 2 + 200000; ++made)
+            (void)alloc.alloc();
+      }
+      catch (const sal::storage_full&)
+      {
+         full = true;
+      }
+      INFO("allocated " << made << " of " << zone << " slots");
+      REQUIRE_FALSE(full);
+      REQUIRE(alloc.num_allocated_zones() == 1);
+      REQUIRE(alloc.growth_refused_error() == ENOSPC);
+      REQUIRE(alloc.free_slots() == zone - made);
+      // room again: the next request for a zone is granted
+      alloc.testing_fail_zone_growth(0, 0);
+      REQUIRE(alloc.try_add_zone());
+      REQUIRE(alloc.num_allocated_zones() == 2);
+      REQUIRE(alloc.growth_refused_error() == 0);
    }
 }

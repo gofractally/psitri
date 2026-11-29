@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include <cstdlib>
 #if FAIR_small
 #include <psitri/engines/small.hpp>
 #elif FAIR_tiered
@@ -120,5 +121,18 @@ struct Store
 #endif
       return n;
    }
+#if FAIR_large
+   // FAIR_BANK_USAGE=1: what the store says about its segments as it is closed (how often
+   // the background threads found no segment to work with, among others).
+   ~Store()
+   {
+      if (!db || !std::getenv("FAIR_BANK_USAGE"))
+         return;
+      const auto u = db->usage();
+      std::cerr << "usage: size " << (u.size_bytes >> 20) << " MiB, available segments "
+                << u.available_segments << ", background deferrals " << u.background_deferrals
+                << ", writes failed inside " << u.refusals_inside_writes << "\n";
+   }
+#endif
 };
 } // namespace fair_bank

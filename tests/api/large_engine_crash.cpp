@@ -5346,6 +5346,55 @@ TEST_CASE("large engine: a large value stored into a full page is built once and
    REQUIRE(failure == "");
 }
 
+// The reserve is kept from every writer, also from one that never says what it will need:
+// a session that takes a segment without a promise (a program on the allocator itself; a
+// write that outgrew what it announced, if there were one) is given it by the same
+// arithmetic as an announced write. Here a session allocates 1 MiB objects with no
+// announcement until the store refuses, and the reserve is still there.
+TEST_CASE("large engine: a session that announces nothing leaves the reserve alone",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto  db    = database::open(dir.path, psitri::open_mode::create_or_open, full_config());
+      auto& alloc = db->underlying_allocator();
+      auto  ws    = db->start_write_session();
+      auto& ses   = ws->allocator_session_for_testing();
+      const std::string                              mib(size_t(1) << 20, 'm');
+      std::vector<sal::smart_ptr<sal_art_ref::value_chunk>> held;
+      bool                                                  refused = false;
+      for (int i = 0; i < 4000 && !refused; ++i)
+      {
+         try
+         {
+            held.emplace_back(ses.smart_alloc<sal_art_ref::value_chunk>(
+                sal::alloc_hint{},
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(mib.data()), mib.size())));
+         }
+         catch (const psitri::storage_full&)
+         {
+            refused = true;
+         }
+      }
+      check(refused, "4000 MiB fitted into a 512 MiB store");
+      check(alloc.segments_taken_unannounced() > 0, "no segment was taken without a promise");
+      const auto u = db->usage();
+      check(u.available_segments >= int64_t(u.reserve_segments),
+            "a session that announced nothing left " + std::to_string(u.available_segments) +
+                " of the " + std::to_string(u.reserve_segments) + " segments of the reserve");
+      check(held.size() > 300, "only " + std::to_string(held.size()) + " MiB fitted");
+      // Given back, the room is the store's again. (The segments a session has filled
+      // go to the compactor at its next sync, which a commit makes; nothing was
+      // committed here.)
+      held.clear();
+      ses.sync(sal::sync_type::none);
+      check(fill_patiently(*ws, 0, 0, 20, 60) == 20, "the store did not take writes again");
+      ws.reset();
+      audit_clean(*db, "after unannounced allocations to the limit");
+   });
+   REQUIRE(failure == "");
+}
+
 // A write that was refused before it began says so by leaving its transaction usable;
 // one that fails after it began marks it. Which of the two a failure was is decided by
 // where the write was when the exception left it, and by nothing an earlier write left

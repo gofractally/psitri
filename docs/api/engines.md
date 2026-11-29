@@ -324,7 +324,8 @@ from any thread:
 | `reserve_segments` | Segments ordinary writes leave alone once the store cannot grow (4) |
 | `address_space_bytes` | The most the file can reach in this open |
 | `blocks_reserved` | False when the filesystem does not reserve blocks (see [operations](operations.md#a-full-store-or-a-full-disk)) |
-| `refusals_inside_writes` | Writes refused after they had begun; stays 0 (see below) |
+| `refusals_inside_writes` | Writes that failed after they had begun: refused, or ended by another error (see below). 0 unless an error that is not a full store ended a write |
+| `background_deferrals` | Passes in which the compactor or the read-cache promotion found no segment it could be promised and left its work for later |
 
 **What a caller sees.** A write that needs room the store cannot give throws
 `psitri::storage_full` (`psitri::big_engine::storage_full` is the same type; the Small
@@ -338,7 +339,11 @@ refused reservation; `what()` says the same in words and names the option.
   and do not throw it.
 - It is thrown **before the call has changed anything**. A write asks for what it may
   need before it starts: segments for its value and for the copies of the path to its
-  key (8 MiB, a bound for a key of the greatest length), and free control blocks. It
+  key (8 MiB, a bound for a key of the greatest length), and free control blocks. The
+  value is copied into the store once per write, also when the page its key belongs to
+  is full and is split first, so what the write asks for is a bound on what it
+  allocates (debug builds assert it at every allocation; the tests check it for values
+  of 8 to 70 MiB stored into full pages). It
   is promised only segments that exist with their storage, so a value of many segments
   makes the store grow first and is refused whole if it cannot. The transaction holds
   everything written before the refused call: abort it (everything is released) or
@@ -355,15 +360,36 @@ refused reservation; `what()` says the same in words and names the option.
 - An I/O error while the file grows (`EIO`, a read-only filesystem, no address space) is
   not `storage_full`: the writer that needed the growth gets `std::system_error`.
   Only "no space", "over quota" and "file too large" are a full store.
+- Any other exception from a write call (`std::system_error` as above, `std::bad_alloc`,
+  `std::invalid_argument` for a key or value that is not accepted) is one of two things,
+  and `tx.must_abort()` says which. Thrown before the write began (the arguments were
+  checked and the room was asked for; `must_abort()` is false), it has changed nothing
+  and the transaction goes on. Thrown after it began (`must_abort()` is true), the
+  transaction's tree may be half changed: see the next paragraph.
 
 A write is not refused once it has begun, because what it needs was promised first. The
-engine does not rest on that alone. Every allocation inside a write is tested to be a
-point at which a refusal leaves the transaction's tree exactly as it was before the call
-and leaves no object behind (`tests/api/large_engine_crash.cpp`, `[fault]`: 13,000
-refusals injected at each allocation of 3,000 writes). And a transaction through which
-such a refusal has passed knows it (`must_abort()`): its `commit()` throws
-`storage_full` and publishes nothing. `usage().refusals_inside_writes` counts them; it
-is expected to stay 0.
+engine does not rest on that alone, and a write can still be ended by an error that is
+not a refusal. **Whatever exception leaves a write after it has begun, the transaction
+knows it** (`must_abort()`): it can only be aborted, its `commit()` throws and
+publishes nothing (`storage_full` when the write was refused for lack of room,
+`std::runtime_error` when it was ended by anything else), and a detached tree it was
+made through is dropped by `get_tree()`. The published root is never touched by a write.
+`usage().refusals_inside_writes` counts these writes of both kinds; refusals are
+expected to stay at 0.
+
+What such a write leaves in the transaction before the abort depends on how the engine
+splits a full page. Where the write cannot be refused (the store can grow, its last
+attempt to grow did not end in an I/O error, and the session's segment is not one of
+the reserve) the split changes the nodes the transaction owns in place, and an
+exception between its steps leaves the transaction's own tree half changed: that is
+why it must be aborted. Everywhere else the split is made on a copy of the path, and a
+refusal at any allocation leaves the transaction's tree exactly as it was before the
+call and no object behind. Both are tested at every allocation of some thousands of
+writes (`tests/api/large_engine_crash.cpp`, `[fault]`): refusals on the copying path
+(13,000 of them; the tree is unchanged, nothing is left, the transaction must abort),
+and `std::bad_alloc` and `std::system_error` on the path that changes nodes in place
+(20,000; the transaction must abort, its commit is refused, the published root is
+intact, and the abort gives back every object).
 
 **The reserve.** Once the store cannot grow, the last four free segments (128 MiB) are
 kept out of ordinary writes: ordinary writes are refused while no more than four
@@ -373,7 +399,10 @@ removes: `remove` and `remove_range_counted` copy the path to a key before the o
 is freed, and may open a segment of the reserve for it. A segment opened that way takes
 no ordinary write for as long as the store cannot grow. The last two are for the
 compactor alone, which needs room to copy the live part of a segment before the segment
-can be reused. On a store that cannot grow the compactor takes the deadest segments
+can be reused. No writer takes a segment of the reserve without a promise for it: a
+session that needs a segment it did not announce (the engine's writes announce what
+they need; a program that uses the allocator directly may not) is given one by the same
+rule as an announced write, or `storage_full`. On a store that cannot grow the compactor takes the deadest segments
 whatever the configured thresholds, as long as the 64 deadest hold a whole segment of
 dead space between them; a segment with nothing live in it comes back without needing
 any room.

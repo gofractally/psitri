@@ -3765,6 +3765,166 @@ TEST_CASE("large engine: a store opened with a limit below its size opens and ca
    REQUIRE(failure == "");
 }
 
+// Where ordinary writes stop, in numbers (asked by a node's developers, who saw the first
+// refusal about one segment below the limit and not four). A store as a node has it at
+// its start; the limit set to its size then plus N; 1 MiB values, one per commit, until
+// storage_full. At the refusal: the segment file is as long as the limit allows (to a
+// segment), and the reserve is four segments INSIDE it that were prepared and never
+// written. usage() says so: no segment left for ordinary writes, 128 MiB of reserve held.
+// Removes then succeed out of the reserve, and an ordinary write is still refused.
+namespace
+{
+   struct census
+   {
+      uint32_t segments = 0, free = 0, unwritten = 0, written = 0;
+   };
+   // Every segment of the file: free (in the free map), prepared and not yet written
+   // (in a ready queue, or just handed to a session), or written.
+   census segments_of(database& db)
+   {
+      census c;
+      for (auto& sg : db.underlying_allocator().dump().segments)
+      {
+         ++c.segments;
+         if (sg.is_free)
+            ++c.free;
+         else if (sg.alloc_pos <= 0 && !sg.is_read_only && !sg.is_finalized)
+            ++c.unwritten;
+         else
+            ++c.written;
+      }
+      return c;
+   }
+}  // namespace
+
+TEST_CASE("large engine: ordinary writes stop when only the reserve is left, which lies inside "
+          "the segment file",
+          "[large-crash][full][reserve-inside]")
+{
+   const uint64_t mib = uint64_t(1) << 20;
+   for (const uint64_t headroom : {256 * mib, 160 * mib})
+   {
+      temporary_directory      dir;
+      std::vector<std::string> notes;
+      uint32_t                 unused = 0;
+      const auto failure = in_reporting_child(unused, notes, [&](auto) {
+         auto cfg              = store_config();
+         cfg.max_database_size = int64_t(64) << 30;  // none to speak of, as at a node's start
+         auto db = database::open(dir.path, psitri::open_mode::create_or_open, cfg);
+         auto ws = db->start_write_session();
+         std::optional<psitri::storage_full> why;
+         check(fill(*ws, 1, 0, 3, why) == 3 && !why, "the store refused its first writes");
+         // (a node has been up for a while: the provider has prepared the segments it
+         // keeps ready, and the file has stopped growing)
+         for (uint64_t size = 0, quiet = 0; quiet < 300; ++quiet)
+         {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (const uint64_t now = db->usage().size_bytes; now != size)
+               size = now, quiet = 0;
+         }
+         const auto     start = db->usage();
+         const uint64_t limit = start.size_bytes + headroom;
+         db->set_storage_limits(int64_t(limit), cfg.min_free_disk_space);
+         const uint32_t n = fill(*ws, 0, 0, 4000, why);
+         check(why.has_value(), "the store took 4000 MiB");
+         const auto u = db->usage();
+         const auto c = segments_of(*db);
+         const uint64_t tail = ws->allocator_session_for_testing().current_allocation_capacity();
+         note("limit = size at start (" + std::to_string(start.size_bytes / mib) + " MiB, of which " +
+              std::to_string(start.available_segments) + " segments prepared and empty) + " +
+              std::to_string(headroom / mib) + " MiB = " + std::to_string(limit / mib) +
+              " MiB: " + std::to_string(n) + " commits of 1 MiB accepted (" +
+              std::to_string(uint64_t(n) * big_value_size / mib) + " MiB), then storage_full with " +
+              "size_bytes " + std::to_string(u.size_bytes / mib) + " MiB (" +
+              std::to_string((limit - u.size_bytes) / mib) + " MiB below the limit, " +
+              std::to_string(u.growable_segments) + " segments of growth left); the file has " +
+              std::to_string(c.segments) + " segments: " + std::to_string(c.written) + " written, " +
+              std::to_string(c.unwritten) + " prepared and empty, " + std::to_string(c.free) +
+              " free; available_segments " + std::to_string(u.available_segments) + ", promised " +
+              std::to_string(u.promised_segments) + ", ordinary_bytes_left " +
+              std::to_string(u.ordinary_bytes_left / mib) + " MiB, reserve_bytes_held " +
+              std::to_string(u.reserve_bytes_held / mib) + " MiB; the writer's open segment has " +
+              std::to_string(tail / mib) + " MiB unused; store_bytes " +
+              std::to_string(u.store_bytes / mib) + " MiB on disk in all files (" +
+              std::to_string(u.store_disk_bytes / mib) + " MiB allocated)");
+         // the file is as long as the limit lets it be, and no longer
+         check(u.size_bytes <= limit && limit - u.size_bytes < sal::segment_size,
+               "the segment file is " + std::to_string((limit - u.size_bytes) / mib) +
+                   " MiB below its limit at the first refusal");
+         check(u.size_bytes == uint64_t(c.segments) * sal::segment_size,
+               "size_bytes is not the length of the segment file");
+         // what is left is the reserve, whole, inside the file, and unwritten
+         check(u.ordinary_segments_left == 0 && u.ordinary_bytes_left == 0,
+               "usage() says ordinary writes have room after one was refused");
+         check(u.available_segments == int64_t(u.reserve_segments),
+               std::to_string(u.available_segments) + " segments are available at the first "
+               "refusal of an ordinary write; the reserve is " + std::to_string(u.reserve_segments));
+         check(u.reserve_bytes_held == uint64_t(u.reserve_segments) * sal::segment_size,
+               "usage() does not report the reserve as held");
+         check(c.free + c.unwritten >= u.reserve_segments,
+               "fewer segments are unwritten in the file than the reserve");
+         // what was accepted: the headroom and what the store had prepared at the start,
+         // less the reserve, to a segment or two (the tails that 1 MiB values leave)
+         const int64_t expected = int64_t(headroom / sal::segment_size) + start.available_segments -
+                                  int64_t(u.reserve_segments);
+         const int64_t taken    = int64_t(uint64_t(n) * big_value_size / sal::segment_size);
+         check(taken >= expected - 2 && taken <= expected + 1,
+               "accepted " + std::to_string(taken) + " segments of values, expected about " +
+                   std::to_string(expected));
+         check(u.store_bytes > u.size_bytes && u.store_disk_bytes > 0,
+               "store_bytes does not count the files beside the segment file");
+
+         // an ordinary write does not get into the reserve however often it asks
+         for (int attempt = 0; attempt < 20; ++attempt)
+         {
+            auto tx      = ws->start_transaction(0);
+            bool refused = false;
+            try
+            {
+               tx.upsert(big_key(900000), std::string_view(*make_value(0, 900000, 0, big_value_size)));
+            }
+            catch (const psitri::storage_full&)
+            {
+               refused = true;
+            }
+            tx.abort();
+            check(refused, "an ordinary write was accepted with only the reserve left");
+         }
+         check(db->usage().available_segments == int64_t(u.reserve_segments),
+               "refused ordinary writes changed what is available");
+
+         // on the full store: removes work, out of the reserve (they copy the path to
+         // their key into one of its segments)
+         // (48 of them: the compactor gives a segment back once a segment's worth of
+         // what the removes freed has come together)
+         uint32_t removed = 0;
+         int64_t  least   = u.available_segments;
+         for (; removed < 48; ++removed)
+         {
+            auto tx = ws->start_transaction(0);
+            check(tx.remove(big_key(removed)) == 0, "a committed key cannot be removed");
+            tx.commit();
+            least = std::min(least, db->usage().available_segments);
+         }
+         const auto after = db->usage();
+         note("48 removes of 1 MiB values succeeded; available_segments went down to " +
+              std::to_string(least) + " (a remove opened a segment of the reserve) and is " +
+              std::to_string(after.available_segments) + " now, ordinary_bytes_left " +
+              std::to_string(after.ordinary_bytes_left / mib) + " MiB");
+         check(least >= int64_t(sal::allocator::compactor_reserve_segments),
+               "removes went into the compactor's part of the reserve");
+         // once the compactor has returned the removed values' segments, writes resume
+         check(fill_patiently(*ws, 0, 900001, 8, 60) == 900009, "writes did not resume after removes");
+         check(damaged_in(*db, 0, removed, n) == 0, "committed values are damaged");
+         ws.reset();
+         audit_clean(*db, "after filling to the reserve");
+      }, 300);
+      for (auto& text : notes)
+         std::printf("reserve inside the file: %s\n", text.c_str());
+      REQUIRE(failure == "");
+   }
+}
+
 // A store that is created where it cannot grow by one segment (a limit below a segment, a
 // disk at its margin) opens with a segment file of no bytes, and its sessions exist
 // before the file has a first segment. When the limit is raised they must address the

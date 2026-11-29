@@ -77,7 +77,11 @@ namespace sal
    /// database::usage()).
    struct storage_usage
    {
-      uint64_t size_bytes          = 0;  ///< size of the segment file now
+      /// Length of the SEGMENT FILE ("segs") now: every segment the store has taken from
+      /// the filesystem, whether it holds data, is being written, or is prepared and
+      /// empty (the reserve is such segments). It is not the amount of data, and it is
+      /// not the whole store: see store_bytes.
+      uint64_t size_bytes          = 0;
       /// The size the store may not exceed just now: the smaller of max_database_size
       /// and size + filesystem free space - min_free_disk_space.
       uint64_t limit_bytes         = 0;
@@ -93,8 +97,33 @@ namespace sal
       int last_reservation_error = 0;
       /// False: this filesystem does not reserve blocks; growth only extends the file.
       bool blocks_reserved = true;
-      /// Segments ready or free with their storage, not promised to any session.
+      /// Segments ready or free with their storage, not promised to any session. They
+      /// are inside size_bytes.
       int64_t available_segments = 0;
+      /// Segments promised to sessions for writes they have announced (also inside
+      /// size_bytes, and no longer in available_segments).
+      int64_t promised_segments = 0;
+      /// How many more segments ORDINARY writes can still be given: available_segments
+      /// plus what the store may still grow by, less reserve_segments. Ordinary writes
+      /// are refused at 0, whatever the distance of size_bytes from the limit: the
+      /// reserve is made of segments inside the file as far as they exist.
+      uint64_t ordinary_segments_left = 0;
+      /// The same in bytes: what an operator has left for writes, to a segment. (Each
+      /// write session can also still fill the segment it has open.)
+      uint64_t ordinary_bytes_left = 0;
+      /// How much of the reserve exists as segments in the file now (the rest of it, if
+      /// any, is room the store may still grow by). 128 MiB on a store that has stopped
+      /// growing and has refused nothing to a remove.
+      uint64_t reserve_bytes_held = 0;
+      /// Bytes of ALL the store's files, by their lengths: the segment file and beside
+      /// it the header (segment and session tables), the control blocks and share
+      /// counters with their free maps, the roots. max_database_size bounds size_bytes
+      /// only; the other files are about 130 MiB in a new store and grow with the
+      /// number of objects (8 bytes of control block each), not with their size.
+      uint64_t store_bytes = 0;
+      /// The same by the blocks the filesystem has allocated for them (what `du` says;
+      /// less than store_bytes where files have holes).
+      uint64_t store_disk_bytes = 0;
       /// Segments ordinary writes leave alone once the store cannot grow.
       uint32_t reserve_segments = 0;
       /// Segments the limits would still let the store add.

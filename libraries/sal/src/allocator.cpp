@@ -9,6 +9,7 @@
 #include <vector>
 #include <sal/alloc_header.hpp>
 #include <sal/allocator.hpp>
+#include <sys/stat.h>
 #include <sal/allocator_impl.hpp>
 #include <sal/debug.hpp>
 #include <sys/statvfs.h>
@@ -2896,6 +2897,29 @@ namespace sal
       u.cannot_grow            = _grow_refused.load(std::memory_order_relaxed);
       u.last_reservation_error = _last_reservation_error.load(std::memory_order_relaxed);
       u.available_segments     = _seg_avail.load(std::memory_order_relaxed);
+      u.promised_segments      = _seg_promised.load(std::memory_order_relaxed);
+      {
+         // what claim_segments admits an ordinary write against
+         const int64_t avail = std::max<int64_t>(0, u.available_segments);
+         const int64_t room  = std::max<int64_t>(0, _seg_room.load(std::memory_order_relaxed));
+         u.ordinary_segments_left =
+             uint64_t(std::max<int64_t>(0, avail + room - reserve_segments));
+         u.ordinary_bytes_left = u.ordinary_segments_left * segment_size;
+         u.reserve_bytes_held  = uint64_t(std::min<int64_t>(avail, reserve_segments)) * segment_size;
+      }
+      {
+         // every file of the store (a dozen: one stat each)
+         std::error_code ec;
+         for (std::filesystem::recursive_directory_iterator it(_dir, ec), end; !ec && it != end;
+              it.increment(ec))
+         {
+            struct stat st;
+            if (::stat(it->path().c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+               continue;
+            u.store_bytes      += uint64_t(st.st_size);
+            u.store_disk_bytes += uint64_t(st.st_blocks) * 512;
+         }
+      }
       u.refusals_inside_writes = _refusals_inside_writes.load(std::memory_order_relaxed);
       u.background_deferrals   = _background_deferrals.load(std::memory_order_relaxed);
       return u;

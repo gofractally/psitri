@@ -313,7 +313,8 @@ from any thread:
 
 | Field | Meaning |
 |---|---|
-| `size_bytes` | Size of the segment file now |
+| `size_bytes` | Length of the segment file now: every segment the store has taken from the filesystem, written or prepared and empty (the reserve is such segments). Not the amount of data, and not the whole store |
+| `store_bytes`, `store_disk_bytes` | All the store's files, by length and by blocks allocated (what `du` says): the segment file and about 126 MiB beside it in a new store |
 | `limit_bytes` | The limit in force now |
 | `bound` | Which bound that is: `configured_size` or `disk_space` |
 | `max_database_size`, `min_free_disk_space` | As configured |
@@ -322,6 +323,9 @@ from any thread:
 | `last_reservation_error` | `errno` of the last refused block reservation, 0 if none since the store last grew |
 | `available_segments` | Segments that exist with their storage and are nobody's, less those promised to writers |
 | `reserve_segments` | Segments ordinary writes leave alone once the store cannot grow (4) |
+| `ordinary_bytes_left`, `ordinary_segments_left` | What ordinary writes can still be given, to a segment: `available_segments` plus what the store may still grow by, less the reserve. **Ordinary writes are refused when this is 0.** Show this as "left for writes" |
+| `reserve_bytes_held` | How much of the reserve exists as segments in the file now (128 MiB once the store has stopped growing) |
+| `promised_segments` | Segments promised to sessions for writes they announced |
 | `address_space_bytes` | The most the file can reach in this open |
 | `blocks_reserved` | False when the filesystem does not reserve blocks (see [operations](operations.md#a-full-store-or-a-full-disk)) |
 | `refusals_inside_writes` | Writes that failed after they had begun: refused, or ended by another error (see below). 0 unless an error that is not a full store ended a write |
@@ -393,7 +397,16 @@ intact, and the abort gives back every object).
 
 **The reserve.** Once the store cannot grow, the last four free segments (128 MiB) are
 kept out of ordinary writes: ordinary writes are refused while no more than four
-segments are free or still obtainable. They lie inside `max_database_size`; on the disk
+segments are free or still obtainable. **The reserve lies inside the segment file, not
+between the file and the limit.** The store grows up to its limit (to a whole segment)
+while ordinary writes go on, and they stop when the segments that are left in the file,
+prepared and empty, are the four of the reserve. So at the first `storage_full`
+`size_bytes` is within one segment of `limit_bytes`, 128 MiB of the file are unwritten,
+and `ordinary_bytes_left` is 0. In the test that measures it, a store of 288 MiB (seven
+of its nine segments prepared and empty) was given a limit of its size plus 256 MiB:
+it took 370 MiB of 1 MiB values and refused the next with `size_bytes` at the limit of
+544 MiB (17 segments: 12 written, 4 reserve, 1 promised to the compactor); with plus
+160 MiB it took 274 MiB and stopped at 448 MiB. They lie inside `max_database_size`; on the disk
 they may come out of the last 128 MiB of `min_free_disk_space`. Two of the four are for
 removes: `remove` and `remove_range_counted` copy the path to a key before the old path
 is freed, and may open a segment of the reserve for it. A segment opened that way takes

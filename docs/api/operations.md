@@ -194,6 +194,16 @@ that filesystem needs. The limit in force is the smaller of `max_database_size` 
 the store's size plus the filesystem's free space less `min_free_disk_space`,
 evaluated each time the store is about to grow by a 32 MiB segment.
 
+`max_database_size` bounds the **segment file** (`segs`, `usage().size_bytes`), not
+the store's directory: the other files (segment and session tables, control blocks,
+share counters, roots) are about 126 MiB in a new store and grow with the number of
+objects, not with their size, and `usage().store_bytes` is the total. A limit taken
+from `du` of the directory is therefore that much higher than the same figure taken
+from `size_bytes`. And `size_bytes` is not "data written": the file includes segments
+that are prepared and empty, among them the 128 MiB reserve, so ordinary writes are
+refused when the file has reached the limit and only the reserve is unwritten;
+`usage().ordinary_bytes_left` is what is left for writes.
+
 **What an operator sees.** `db->usage()` gives the store's size, the limit in force,
 which bound it is (`configured_size` or `disk_space`), the filesystem's free space
 and whether the last attempt to grow was refused. The first refusal is also logged

@@ -610,17 +610,14 @@ namespace sal
 #ifdef __linux__
       // One extent of the block's range is enough to know: a punched block has none, and
       // a block that was kept has all of its own (reserved-and-unwritten extents count).
-      struct
-      {
-         struct fiemap        head;
-         struct fiemap_extent extent[1];
-      } map{};
-      map.head.fm_start        = *block * _block_size;
-      map.head.fm_length       = _block_size;
-      map.head.fm_extent_count = 1;
-      if (::ioctl(_fd, FS_IOC_FIEMAP, &map) != 0)
+      alignas(struct fiemap) char buffer[sizeof(struct fiemap) + sizeof(struct fiemap_extent)] = {};
+      auto* map            = reinterpret_cast<struct fiemap*>(buffer);
+      map->fm_start        = *block * _block_size;
+      map->fm_length       = _block_size;
+      map->fm_extent_count = 1;
+      if (::ioctl(_fd, FS_IOC_FIEMAP, map) != 0)
          return false;  // cannot tell: treat it as needing its blocks (asking again is harmless)
-      return map.head.fm_mapped_extents != 0;
+      return map->fm_mapped_extents != 0;
 #else
       (void)block;
       return true;

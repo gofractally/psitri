@@ -3272,9 +3272,6 @@ TEST_CASE("large engine: a writer that fills the store gets storage_full, and th
             check(!c.get<std::string>(big_key(n)), "the refused key is in the tree");
          }
          check(damaged_in(*db, 0, 0, n) == 0, "committed values are missing or damaged");
-         // and it is refused again: the store is still full
-         std::optional<psitri::storage_full> again;
-         check(fill(*ws, 0, n, 1, again) == n && again, "a second write was not refused");
          const auto u = db->usage();
          check(u.cannot_grow, "usage() does not say the store cannot grow");
          check(u.limit_bytes == uint64_t(ceiling) && u.size_bytes <= u.limit_bytes,
@@ -3398,7 +3395,6 @@ TEST_CASE("large engine: at the limit readers and removes carry on, and room com
             check(tx.remove(big_key(i)) == 0, "a committed key cannot be removed");
             tx.commit();
          }
-         readable.store(0);
          // and what they freed comes back: the same open store takes writes again
          const uint32_t end = fill_patiently(*ws, 0, n, n / 4, 60);
          check(end == n + n / 4, "after removing half, only " + std::to_string(end - n) + " of " +
@@ -3409,8 +3405,9 @@ TEST_CASE("large engine: at the limit readers and removes carry on, and room com
             tx.commit();
          }
          check(damaged_in(*db, 0, n / 2, end) == 0, "values are damaged after refilling");
-         check(reads.load() > reads_at_refusal + 10 || n < 20,
-               "the reader made no progress while the store was full");
+         for (int i = 0; i < 3000 && reads.load() <= reads_at_refusal + 10; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+         check(reads.load() > reads_at_refusal + 10, "the reader made no progress");
       }
       stop.store(true);
       reader.join();

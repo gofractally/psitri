@@ -3757,6 +3757,121 @@ TEST_CASE("large engine: a store opened with a limit below its size opens and ca
    REQUIRE(failure == "");
 }
 
+// A store that is created where it cannot grow by one segment (a limit below a segment, a
+// disk at its margin) opens with a segment file of no bytes, and its sessions exist
+// before the file has a first segment. When the limit is raised they must address the
+// segments that are added then.
+TEST_CASE("large engine: sessions made while the segment file is empty address the segments "
+          "added later",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open,
+                               full_config(int64_t(16) << 20));
+      check(db->usage().size_bytes == 0, "a store limited to 16 MiB has a segment");
+      auto ws = db->start_write_session();
+      std::optional<psitri::storage_full> why;
+      check(fill(*ws, 0, 0, 1, why) == 0 && why, "a store with no segment took a write");
+      db->set_storage_limits(ceiling, int64_t(1) << 30);
+      check(fill_patiently(*ws, 0, 0, 40, 60) == 40, "the store did not grow after its limit was raised");
+      check(damaged_in(*db, 0, 0, 40) == 0, "values are damaged");
+      // through the background threads' sessions too: a root for the release thread to
+      // destroy, rewrites for the compactor to move
+      check(fill(*ws, 1, 0, 60, why) == 60 && !why, "the second root was refused");
+      {
+         auto tx = ws->start_transaction(1);
+         tx.primary().set_root({});
+         tx.commit();
+      }
+      for (int round = 0; round < 6; ++round)
+         check(fill(*ws, 0, 0, 40, why) == 40 && !why, "a rewrite was refused");
+      check(damaged_in(*db, 0, 0, 40) == 0, "values are damaged after compaction");
+      ws.reset();
+      audit_clean(*db, "after growing from no segment");
+   });
+   REQUIRE(failure == "");
+}
+
+// A store that has been emptied gives its whole segment file back at a clean close: the
+// file is then 0 bytes long, in a store that exists. Opened again, its sessions are made
+// before the file has a first segment again, and must still address the segments that
+// are added afterwards (the address the file is mapped at is fixed by the reservation
+// made at open, whether or not anything is mapped there yet).
+TEST_CASE("large engine: a store emptied down to a segment file of no bytes takes writes and "
+          "reads after it is reopened",
+          "[large-crash][full]")
+{
+   temporary_directory dir;
+   auto failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config());
+      {
+         auto ws = db->start_write_session();
+         std::optional<psitri::storage_full> why;
+         check(fill(*ws, 0, 0, 40, why) == 40 && !why, "an empty store refused a write");
+         auto tx = ws->start_transaction(0);
+         tx.primary().set_root({});
+         tx.commit();
+      }
+      audit_clean(*db, "after the root was dropped");
+      // every segment comes back before the close (the compactor returns them)
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+      auto&      alloc    = db->underlying_allocator();
+      while (alloc.total_allocated_objects() != 0 && std::chrono::steady_clock::now() < deadline)
+         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+   });
+   REQUIRE(failure == "");
+   wait_for_store_lock(dir.path);
+   REQUIRE(fs::file_size(dir.path / "segs") == 0);  // what this case is about
+   for (auto mode : {psitri::open_mode::read_only, psitri::open_mode::open_existing})
+   {
+      failure = in_child([&] {
+         auto db = database::open(dir.path, mode, full_config());
+         {
+            auto rs = db->start_read_session();
+            auto c  = rs->create_cursor(0);
+            check(!c.seek_begin(), "an emptied store has keys");
+         }
+         if (mode == psitri::open_mode::read_only)
+            return;
+         {
+            auto ws = db->start_write_session();
+            std::optional<psitri::storage_full> why;
+            check(fill(*ws, 0, 0, 40, why) == 40 && !why, "a reopened empty store refused a write");
+         }
+         check(damaged_in(*db, 0, 0, 40) == 0, "values written after the reopen are damaged");
+         audit_clean(*db, "after writing into a reopened empty store");
+         // The background threads' sessions were made before the file had a segment:
+         // a second root is written and dropped, which the release thread destroys, and
+         // the first is rewritten until the compactor has moved what is live.
+         {
+            auto ws = db->start_write_session();
+            std::optional<psitri::storage_full> why;
+            check(fill(*ws, 1, 0, 60, why) == 60 && !why, "the second root was refused");
+            {
+               auto tx = ws->start_transaction(1);
+               tx.primary().set_root({});
+               tx.commit();
+            }
+            for (int round = 0; round < 6; ++round)
+               check(fill(*ws, 0, 0, 40, why) == 40 && !why, "a rewrite was refused");
+         }
+         audit_clean(*db, "after the background threads worked in a reopened empty store");
+         check(damaged_in(*db, 0, 0, 40) == 0, "values are damaged after compaction");
+      });
+      REQUIRE(failure == "");
+      wait_for_store_lock(dir.path);
+   }
+   // and what was written is there after one more close and open
+   failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::open_existing, full_config());
+      check(damaged_in(*db, 0, 0, 40) == 0, "values are damaged after the second reopen");
+      audit_clean(*db, "at the second reopen");
+   });
+   REQUIRE(failure == "");
+}
+
 // The disk as the limit. The filesystem's free space is read each time the store is about
 // to grow; the test seam stands in for the filesystem (a real small filesystem cannot be
 // made without privileges). With less than min_free_disk_space free the store stops

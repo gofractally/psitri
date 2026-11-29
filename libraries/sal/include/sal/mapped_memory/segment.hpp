@@ -92,10 +92,23 @@ namespace sal
             assert(flags.load(std::memory_order_relaxed) & read_only);
             enter(read_only | pending);
          }
+         /// A segment that held data comes to the free map from the read-lock queue: it
+         /// was compacted, so it is read-only and in nobody's hands.
          void added_to_free_list()
          {
             assert(not(flags.load(std::memory_order_relaxed) & (active | queued)));
             assert(flags.load(std::memory_order_relaxed) & read_only);
+            enter(free);
+         }
+         /// A segment the provider has just obtained storage for (a new one at the end
+         /// of the file, or a free one whose blocks had been given back) comes to the
+         /// free map without having held anything in this life: it is not read-only, it
+         /// is in no queue and no session has it. Its state word is 0 (never used) or
+         /// `free` (it was free before).
+         void added_to_free_list_unused()
+         {
+            assert(not(flags.load(std::memory_order_relaxed) &
+                       (active | queued | read_only | pending)));
             enter(free);
          }
          /// transition to active from queued
@@ -208,6 +221,10 @@ namespace sal
          {
             //            ARBTRIE_INFO("free: ", segment);
             meta[*segment].added_to_free_list();
+         }
+         void added_unused_to_free_segments(segment_number segment)
+         {
+            meta[*segment].added_to_free_list_unused();
          }
          void added_to_provider_queue(segment_number segment)
          {

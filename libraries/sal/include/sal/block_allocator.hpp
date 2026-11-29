@@ -329,6 +329,16 @@ namespace sal
       const void* mapped_base() const noexcept {
          return _mapped_base ? _mapped_base : _reserved_base;
       }
+      /// The address offset 0 of the file is at, for arithmetic on offsets: fixed from
+      /// construction (it is the start of the reservation, which every mapping of the
+      /// file is placed on), whether or not the file has a first block yet. A session
+      /// keeps it for its lifetime, and may be made while the file is still empty (a
+      /// store created where it cannot grow; a store emptied to no segment, opened
+      /// read-only). get() is for a block that exists and asserts that it does.
+      char* base() const noexcept
+      {
+         return static_cast<char*>(const_cast<void*>(mapped_base()));
+      }
 
      private:
       bool mlock_mapped_blocks_locked(uint32_t desired_num_blocks) noexcept;

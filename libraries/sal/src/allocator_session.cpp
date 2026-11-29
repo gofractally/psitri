@@ -11,7 +11,7 @@ namespace sal
 {
 
    allocator_session::allocator_session(allocator& a, allocator_session_number ses_num)
-       : _block_base_ptr(a._block_alloc.get(offset_ptr(0))),
+       : _block_base_ptr(a._block_alloc.base()),
          _control_block_base_ptr(a._ptr_alloc.try_get(ptr_address(0))),
          _nested_read_lock(0),
          _session_num(ses_num),
@@ -28,7 +28,6 @@ namespace sal
                       (uint64_t(*ses_num) << 32) ^ 0xABBA7777ull)
    {
       SAL_INFO("allocator_session: constructor: {} {} ref: {}", this, ses_num, _ref_count);
-      _block_base_ptr = a._block_alloc.get(offset_ptr(0));
       SAL_CRASH_POINT("session:created");
    }
 

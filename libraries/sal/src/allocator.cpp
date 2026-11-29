@@ -3144,7 +3144,7 @@ namespace sal
             break;
          SAL_CRASH_POINT("provider:demand_grown");
          provider_state.free_segments.set(**seg);
-         _mapped_state->_segment_data.added_to_free_segments(*seg);
+         _mapped_state->_segment_data.added_unused_to_free_segments(*seg);
          ++_free_backed;
       }
    }
@@ -3182,7 +3182,7 @@ namespace sal
                if (auto seg = provider_obtain_storage(false))
                {
                   _mapped_state->_segment_provider.free_segments.set(**seg);
-                  _mapped_state->_segment_data.added_to_free_segments(*seg);
+                  _mapped_state->_segment_data.added_unused_to_free_segments(*seg);
                   ++_free_backed;
                }
             const auto now = evaluate_limits();
@@ -3346,12 +3346,6 @@ namespace sal
     */
    segment_number allocator::acquire_segment(bool alloc_to_pinned, bool promised, space_role role)
    {
-      // THE recorded trap: without the segment_provider thread these pops
-      // wait FOREVER once initial segments are consumed.
-      assert(_segment_provider_thread.has_value() &&
-             "get_new_segment without the segment_provider thread: start "
-             "threads (allocator ctor start_threads_now=true) or this pop "
-             "waits forever");
       auto& provider_state = _mapped_state->_segment_provider;
       auto& own   = alloc_to_pinned ? provider_state.ready_pinned_segments
                                     : provider_state.ready_unpinned_segments;
@@ -3377,6 +3371,13 @@ namespace sal
       if (auto seg = own.try_pop()) [[likely]]
          return taken(*seg);
 
+      // From here the session waits for the provider thread to queue a segment. An
+      // allocator made without its threads (start_threads_now false: a unit test, a
+      // tool) has the segments its open prepared and no more; once they are used this
+      // wait would never end. A hang is the bug: fail loudly instead.
+      assert(_segment_provider_thread.has_value() &&
+             "a session needs a segment and the allocator has no segment_provider thread "
+             "(start_threads_now false) to prepare one: this wait would not end");
       _space_waiters.fetch_add(1, std::memory_order_acq_rel);
       const uint64_t first_pass = _provider_passes.load(std::memory_order_acquire);
       std::optional<std::chrono::steady_clock::time_point> refused_since;

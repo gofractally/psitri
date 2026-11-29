@@ -151,7 +151,11 @@ if(Catch2_FOUND)
         message(STATUS "large-engine-crash-tests: commit ${_lge_old_commit} is not in this checkout; the test of a store written by it is left out")
     endif()
     add_test(NAME large-engine-crash-tests COMMAND large-engine-crash-tests)
-    set_tests_properties(large-engine-crash-tests PROPERTIES TIMEOUT 900)
+    # Above what its cases allow their children between them: the two [fault] sweeps may
+    # run 600 s each (fault_child_seconds in large_engine_crash.cpp), everything else
+    # takes a few minutes. A case that hangs is ended by its own limit, with a message,
+    # before this one ends the whole binary without one.
+    set_tests_properties(large-engine-crash-tests PROPERTIES TIMEOUT 1800)
 
     # The same writer and reader cases on the engines layered over others.
     if(TARGET psitri)

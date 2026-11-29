@@ -679,6 +679,11 @@ namespace sal
          std::atomic<uint64_t> version;
          std::atomic<uint64_t> check;
       };
+      // The records of the `roots` file, which has no stamp of its own (see the pinned
+      // layout in mapped_memory/allocator_state.hpp).
+      static_assert(sizeof(root_object_record) == 24,
+                    "the layout of a mapped file changed: raise "
+                    "allocator_state::layout_version (allocator_state.hpp)");
       using root_object_array = std::array<root_object_record, 1024>;
 
       mapped_memory::allocator_state* _mapped_state;

@@ -1,10 +1,15 @@
 #pragma once
 #include <atomic>
+#include <cstddef>
+#include <sal/config.hpp>
+#include <sal/control_block.hpp>
 #include <sal/mapped_memory/cache_difficulty_state.hpp>
 #include <sal/mapped_memory/read_lock_queue.hpp>
+#include <sal/mapped_memory/segment.hpp>
 #include <sal/mapped_memory/segment_provider.hpp>
 #include <sal/mapped_memory/segment_thread_state.hpp>
 #include <sal/mapped_memory/session_data.hpp>
+#include <ucc/padded_atomic.hpp>
 
 namespace sal
 {
@@ -23,7 +28,11 @@ namespace sal
          /// contains) must be refused, never read: its free-segment map and queues
          /// would be taken from the wrong bytes. The stamp is the first thing in the
          /// file. `layout` changes with the size of the struct; `layout_version` is to
-         /// be raised by hand for a change that keeps the size.
+         /// be raised by hand for a change that keeps the size, and for a change to
+         /// any of the store's other mapped files (`ptrs`, `iref`, their
+         /// `free_list.bin`, `roots`, the footer of a segment), which carry no stamp of
+         /// their own and are read only after this one has been accepted. The
+         /// static_asserts after this struct are what notices such a change.
          static constexpr uint64_t header_magic   = 0x316864722d6c6173ull;  // "sal-rdh1"
          static constexpr uint64_t layout_version = 1;
          static constexpr uint64_t layout_stamp(uint64_t struct_size) noexcept
@@ -63,5 +72,66 @@ namespace sal
          // data per segment
          segment_data _segment_data;
       };
+
+      // THE LAYOUT OF A STORE'S MAPPED FILES, pinned. A store is refused at open when
+      // its stamp differs (allocator_state::layout_stamp), and the stamp only changes by
+      // itself with sizeof(allocator_state). Everything else that would make this build
+      // read an existing store's bytes as something they are not is pinned here: fields
+      // of the header that move without changing its size, and the records of the files
+      // that have no stamp.
+      //
+      // A FAILING ASSERT HERE MEANS: RAISE allocator_state::layout_version (stores
+      // written before the change are then refused at open instead of misread), and
+      // then set the assert to the new value. (root_object_record, the records of the
+      // `roots` file, is pinned where it is defined: allocator.hpp. The zone header of
+      // the control-block files is pinned in control_block_alloc.hpp.)
+// (offsetof into these types is conditionally supported: they have no virtual members
+// and no bases with data, and both compilers the store is built with give the offset.)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#define SAL_PIN_LAYOUT(what, value) \
+   static_assert((what) == (value), "the layout of a mapped file changed: raise " \
+                                    "allocator_state::layout_version (allocator_state.hpp)")
+// What is padded to the machine's cache line has two layouts: lines of 64 bytes (x86-64)
+// and of 128 (Apple silicon). A store is not carried from one to the other; the sizes
+// differ, so the stamp refuses it.
+#define SAL_PIN_LAYOUT_BY_LINE(what, with_64, with_128) \
+   SAL_PIN_LAYOUT(what, ucc::hardware_cacheline_size == 128 ? (with_128) : (with_64))
+      static_assert(ucc::hardware_cacheline_size == 64 || ucc::hardware_cacheline_size == 128);
+      SAL_PIN_LAYOUT(allocator_state::layout_version, 1);
+      SAL_PIN_LAYOUT_BY_LINE(sizeof(allocator_state), 93616640, 93637376);
+      SAL_PIN_LAYOUT(offsetof(allocator_state, magic), 0);
+      SAL_PIN_LAYOUT(offsetof(allocator_state, layout), 8);
+      SAL_PIN_LAYOUT(offsetof(allocator_state, clean_exit_flag), 16);
+      SAL_PIN_LAYOUT(offsetof(allocator_state, _config), 24);
+      SAL_PIN_LAYOUT(offsetof(allocator_state, read_bit_decay_thread_state), 88);
+      SAL_PIN_LAYOUT(offsetof(allocator_state, _segment_provider), 192);
+      SAL_PIN_LAYOUT(offsetof(allocator_state, _cache_difficulty_state), 267376);
+      SAL_PIN_LAYOUT_BY_LINE(offsetof(allocator_state, _read_lock_queue), 267584, 267648);
+      SAL_PIN_LAYOUT_BY_LINE(offsetof(allocator_state, _session_data), 275904, 280192);
+      SAL_PIN_LAYOUT_BY_LINE(offsetof(allocator_state, _segment_data), 76839424, 76860160);
+      SAL_PIN_LAYOUT(sizeof(runtime_config), 64);
+      SAL_PIN_LAYOUT(sizeof(segment_thread_state), 24);
+      SAL_PIN_LAYOUT(sizeof(segment_provider), 267136);
+      SAL_PIN_LAYOUT(sizeof(cache_difficulty_state), 160);
+      SAL_PIN_LAYOUT_BY_LINE(sizeof(read_lock_queue), 8320, 12544);
+      SAL_PIN_LAYOUT_BY_LINE(sizeof(session_data), 76563520, 76579968);
+      SAL_PIN_LAYOUT(sizeof(segment_data), 16777216);
+      // `ptrs`: one control block per object.
+      SAL_PIN_LAYOUT(sizeof(control_block), 8);
+      // A segment: its size, where its footer starts and what lies in it, and the
+      // headers every object and every sync marker in it begins with.
+      SAL_PIN_LAYOUT(sizeof(segment), 32u << 20);
+      SAL_PIN_LAYOUT(segment_footer_size, 64);
+      SAL_PIN_LAYOUT(offsetof(segment, _first_writable_page), sizeof(segment) - 60);
+      SAL_PIN_LAYOUT(offsetof(segment, _session_id), sizeof(segment) - 58);
+      SAL_PIN_LAYOUT(offsetof(segment, _provider_sequence), sizeof(segment) - 32);
+      SAL_PIN_LAYOUT(offsetof(segment, _last_aheader_pos), sizeof(segment) - 28);
+      SAL_PIN_LAYOUT(offsetof(segment, age_accumulator), sizeof(segment) - 16);
+      SAL_PIN_LAYOUT(sizeof(alloc_header), 16);
+      SAL_PIN_LAYOUT(sizeof(sync_header), 68);
+#undef SAL_PIN_LAYOUT_BY_LINE
+#undef SAL_PIN_LAYOUT
+#pragma GCC diagnostic pop
    }  // namespace mapped_memory
 }  // namespace sal

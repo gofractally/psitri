@@ -170,6 +170,12 @@ namespace sal
          /// for 4 billion pointers (2^32)
          std::array<std::atomic<uint32_t>, (1ull << 32) / ptrs_per_zone> zone_alloc_count;
       };
+      // The header and the free maps of the control-block files (`ptrs`, `iref` and
+      // their `free_list.bin`) have no stamp of their own: see the pinned layout in
+      // mapped_memory/allocator_state.hpp.
+      static_assert(sizeof(ptr_alloc_header) == 4224 && sizeof(zone_free_list) == 524288,
+                    "the layout of a mapped file changed: raise "
+                    "allocator_state::layout_version (allocator_state.hpp)");
    }  // namespace detail
 
    struct allocation

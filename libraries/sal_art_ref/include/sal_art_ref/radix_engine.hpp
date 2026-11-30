@@ -5078,28 +5078,38 @@ namespace sal_art_ref::radix
          friend class frame;
          radix_tree* _t    = nullptr;
          ptr_address _root = sal::null_ptr_address;
+         // The session of the cursor this handle was taken from (cursor::subtree): what the
+         // handle makes pins and reads through it, as that cursor does. A read session's
+         // cursor names the store's engine as _t, whose own session every reader thread
+         // would otherwise share. Empty: the engine's session (a handle made on the writer).
+         std::optional<sal::allocator_session_ptr> _ses;
          read_handle(radix_tree* t, ptr_address r) noexcept : _t(t), _root(r) {}
+         read_handle(radix_tree* t, ptr_address r, const sal::allocator_session_ptr& ses)
+             : _t(t), _root(r), _ses(ses)
+         {
+         }
+         cursor make_cursor() const;  // defined after cursor
 
         public:
          read_handle()                          = default;
          explicit operator bool() const noexcept { return _root != sal::null_ptr_address; }
-         cursor   snapshot_cursor() const { return cursor(_t, _root); }
+         cursor   snapshot_cursor() const { return make_cursor(); }
          uint64_t count_keys() const
          {
             if (_root == sal::null_ptr_address) return 0;
-            cursor c(_t, _root);
+            cursor c = make_cursor();
             return c.count_keys();
          }
          bool is_subtree(key_view k) const
          {
             if (_root == sal::null_ptr_address) return false;
-            cursor c(_t, _root);
+            cursor c = make_cursor();
             return c.find(k) && c.is_subtree();  // find() true = positioned on the key
          }
          read_handle get_subtree(key_view k) const
          {
             if (_root == sal::null_ptr_address) return {_t, sal::null_ptr_address};
-            cursor c(_t, _root);
+            cursor c = make_cursor();
             if (!c.find(k) || !c.is_subtree()) return {_t, sal::null_ptr_address};
             return c.subtree();  // a handle, not an address
          }
@@ -5107,7 +5117,7 @@ namespace sal_art_ref::radix
          std::optional<T> get(key_view k, Offset offset = 0, uint64_t length = adb::read_all) const
          {
             if (_root == sal::null_ptr_address) return std::nullopt;
-            cursor c(_t, _root);
+            cursor c = make_cursor();
             return c.template get<T>(k, offset, length);
          }
          // Callback form (kv_engine concept): invoke f(value_view) iff present; true if found.
@@ -5116,7 +5126,7 @@ namespace sal_art_ref::radix
          bool get(key_view k, F&& f, uint64_t offset = 0, uint64_t length = adb::read_all) const
          {
             if (_root == sal::null_ptr_address) return false;
-            cursor c(_t, _root);
+            cursor c = make_cursor();
             return c.get(k, std::forward<F>(f), offset, length);
          }
          /// A value of any kind: f(uint16_t typenum, value_view) (see cursor::get_any).
@@ -5125,7 +5135,7 @@ namespace sal_art_ref::radix
          bool get_any(key_view k, F&& f) const
          {
             if (_root == sal::null_ptr_address) return false;
-            cursor c(_t, _root);
+            cursor c = make_cursor();
             return c.get_any(k, std::forward<F>(f));
          }
       };
@@ -7838,7 +7848,14 @@ namespace sal_art_ref::radix
    }
    inline radix_tree::read_handle radix_tree::cursor::subtree() const
    {
-      return read_handle(_t, _subtree);  // a handle, not a raw address (read_handle friends cursor)
+      // a handle, not a raw address (read_handle friends cursor); it reads through the
+      // session this cursor reads through
+      return read_handle(_t, _subtree, _root.session());
+   }
+   inline radix_tree::cursor radix_tree::read_handle::make_cursor() const
+   {
+      return _ses ? cursor(_t, sal::smart_ptr<sal::alloc_header>(*_ses, _root, /*retain=*/true))
+                  : cursor(_t, _root);
    }
    inline radix_tree::frame radix_tree::transaction::sub_transaction()
    {

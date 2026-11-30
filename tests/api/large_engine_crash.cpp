@@ -6384,3 +6384,6 @@ TEST_CASE("large engine: bucket-layout inserts refused at any allocation", "[.bu
       std::printf("bucket-layout sweep: %s\n", n.c_str());
    REQUIRE(failure == "");
 }
+
+// Roots written by sessions of their own, stored as subtrees by another session.
+#include "subtree_sessions.inc"

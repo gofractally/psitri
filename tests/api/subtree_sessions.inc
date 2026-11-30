@@ -724,3 +724,60 @@ TEST_CASE("large engine: subtrees taken from other sessions' roots survive the d
    ::close(pipe_fds[0]);
    ::close(pipe_fds[1]);
 }
+
+// A cursor's subtree() hands back a handle to the nested tree, and the handle makes cursors
+// (snapshot_cursor) and reads (get, count_keys). A reader thread's cursor reads through that
+// thread's own session; what its handle makes must as well. It used the store's own session
+// instead, the one every reader's cursor names as its engine, so two reader threads
+// descending into subtrees that way were inside one session at once (its pointer's count
+// is not atomic, nor is anything else of a session): the process died of a double free or
+// a fault within milliseconds.
+TEST_CASE("large engine: reader threads descend into subtrees through their cursor's handle",
+          "[large-crash][subtree-sessions][reader-handle]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::create_only, store_config());
+      constexpr uint32_t subtrees = 64;
+      {
+         auto ws = db->start_write_session();
+         auto tx = ws->start_transaction(0);
+         for (uint32_t j = 0; j < subtrees; ++j)
+            tx.upsert_subtree("s/" + std::to_string(100 + j), small_tree(*ws, j));
+         tx.commit();
+      }
+      std::atomic<bool>        go{false};
+      std::vector<std::thread> readers;
+      for (uint32_t t = 0; t < 4; ++t)
+         readers.emplace_back([&] {
+            auto rs = db->start_read_session();
+            while (!go)
+               std::this_thread::yield();
+            for (uint32_t round = 0; round < 300; ++round)
+            {
+               auto     c = rs->create_cursor(0);
+               uint32_t j = 0;
+               for (bool ok = c.seek_begin(); ok; ok = c.next(), ++j)
+               {
+                  check(c.is_subtree(), "a subtree reads back as a value");
+                  auto           handle = c.subtree();
+                  const std::string want(size_t(10 + 7 * 5), char('a' + j % 26));
+                  check(handle.count_keys() == 40, "a subtree does not have its 40 keys");
+                  check(handle.template get<std::string>("sub/7") == std::optional<std::string>(want),
+                        "a subtree's key does not hold its value");
+                  auto     sub = handle.snapshot_cursor();
+                  uint32_t n   = 0;
+                  for (bool more = sub.seek_begin(); more; more = sub.next())
+                     n += sub.template value<std::string>().has_value();
+                  check(n == 40, "a walk of a subtree does not find its 40 values");
+               }
+               check(j == subtrees, "the root does not hold its subtrees");
+            }
+         });
+      go = true;
+      for (auto& r : readers)
+         r.join();
+      audit_clean(*db, "after the readers");
+   });
+   REQUIRE(failure == "");
+}

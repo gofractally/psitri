@@ -167,8 +167,7 @@ namespace sal
             uint64_t                  start_index  = rnd.next() % n64_per_zone;
             start_index &= ~7ull;  // 8 uint64 = 64B free-list line = 512 slots scanned
 
-#if defined(SAL_STRICT_ATOMICS) || defined(__SANITIZE_THREAD__) || \
-    (defined(__has_feature) && __has_feature(thread_sanitizer))
+#if defined(SAL_STRICT_ATOMICS) || SAL_THREAD_SANITIZER
             alignas(128) uint64_t free_bits[8];
             for (int i = 0; i < 8; ++i)
                free_bits[i] = zone_free_base[start_index + i].load(std::memory_order_relaxed);

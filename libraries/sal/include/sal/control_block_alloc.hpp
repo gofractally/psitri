@@ -10,6 +10,7 @@
 #include <optional>
 #include <sal/block_allocator.hpp>
 #include <sal/storage_full.hpp>
+#include <sal/config.hpp>
 #include <sal/control_block.hpp>
 #include <sal/crash_point.hpp>
 #include <sal/debug.hpp>
@@ -322,8 +323,7 @@ namespace sal
             // Safe path: load each uint64_t atomically, then scan the local
             // copy. Required under ThreadSanitizer to avoid UB reports, and
             // available via SAL_STRICT_ATOMICS for paranoid builds.
-#if defined(SAL_STRICT_ATOMICS) || defined(__SANITIZE_THREAD__) || \
-    (defined(__has_feature) && __has_feature(thread_sanitizer))
+#if defined(SAL_STRICT_ATOMICS) || SAL_THREAD_SANITIZER
             alignas(128) uint64_t free_bits[8];
             for (int i = 0; i < 8; ++i)
                free_bits[i] = zone_free_base[start_index + i].load(std::memory_order_relaxed);

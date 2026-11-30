@@ -8,6 +8,22 @@
 #include <sys/sysinfo.h>
 #endif
 
+// SAL_THREAD_SANITIZER is 1 when the translation unit is built under
+// ThreadSanitizer. GCC defines __SANITIZE_THREAD__; clang answers
+// __has_feature(thread_sanitizer). GCC before 14 has no __has_feature, and an
+// undefined function-like macro is a preprocessor error even on the right of
+// `defined(__has_feature) &&`, so the test is nested.
+#if defined(__SANITIZE_THREAD__)
+#define SAL_THREAD_SANITIZER 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define SAL_THREAD_SANITIZER 1
+#endif
+#endif
+#ifndef SAL_THREAD_SANITIZER
+#define SAL_THREAD_SANITIZER 0
+#endif
+
 namespace sal
 {
    // SAL's allocation granularity AND location-encoding unit. Fixed at 128 regardless of
@@ -42,7 +58,8 @@ namespace sal
       {
          return page_size;
       }
-      inline constexpr std::size_t round_to_page(std::size_t arg)
+      // Not constexpr: the page size is read from the OS at start-up.
+      inline std::size_t round_to_page(std::size_t arg)
       {
          return ((arg + os_page_size() - 1) / os_page_size()) * os_page_size();
       }

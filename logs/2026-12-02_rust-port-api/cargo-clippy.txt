@@ -1,0 +1,2 @@
+    Checking psitri v0.1.0 (/Users/dlarimer/psitri-rust-api/rust/psitri)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 0.55s

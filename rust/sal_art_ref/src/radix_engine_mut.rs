@@ -59,6 +59,10 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::path::Path;
 
+// Additions for the public interface (rust/psitri); see the module's own text.
+mod handles;
+pub use handles::DetachedTransaction;
+
 /// `radix_tree::write_path_budget`: what one write may allocate besides its
 /// value. A bound, not an estimate (see the C++ for the arithmetic).
 pub const WRITE_PATH_BUDGET: u64 = 8 * 1024 * 1024;

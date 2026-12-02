@@ -30,6 +30,10 @@
 //                                               <dir>/expected.txt, close, rewrite the file
 //   psitri_interop_gen --bench-write <dir> <n>  time n inserts and n reads in a new store
 //   psitri_interop_gen --fresh-header           the non-zero bytes of a new `header` file
+//   psitri_interop_gen --delta-script <dir> <seed> <ops>
+//                                               replay <ops> operations on a delta_transaction
+//                                               in a new store <dir>/db and print every read
+//                                               (delta_script.hpp)
 //
 // After writing, the database is closed, reopened read-only with the C++ reader and
 // every root is scanned and compared with the model the expected file was written
@@ -48,6 +52,9 @@
 //
 // Build: see rust/interop/cpp/build.sh.
 #include <psitri/api.hpp>
+
+// --delta-script: the transaction layer replayed from a seed (its own file)
+#include "delta_script.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1243,6 +1250,8 @@ int main(int argc, char** argv)
          return continue_store(argv[2], std::stoull(argv[3]));
       if (argc == 4 && std::string(argv[1]) == "--bench-write")
          return bench_write(argv[2], std::stoull(argv[3]));
+      if (argc == 5 && std::string(argv[1]) == "--delta-script")
+         return delta_script::run(argv[2], std::stoull(argv[3]), std::stoull(argv[4]));
       if (argc != 4)
       {
          std::fprintf(stderr,

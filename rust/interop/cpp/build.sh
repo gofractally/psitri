@@ -28,6 +28,7 @@ fi
 mkdir -p "$out"
 CXX=${CXX:-c++}
 inc="-I$root/libraries/psitri_api/include -I$root/libraries/adb/include \
+ -I$root/libraries/art/include \
  -I$root/libraries/sal/include -I$root/libraries/sal_art_ref/include \
  -I$root/libraries/start_ref/include -I$UCC_INCLUDE -isystem /opt/homebrew/include"
 srcs="$here/psitri_interop_gen.cpp $root/libraries/sal/src/block_allocator.cpp \
@@ -40,7 +41,7 @@ build() {  # name, flags
    for s in $srcs; do
       o="$out/$name.$(basename "$s" .cpp).o"
       objs="$objs $o"
-      if [ ! -f "$o" ] || [ "$s" -nt "$o" ]; then
+      if [ ! -f "$o" ] || [ "$s" -nt "$o" ] || { [ "$s" = "$here/psitri_interop_gen.cpp" ] && [ "$here/delta_script.hpp" -nt "$o" ]; }; then
          # shellcheck disable=SC2086
          $CXX -std=gnu++23 -DXXH_INLINE_ALL "$@" $inc -c "$s" -o "$o" &
       fi

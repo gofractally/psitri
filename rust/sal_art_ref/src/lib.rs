@@ -72,9 +72,10 @@ pub mod radix_type_ids;
 pub mod smart_address;
 pub mod versioned;
 
-pub use radix_engine::{Cursor, Database, ReadSession, Tree, TreeStats, Value};
+pub use radix_engine::{value_slice, Cursor, Database, ReadSession, Tree, TreeStats, Value, READ_ALL};
 pub use radix_engine_mut::{
-    default_config, Snapshot, SubtreeWriter, Transaction, WriteSession, ABOVE_EVERY_KEY,
+    default_config, DetachedTransaction, Snapshot, SubtreeWriter, Transaction, WriteSession,
+    ABOVE_EVERY_KEY,
 };
 pub use sal::{OpenMode, RuntimeConfig, SyncType};
 pub use radix_type_ids::RadixKind;

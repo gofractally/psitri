@@ -1,0 +1,11 @@
+[package]
+name = "psitri"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "psitri's public interface (libraries/psitri_api): the engine contract, the Large Engine behind it, and the transactions that keep their changes aside"
+
+[dependencies]
+adb = { path = "../adb" }
+sal = { path = "../sal" }
+sal_art_ref = { path = "../sal_art_ref" }

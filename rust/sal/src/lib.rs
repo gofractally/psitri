@@ -87,7 +87,7 @@ pub use compactor::{BackgroundThreads, CompactStats};
 pub use config::{RuntimeConfig, SyncType};
 pub use config::{CACHELINE_SIZE, SEGMENT_SIZE};
 pub use control_block::{ControlBlock, ControlBlockData};
-pub use error::{Error, Result};
+pub use error::{Error, Result, StorageBound, StorageFull};
 pub use location::Location;
 pub use numbers::{PtrAddress, NULL_PTR_ADDRESS};
 pub use recovery::{RecoveryHooks, RecoveryStats};
@@ -100,5 +100,6 @@ const _: fn() = || {
     fn send<T: Send>() {}
     send_and_sync::<Allocator>();
     send::<AllocatorSession<'static>>();
+    send::<RootWriter<'static>>();
     send_and_sync::<Reader<'static>>();
 };

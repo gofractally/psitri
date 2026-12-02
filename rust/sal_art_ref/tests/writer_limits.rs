@@ -165,11 +165,16 @@ fn a_full_store_refuses_writes_and_nothing_else() {
                     written += v.len() as u64;
                     m.insert(k, Val::Bytes(v));
                 }
-                Err(Error::StorageFull { what }) => {
+                Err(Error::StorageFull(full)) => {
                     if small {
                         break;
                     }
-                    refused_at = what;
+                    // the C++ fields: the configured size is the bound in force
+                    assert_eq!(full.which, sal::StorageBound::ConfiguredSize);
+                    assert_eq!(full.limit_bytes, 8 * SEGMENT as u64);
+                    assert!(full.size_bytes <= full.limit_bytes, "{full:?}");
+                    assert_eq!(full.os_error, 0);
+                    refused_at = full.what;
                     small = true;
                 }
                 Err(other) => panic!("a full store answered with {other}"),

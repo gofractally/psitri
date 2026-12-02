@@ -51,6 +51,10 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+// Byte-range reads, an addition for the public interface (rust/psitri).
+mod value_range;
+pub use value_range::{value_slice, READ_ALL};
+
 /// A bound on the routers between a root and a page. Every router on the path of
 /// a divider consumes at least one of its bytes and a divider is at most one byte
 /// longer than a key, so a longer path is not a tree the engine built (and a cycle

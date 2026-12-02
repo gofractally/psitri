@@ -1,0 +1,7 @@
+write   psitri::big::Transaction     1589.1 ns/key
+scan    psitri::big::Cursor             71.7 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            81.4 ns/key  (1000000 keys)
+get     psitri::big::Tree              959.7 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             32.9 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree             1189.5 ns/key  (1000000 found)
+rust write: 1000000 inserts in 2.663 s (375495/s), 1000000 gets in 0.410 s (2437421/s), found 1000000

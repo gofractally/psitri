@@ -1,10 +1,12 @@
 # The Rust port of psitri. The crates mirror the C++ libraries under ../libraries:
 #   sal          the allocator's mapped files (libraries/sal)
 #   sal_art_ref  the Large Engine, psitri::big_engine (libraries/sal_art_ref)
+#   adb          the engine concepts as traits (libraries/adb)
+#   psitri       the public interface and the transaction types (libraries/psitri_api)
 # See ../docs/rust_port_plan.md and ../docs/rust_port_review_notes.md.
 [workspace]
 resolver = "2"
-members = ["sal", "sal_art_ref"]
+members = ["sal", "sal_art_ref", "adb", "psitri"]
 
 [workspace.package]
 edition = "2021"

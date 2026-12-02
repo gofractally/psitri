@@ -36,6 +36,15 @@
 //   psitri_interop_gen --recover <db> <expected> <auto|app_crash|power_loss|full_verify>
 //                                <fsync|none>   open read-write with that recovery, check the
 //                                               content, close cleanly
+//   psitri_interop_gen --usage <db> <ro|rw> <max_database_size> <min_free_disk_space>
+//                                               open and print database::usage()
+//   psitri_interop_gen --fill <dir> <max_database_size> <min_free_disk_space> <value size>
+//                                               write a new store <dir>/db until a write is
+//                                               refused; print the storage_full fields
+//   psitri_interop_gen --delta-script <dir> <seed> <ops>
+//                                               replay <ops> operations on a delta_transaction
+//                                               in a new store <dir>/db and print every read
+//                                               (delta_script.hpp)
 //
 // After writing, the database is closed, reopened read-only with the C++ reader and
 // every root is scanned and compared with the model the expected file was written
@@ -57,6 +66,8 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+// --delta-script: the transaction layer replayed from a seed (its own file)
+#include "delta_script.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1305,6 +1316,98 @@ namespace
       return 0;
    }
 
+   // ── limits (rust/psitri/tests/limits.rs) ───────────────────────────────────────
+   //
+   // What psitri::storage_full and database::usage() say, for the Rust port's public
+   // interface to be held against: the same workload is run there on a store of its own,
+   // and each store is then read by the other side.
+   const char* bound_name(sal::storage_full::bound b)
+   {
+      return b == sal::storage_full::bound::disk_space ? "disk_space" : "configured_size";
+   }
+   void print_usage(const sal::storage_usage& u)
+   {
+      std::printf(
+          "usage size_bytes %llu limit_bytes %llu max_database_size %llu min_free_disk_space %llu "
+          "disk_free_bytes %llu disk_free_known %d bound %s cannot_grow %d "
+          "last_reservation_error %d blocks_reserved %d available_segments %lld "
+          "promised_segments %lld ordinary_segments_left %llu reserve_segments %u "
+          "growable_segments %llu address_space_bytes %llu segment_bytes %llu store_bytes %llu\n",
+          (unsigned long long)u.size_bytes, (unsigned long long)u.limit_bytes,
+          (unsigned long long)u.max_database_size, (unsigned long long)u.min_free_disk_space,
+          (unsigned long long)u.disk_free_bytes, int(u.disk_free_known), bound_name(u.bound),
+          int(u.cannot_grow), u.last_reservation_error, int(u.blocks_reserved),
+          (long long)u.available_segments, (long long)u.promised_segments,
+          (unsigned long long)u.ordinary_segments_left, unsigned(u.reserve_segments),
+          (unsigned long long)u.growable_segments, (unsigned long long)u.address_space_bytes,
+          (unsigned long long)u.segment_bytes, (unsigned long long)u.store_bytes);
+   }
+   // The value of the n-th key of the fill workload (the Rust test builds the same).
+   std::string fill_value(uint32_t n, size_t size)
+   {
+      std::string v(size, '\0');
+      for (size_t i = 0; i < size; ++i)
+         v[i] = char(uint8_t(n * 31u + uint32_t(i) * 7u));
+      return v;
+   }
+   // --usage <db> <ro|rw> <max_database_size> <min_free_disk_space>: open (read-only, or
+   // read-write with these limits) and print usage().
+   int usage_of(const fs::path& dir, const std::string& how, int64_t max_size, int64_t min_free)
+   {
+      engine::config cfg;
+      cfg.max_database_size   = max_size;
+      cfg.min_free_disk_space = min_free;
+      auto db = database::open(
+          dir, how == "ro" ? psitri::open_mode::read_only : psitri::open_mode::open_existing, cfg);
+      print_usage(db->usage());
+      return 0;
+   }
+   // --fill <dir> <max_database_size> <min_free_disk_space> <value size>: a new store
+   // <dir>/db with these limits; keys 0, 1, 2, ... (4 bytes big-endian) with values of
+   // that size are written to root 0, a commit after every fourth, until a write is
+   // refused. Prints the refusal's fields, how many values were written, and usage();
+   // what was written is committed and the store closed.
+   int fill_until_full(const fs::path& dir, int64_t max_size, int64_t min_free, size_t value_size)
+   {
+      fs::remove_all(dir / "db");
+      fs::create_directories(dir);
+      engine::config cfg;
+      cfg.max_database_size   = max_size;
+      cfg.min_free_disk_space = min_free;
+      auto     db      = database::open(dir / "db", psitri::open_mode::create_only, cfg);
+      auto     ws      = db->start_write_session();
+      uint32_t written = 0;
+      bool     full    = false;
+      while (!full)
+      {
+         auto tx = ws->start_transaction(0);
+         for (int i = 0; i < 4 && !full; ++i)
+         {
+            try
+            {
+               char key[4] = {char(written >> 24), char(written >> 16), char(written >> 8),
+                              char(written)};
+               tx.upsert(std::string_view(key, 4), fill_value(written, value_size));
+               ++written;
+            }
+            catch (const psitri::storage_full& e)
+            {
+               full = true;
+               std::printf("full which %s limit_bytes %llu size_bytes %llu disk_free_bytes %llu "
+                           "disk_margin_bytes %llu os_error %d written %u\n",
+                           bound_name(e.which), (unsigned long long)e.limit_bytes,
+                           (unsigned long long)e.size_bytes, (unsigned long long)e.disk_free_bytes,
+                           (unsigned long long)e.disk_margin_bytes, e.os_error, written);
+            }
+            if (written > 100000)
+               throw std::runtime_error("the store never filled");
+         }
+         tx.commit();
+      }
+      print_usage(db->usage());
+      return 0;
+   }
+
    // What `new (zeroed memory) allocator_state()` leaves that is not zero: the initial
    // content of a `header` file, as runs of "<offset> <hex bytes>". The Rust allocator
    // builds the same bytes when it creates a store (rust/sal/src/mapped_memory).
@@ -1399,6 +1502,13 @@ int main(int argc, char** argv)
          return crash_writer(argv[2], std::stoull(argv[3]), argv[4], std::stoull(argv[5]));
       if (argc == 6 && std::string(argv[1]) == "--recover")
          return recover_foreign(argv[2], argv[3], argv[4], argv[5]);
+      if (argc == 6 && std::string(argv[1]) == "--usage")
+         return usage_of(argv[2], argv[3], std::stoll(argv[4]), std::stoll(argv[5]));
+      if (argc == 6 && std::string(argv[1]) == "--fill")
+         return fill_until_full(argv[2], std::stoll(argv[3]), std::stoll(argv[4]),
+                                std::stoull(argv[5]));
+      if (argc == 5 && std::string(argv[1]) == "--delta-script")
+         return delta_script::run(argv[2], std::stoull(argv[3]), std::stoull(argv[4]));
       if (argc != 4)
       {
          std::fprintf(stderr,

@@ -61,6 +61,10 @@ use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 
+// Additions for the public interface (rust/psitri); see the module's own text.
+mod handles;
+pub use handles::DetachedTransaction;
+
 /// `radix_tree::write_path_budget`: what one write may allocate besides its
 /// value. A bound, not an estimate (see the C++ for the arithmetic).
 pub const WRITE_PATH_BUDGET: u64 = 8 * 1024 * 1024;
@@ -465,8 +469,12 @@ impl<'db> WriteSession<'db> {
     }
 
     /// C++ `start_transaction(root)`: a transaction on root `index`, working on
-    /// the tree as committed. A root has one transaction at a time: a second
-    /// one, from this session or another, is refused (the C++ waits).
+    /// the tree as committed. A root has one transaction at a time: while
+    /// another session's transaction is the root's writer this **waits**, as the
+    /// C++ does, and starts from what that one published. It is refused
+    /// instead ([`Error::InvalidArgument`]) when the root's writer was started
+    /// by the calling thread (through another session): that wait would never
+    /// end. See [`sal::AllocatorSession::start_transaction`].
     pub fn start_transaction(&mut self, index: u32) -> Result<Transaction<'_, 'db>> {
         self.ses.refresh_read_lock();
         let (root, writer) = self.ses.start_transaction(index)?;
@@ -478,6 +486,22 @@ impl<'db> WriteSession<'db> {
             failed_inside: false,
             done: false,
         })
+    }
+    /// [`WriteSession::start_transaction`] without the wait: `Ok(None)` when
+    /// another thread's transaction is the root's writer.
+    pub fn try_start_transaction(&mut self, index: u32) -> Result<Option<Transaction<'_, 'db>>> {
+        self.ses.refresh_read_lock();
+        let Some((root, writer)) = self.ses.try_start_transaction(index)? else {
+            return Ok(None);
+        };
+        Ok(Some(Transaction {
+            ws: self,
+            index,
+            root,
+            writer: Some(writer),
+            failed_inside: false,
+            done: false,
+        }))
     }
 
     /// C++ `get_root(index)`: the committed tree of root `index`, held: it reads
@@ -666,7 +690,8 @@ impl<'s, 'db> Transaction<'s, 'db> {
             attach
         })
     }
-    /// C++ `remove(key)`: removes `key`. `Ok(true)` if it was there.
+    /// C++ `remove(key)`: removes `key`. `Ok(true)` if it was there. A key
+    /// over 1,024 bytes is an ordinary miss, as a read of one is.
     pub fn remove(&mut self, key: &[u8]) -> Result<bool> {
         let mut removed = false;
         self.mutate_root(|w, pre| {
@@ -2260,12 +2285,9 @@ impl<'a, 'db> Writer<'a, 'db> {
     /// its divider; the leftmost page stays, empty, while other pages remain.
     fn remove_step(&mut self, root: PtrAddress, key: &[u8]) -> Result<(PtrAddress, bool)> {
         self.descending = false;
-        if key.len() > MAX_KEY_LEN {
-            return Err(Error::InvalidArgument(format!(
-                "key exceeds max_key_len ({MAX_KEY_LEN} bytes)"
-            )));
-        }
-        if root.is_null() {
+        // "reading or removing such a key is an ordinary miss"
+        // (docs/api/reference.md): no key over the limit is ever stored
+        if key.len() > MAX_KEY_LEN || root.is_null() {
             return Ok((root, false));
         }
         // a remove may use the part of the reserve kept for removes

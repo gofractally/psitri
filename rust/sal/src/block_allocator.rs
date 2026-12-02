@@ -10,7 +10,7 @@
 use crate::error::{Error, Result};
 use crate::mapping::{flock_exclusive, fsync_file, MemRegion};
 use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::Ordering::{Acquire, Release};
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,10 @@ pub(crate) struct BlockAllocator {
     /// Bytes of the file that are mapped. Grows while other threads read (they load
     /// it to bound what they touch); shrinks only under `&mut self`.
     file_size: AtomicUsize,
+    /// `_reservation_unsupported`: a reservation was answered "not supported".
+    reservation_unsupported: core::sync::atomic::AtomicBool,
+    /// errno of the last growth the filesystem refused for lack of room.
+    last_refusal: core::sync::atomic::AtomicI32,
 }
 // SAFETY: the raw pointer is the start of a mapping this value owns; see MemRegion
 // for what governs access through it. `grow` takes `&self` and must be serialized
@@ -91,6 +95,8 @@ impl BlockAllocator {
             reserved: want,
             block_size,
             file_size: AtomicUsize::new(0),
+            reservation_unsupported: core::sync::atomic::AtomicBool::new(false),
+            last_refusal: core::sync::atomic::AtomicI32::new(0),
         };
         if file_size > this.reserved {
             return Err(Error::corrupt(format!(
@@ -166,6 +172,8 @@ impl BlockAllocator {
         if let Err(e) = self.extend_file(old, new_size) {
             let _ = self.file.set_len(old as u64);
             return if is_full_errno(&e) {
+                self.last_refusal
+                    .store(e.raw_os_error().unwrap_or(0), Relaxed);
                 Ok(false)
             } else {
                 Err(Error::io(&self.path, e))
@@ -174,6 +182,16 @@ impl BlockAllocator {
         self.map_range(old, new_size - old)?;
         self.file_size.store(new_size, Release);
         Ok(true)
+    }
+
+    /// C++ `reserves_blocks()`: false once a reservation was answered "not
+    /// supported": growth then only extends the file.
+    pub(crate) fn reserves_blocks(&self) -> bool {
+        !self.reservation_unsupported.load(Relaxed)
+    }
+    /// errno of the last growth refused for lack of room (0: none).
+    pub(crate) fn last_refusal(&self) -> i32 {
+        self.last_refusal.load(Relaxed)
     }
 
     fn extend_file(&self, old: usize, new_size: usize) -> std::io::Result<()> {
@@ -198,6 +216,7 @@ impl BlockAllocator {
             ) {
                 return Err(e);
             }
+            self.reservation_unsupported.store(true, Relaxed);
         }
         #[cfg(target_os = "macos")]
         {
@@ -217,6 +236,7 @@ impl BlockAllocator {
                     return Err(e);
                 }
                 // not supported by this filesystem: the plain extension below
+                self.reservation_unsupported.store(true, Relaxed);
             }
         }
         let _ = old;

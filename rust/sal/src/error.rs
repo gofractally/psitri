@@ -36,7 +36,9 @@ pub enum Error {
     /// (`max_database_size`, the disk, or the control-block files). It is returned
     /// before the write has changed anything: the tree is as it was, reads go on,
     /// and removes may still succeed (they may use the reserve).
-    StorageFull { what: String },
+    /// C++ `sal::storage_full`: the store has no room for a write. Returned
+    /// before the write has changed anything.
+    StorageFull(Box<StorageFull>),
     /// `sal::recovery_error`: recovery found that the store cannot be trusted (a
     /// reference reachable from a root has no object behind it, or a reachable
     /// object does not match its checksum). Nothing was freed or reclaimed.
@@ -48,7 +50,58 @@ pub enum Error {
     InvalidArgument(String),
 }
 
+/// C++ `storage_full::bound`: which limit refused a write, or is the one in
+/// force ([`crate::StorageUsage::bound`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum StorageBound {
+    /// The store reached the size its configuration allows
+    /// (`max_database_size`).
+    #[default]
+    ConfiguredSize,
+    /// The filesystem cannot give the store another segment: free space less
+    /// the configured margin (`min_free_disk_space`) is below one segment, or
+    /// the operating system refused to reserve the blocks (`os_error`).
+    DiskSpace,
+}
+
+/// C++ `sal::storage_full` (`psitri::storage_full`): the fields of a refused
+/// write, with the C++ names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageFull {
+    /// The message.
+    pub what: String,
+    /// Which limit refused the write.
+    pub which: StorageBound,
+    /// The size the store may not exceed just now (0: not known).
+    pub limit_bytes: u64,
+    /// The store's size when the write was refused (0: not known).
+    pub size_bytes: u64,
+    /// Free space the filesystem reported.
+    pub disk_free_bytes: u64,
+    /// The margin kept free (`min_free_disk_space`).
+    pub disk_margin_bytes: u64,
+    /// errno of a refused block reservation, else 0.
+    pub os_error: i32,
+}
+
 impl Error {
+    /// The fields of a `storage_full` (C++ `catch (const storage_full& e)`);
+    /// `None` for every other error.
+    pub fn storage_full(&self) -> Option<&StorageFull> {
+        match self {
+            Error::StorageFull(full) => Some(full),
+            _ => None,
+        }
+    }
+    /// A `storage_full` of which only the message is known (a file of control
+    /// blocks that cannot grow): the numbers are 0, "not known", as in C++.
+    pub(crate) fn full(what: impl Into<String>) -> Self {
+        Error::StorageFull(Box::new(StorageFull {
+            what: what.into(),
+            which: StorageBound::DiskSpace,
+            ..StorageFull::default()
+        }))
+    }
     pub fn corrupt(what: impl Into<String>) -> Self {
         Error::Corrupt(what.into())
     }
@@ -88,7 +141,7 @@ impl fmt::Display for Error {
             Error::InvalidType { stored } => {
                 write!(f, "sal_art_ref: value is type {stored}, read as type 0")
             }
-            Error::StorageFull { what } => write!(f, "sal: store full: {what}"),
+            Error::StorageFull(full) => write!(f, "sal: store full: {}", full.what),
             Error::Recovery(what) => write!(f, "sal: recovery: {what}"),
             Error::ReferenceLimit => {
                 write!(f, "sal: an object cannot have more than 262,080 references")

@@ -131,9 +131,10 @@ impl ZoneFiles {
             this.h32(H_ALLOCATED_ZONES).store(in_files, Relaxed);
         }
         if !this.ensure_capacity(this.allocated_zones().max(1))? && this.allocated_zones() == 0 {
-            return Err(Error::StorageFull {
-                what: format!("no room for the first zone of {}", dir.display()),
-            });
+            return Err(Error::full(format!(
+                "no room for the first zone of {}",
+                dir.display()
+            )));
         }
         Ok(this)
     }
@@ -346,9 +347,9 @@ impl ZoneFiles {
                 break;
             }
         }
-        Err(Error::StorageFull {
-            what: "every slot is in use and the files cannot grow".into(),
-        })
+        Err(Error::full(
+            "every control block is in use and their files cannot grow",
+        ))
     }
 
     /// `free`: gives `address` back. An address that is already free is a damaged

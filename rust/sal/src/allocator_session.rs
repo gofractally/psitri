@@ -53,7 +53,8 @@
 
 use crate::alloc_header::{AllocHeader, HeaderType, SyncRootInfo};
 use crate::allocator::{
-    destroy_context, now_msec, now_usec, Allocator, Object, Reader, COMPACTOR_RESERVE_SEGMENTS,
+    destroy_context, now_msec, now_usec, Allocator, Object, Reader, RootWriteAttempt,
+    COMPACTOR_RESERVE_SEGMENTS,
     METADATA_SLOTS_PER_WRITE, RESERVE_SEGMENTS, ROOT_COUNT,
 };
 use crate::config::{SyncType, CACHELINE_SIZE, SEGMENT_SIZE};
@@ -66,7 +67,6 @@ use crate::numbers::{PtrAddress, TreeId, NULL_PTR_ADDRESS};
 use core::cell::Cell;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::{Relaxed, Release};
-use std::sync::MutexGuard;
 
 const SEG: u32 = SEGMENT_SIZE as u32;
 const GRAIN: u32 = CACHELINE_SIZE;
@@ -94,15 +94,36 @@ fn ref_error(address: PtrAddress, e: RefError) -> Error {
 /// The one writer of a root between `start_transaction` and its commit or abort:
 /// the holder of `allocator::_write_mutex[root]`. Dropping it is
 /// `transaction_abort` (the mutex is released; nothing else was changed).
+///
+/// It is not a lock guard: it may be kept in a structure that moves to another
+/// thread and be committed or dropped there. The lock remembers the thread
+/// that *started* the transaction (see [`AllocatorSession::start_transaction`]).
 pub struct RootWriter<'a> {
     ro: u32,
-    _guard: MutexGuard<'a, ()>,
+    sega: &'a Allocator,
 }
 impl RootWriter<'_> {
     /// The root this writer may commit.
     pub fn root_index(&self) -> u32 {
         self.ro
     }
+}
+impl Drop for RootWriter<'_> {
+    fn drop(&mut self) {
+        self.sega.root_write_lock(self.ro).unlock();
+    }
+}
+impl std::fmt::Debug for RootWriter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RootWriter({})", self.ro)
+    }
+}
+
+fn root_held_by_caller(ro: u32) -> Error {
+    Error::InvalidArgument(format!(
+        "root {ro} is being written by a transaction this thread started: a second writer \
+         waits for the first, and this thread would wait for itself"
+    ))
 }
 
 /// `sal::allocator_session`.
@@ -322,12 +343,10 @@ impl<'a> AllocatorSession<'a> {
             && !self.sega.control_blocks().try_add_zone()?
             && self.sega.control_blocks().free_slots() < METADATA_SLOTS_PER_WRITE
         {
-            return Err(Error::StorageFull {
-                what: format!(
-                    "fewer than {METADATA_SLOTS_PER_WRITE} control blocks are free and their \
-                     files cannot grow"
-                ),
-            });
+            return Err(Error::full(format!(
+                "fewer than {METADATA_SLOTS_PER_WRITE} control blocks are free and their files \
+                 cannot grow"
+            )));
         }
         let want = Self::segments_for(bytes);
         let freeing = self.reserve_ok != 0;
@@ -346,18 +365,12 @@ impl<'a> AllocatorSession<'a> {
         if self.seg_promises >= want && (!self.next_of_reserve || freeing) {
             return Ok(());
         }
-        let usage = self.sega.storage();
-        let have = usage.free_segments + self.seg_promises + usage.growable_segments;
-        let refuse = |role: &str| Error::StorageFull {
-            what: format!(
-                "{} cannot give {role} the {want} segment(s) it may need: the segment file is \
-                 {} MiB of at most {} MiB, {} segment(s) are free and {} can be added",
-                self.sega.dir().display(),
-                usage.size_bytes >> 20,
-                usage.configured_bytes >> 20,
-                usage.free_segments,
-                usage.growable_segments
-            ),
+        let (free, room) = self.sega.segments_free_and_room();
+        let have = free + self.seg_promises + room;
+        // throw_storage_full
+        let refuse = |role: &str| {
+            self.sega
+                .storage_full(&format!("{role} the {want} segment(s) it may need"))
         };
         if self.alloc_seg.is_some() && self.current_allocation_capacity() as u64 >= bytes {
             if !self.segment_of_reserve || freeing {
@@ -390,12 +403,7 @@ impl<'a> AllocatorSession<'a> {
     /// other session takes them.
     fn make_segments_exist(&mut self, want: u64) -> Result<()> {
         if !self.sega.claim_segments(self.seg_promises, want)? {
-            return Err(Error::StorageFull {
-                what: format!(
-                    "the filesystem refused to grow the segment file of {}",
-                    self.sega.dir().display()
-                ),
-            });
+            return Err(self.sega.storage_full("a write the segments it announced"));
         }
         self.seg_promises = self.seg_promises.max(want);
         Ok(())
@@ -414,12 +422,7 @@ impl<'a> AllocatorSession<'a> {
             None => self
                 .sega
                 .grow_and_take_segment()?
-                .ok_or_else(|| Error::StorageFull {
-                    what: format!(
-                        "{} has no free segment and cannot grow",
-                        self.sega.dir().display()
-                    ),
-                })?,
+                .ok_or_else(|| self.sega.storage_full("a session a segment"))?,
         };
         let s = self.sega.segment(seg);
         s.set_session_id(self.session_num);
@@ -780,11 +783,31 @@ impl<'a> AllocatorSession<'a> {
     /// (its `_write_mutex`) and takes the root as [`AllocatorSession::get_root`]
     /// does. Refuses when the allocator has seen corruption (`check_corruption`).
     ///
-    /// The C++ waits for the root's writer to finish. This does not wait: a root
-    /// that has a writer is refused with [`Error::InvalidArgument`], so that a
-    /// thread that starts a second transaction on a root it is already writing
-    /// gets an error instead of waiting for itself.
+    /// As in C++, this **waits** while another transaction is the root's writer,
+    /// and starts from what that one published. One case is refused instead
+    /// ([`Error::InvalidArgument`]): the root's writer was started by the
+    /// calling thread, which would be waiting for itself (in C++: locking a
+    /// `std::mutex` twice). The rule is by the thread that *started* the
+    /// transaction: a transaction handed to another thread while its starter
+    /// asks for the root again is not seen as "another thread's".
     pub fn start_transaction(&self, ro: u32) -> Result<(PtrAddress, RootWriter<'a>)> {
+        self.check_root_writable(ro)?;
+        match self.sega.root_write_lock(ro).lock() {
+            RootWriteAttempt::Taken => self.root_for_writer(ro),
+            _ => Err(root_held_by_caller(ro)),
+        }
+    }
+    /// [`AllocatorSession::start_transaction`] without the wait: `Ok(None)`
+    /// when another thread's transaction is the root's writer.
+    pub fn try_start_transaction(&self, ro: u32) -> Result<Option<(PtrAddress, RootWriter<'a>)>> {
+        self.check_root_writable(ro)?;
+        match self.sega.root_write_lock(ro).try_lock() {
+            RootWriteAttempt::Taken => self.root_for_writer(ro).map(Some),
+            RootWriteAttempt::Busy => Ok(None),
+            RootWriteAttempt::HeldByCaller => Err(root_held_by_caller(ro)),
+        }
+    }
+    fn check_root_writable(&self, ro: u32) -> Result<()> {
         if ro >= ROOT_COUNT {
             return Err(Error::InvalidArgument(format!(
                 "root index {ro} out of range"
@@ -795,18 +818,14 @@ impl<'a> AllocatorSession<'a> {
                 "database corruption detected, writes halted",
             ));
         }
+        Ok(())
+    }
+    /// The root, for the thread that has just taken the root's write lock.
+    fn root_for_writer(&self, ro: u32) -> Result<(PtrAddress, RootWriter<'a>)> {
         let sega: &'a Allocator = self.sega;
-        let guard = match sega.root_write_lock(ro).try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(Error::InvalidArgument(format!(
-                    "root {ro} is being written by another transaction"
-                )))
-            }
-        };
+        let writer = RootWriter { ro, sega }; // unlocks if the read fails
         let root = self.get_root(ro)?;
-        Ok((root, RootWriter { ro, _guard: guard }))
+        Ok((root, writer))
     }
 
     /// `transaction_commit(ro, desired, st)`: publishes `desired` (whose reference

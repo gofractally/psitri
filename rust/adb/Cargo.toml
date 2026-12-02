@@ -1,0 +1,8 @@
+[package]
+name = "adb"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "psitri's abstract database concepts (libraries/adb): the engine shape as traits with associated types"
+
+[dependencies]

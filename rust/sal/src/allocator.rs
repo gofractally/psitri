@@ -42,7 +42,7 @@ use crate::block_allocator::BlockAllocator;
 use crate::config::{RuntimeConfig, SyncType, GB, MAX_DATABASE_SIZE, MB, SEGMENT_SIZE};
 use crate::control_block::ControlBlockData;
 use crate::control_block_alloc::ControlBlockAlloc;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, StorageBound};
 use crate::implicit_ref_pool::ImplicitRefPool;
 use crate::mapped_memory::allocator_state as state;
 use crate::mapped_memory::read_lock_queue::ReadLockQueue;
@@ -237,6 +237,10 @@ struct ReadWrite {
     sessions: AtomicU32,
     /// Held while a segment is compacted (one compaction at a time).
     compaction: Mutex<()>,
+    /// `_grow_refused`: the filesystem refused the last attempt to add a segment.
+    grow_refused: AtomicBool,
+    /// `_last_reservation_error`: its errno.
+    last_reservation_error: core::sync::atomic::AtomicI32,
     closed: bool,
 }
 
@@ -296,7 +300,7 @@ pub struct Allocator {
     /// the old root, and the reader retains a freed object.
     root_object_mutex: Box<[RwLock<()>]>,
     /// `_write_mutex`: held by the one transaction that may write a root.
-    write_mutex: Box<[Mutex<()>]>,
+    write_mutex: Box<[RootWriteLock]>,
     files: Files,
 }
 
@@ -376,18 +380,78 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// `storage_usage`, as far as this port works it out.
-#[derive(Clone, Copy, Debug)]
+/// C++ `sal::storage_usage`: where a store stands against its limits
+/// ([`Allocator::storage`], the Large Engine's `database::usage()`). The fields
+/// have the C++ names and meanings; what this port has no counterpart for is
+/// said at the field.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct StorageUsage {
-    /// Bytes of the segment file.
+    /// Length of the segment file (`segs`) now: every segment the store has
+    /// taken from the filesystem, whatever it holds.
     pub size_bytes: u64,
-    /// `max_database_size`, bounded by the address space reserved at open.
-    pub configured_bytes: u64,
-    /// Segments that exist, are free, and are not promised to a session that
-    /// announced a write.
-    pub free_segments: u64,
-    /// Segments the file could still grow by, within the configured size and the disk.
+    /// The size the store may not exceed just now: the smaller of
+    /// `max_database_size` (bounded by the address space reserved at open) and
+    /// size + filesystem free space - `min_free_disk_space`.
+    pub limit_bytes: u64,
+    /// As configured.
+    pub max_database_size: u64,
+    /// As configured.
+    pub min_free_disk_space: u64,
+    /// Free space of the filesystem (`statvfs` `f_bavail`).
+    pub disk_free_bytes: u64,
+    /// False: the filesystem would not say; there is no disk bound then.
+    pub disk_free_known: bool,
+    /// Which of the two bounds is the smaller, so the one in force.
+    pub bound: StorageBound,
+    /// The last attempt to add a segment was refused by the filesystem
+    /// (cleared when one succeeds).
+    pub cannot_grow: bool,
+    /// errno of the last refused block reservation, 0 if none since the store
+    /// last grew.
+    pub last_reservation_error: i32,
+    /// False: this filesystem does not reserve blocks; growth only extends the
+    /// file.
+    pub blocks_reserved: bool,
+    /// Segments free with their storage, not promised to any session.
+    pub available_segments: i64,
+    /// Segments promised to sessions for writes they have announced.
+    pub promised_segments: i64,
+    /// How many more segments ordinary writes can still be given: available
+    /// plus what the store may still grow by, less `reserve_segments`.
+    pub ordinary_segments_left: u64,
+    /// The same in bytes.
+    pub ordinary_bytes_left: u64,
+    /// How much of the reserve exists as segments in the file now.
+    pub reserve_bytes_held: u64,
+    /// Bytes of all the store's files, by their lengths.
+    pub store_bytes: u64,
+    /// The same by the blocks the filesystem has allocated for them.
+    pub store_disk_bytes: u64,
+    /// Segments ordinary writes leave alone once the store cannot grow.
+    pub reserve_segments: u32,
+    /// Segments the limits would still let the store add
+    /// (`(limit_bytes - size_bytes) / segment_bytes`).
     pub growable_segments: u64,
+    /// The most the segment file can reach in this open.
+    pub address_space_bytes: u64,
+    /// The size of a segment.
+    pub segment_bytes: u64,
+    /// C++: writes that failed after they had begun. Always 0 here: the engine
+    /// marks the transaction (`must_abort`) and does not count.
+    pub refusals_inside_writes: u64,
+    /// C++: times the compactor found no segment it could be given. Always 0
+    /// here (not counted).
+    pub background_deferrals: u64,
+
+    // Not in the C++ struct:
+    /// `min(max_database_size, address_space_bytes)`: the configured bound.
+    pub configured_bytes: u64,
+    /// `available_segments`, as this port named it first.
+    pub free_segments: u64,
+    /// Segments the store may still grow by as admission counts them
+    /// (`_seg_room`): like `growable_segments`, but the reserve may use the
+    /// part of the disk margin that is as large as itself.
+    pub room_segments: u64,
     /// Control blocks in use.
     pub allocated_objects: u64,
 }
@@ -591,6 +655,8 @@ impl Allocator {
                 corruption_detected: AtomicBool::new(false),
                 sessions: AtomicU32::new(0),
                 compaction: Mutex::new(()),
+                grow_refused: AtomicBool::new(false),
+                last_reservation_error: core::sync::atomic::AtomicI32::new(0),
                 closed: false,
             })),
         };
@@ -883,35 +949,178 @@ impl Allocator {
         let _ = self.provider_process_recycled_segments(&mut p);
     }
 
-    /// Where the store stands against its limits (`evaluate_limits`).
-    pub fn storage(&self) -> StorageUsage {
-        let rw = self.rw();
-        let free_segments = self.free_segment_count();
-        let size = rw.segs.file_size() as u64;
-        let address_space = rw.segs.max_blocks() as u64 * SEGMENT_SIZE;
-        let configured = (rw.cfg.max_database_size.max(0) as u64).min(address_space);
-        let mut room = configured.saturating_sub(size) / SEGMENT_SIZE;
-        if let Some(disk_free) = disk_free_bytes(&self.dir) {
-            // provider_publish_room: all but the part of the margin the reserve may use
-            let reserve = RESERVE_SEGMENTS * SEGMENT_SIZE;
-            let min_free = rw.cfg.min_free_disk_space.max(0) as u64;
-            let keep = min_free.saturating_sub(reserve);
-            room = room.min(disk_free.saturating_sub(keep) / SEGMENT_SIZE);
-        }
-        StorageUsage {
+    /// `evaluate_limits`: the sizes and the two bounds, without the provider's
+    /// counts. Works on a store opened read-only too (nothing is free or
+    /// promised there, and the address space is the file).
+    fn evaluate_limits(&self) -> StorageUsage {
+        let (size, address_space, cfg, blocks_reserved) = match &self.files {
+            Files::ReadWrite(rw) => (
+                rw.segs.file_size() as u64,
+                rw.segs.max_blocks() as u64 * SEGMENT_SIZE,
+                rw.cfg,
+                rw.segs.reserves_blocks(),
+            ),
+            Files::ReadOnly { .. } => {
+                let size = self.segs_len.load(Acquire) as u64;
+                (size, size.max(SEGMENT_SIZE), self.config(), true)
+            }
+        };
+        let mut u = StorageUsage {
+            segment_bytes: SEGMENT_SIZE,
             size_bytes: size,
-            configured_bytes: configured,
-            free_segments,
-            growable_segments: room,
-            allocated_objects: self.ptrs.total_allocations(),
+            max_database_size: cfg.max_database_size.max(0) as u64,
+            min_free_disk_space: cfg.min_free_disk_space.max(0) as u64,
+            reserve_segments: RESERVE_SEGMENTS as u32,
+            blocks_reserved,
+            address_space_bytes: address_space,
+            ..StorageUsage::default()
+        };
+        let read_only = matches!(self.files, Files::ReadOnly { .. });
+        // the configured bound, itself bounded by the address space reserved at
+        // open (a store opened read-only reserved none: the configuration alone)
+        let configured = if read_only {
+            u.max_database_size
+        } else {
+            u.max_database_size.min(address_space)
+        };
+        u.configured_bytes = configured;
+        // the disk bound
+        let mut disk = u64::MAX;
+        if let Some(free) = disk_free_bytes(&self.dir) {
+            u.disk_free_bytes = free;
+            u.disk_free_known = true;
+            disk = size.saturating_add(free.saturating_sub(u.min_free_disk_space));
         }
+        u.limit_bytes = configured.min(disk);
+        u.bound = if disk < configured {
+            StorageBound::DiskSpace
+        } else {
+            StorageBound::ConfiguredSize
+        };
+        u.growable_segments = u.limit_bytes.saturating_sub(size) / SEGMENT_SIZE;
+        // provider_publish_room: all but the part of the margin the reserve may use
+        let mut room = configured.saturating_sub(size) / SEGMENT_SIZE;
+        if u.disk_free_known {
+            let reserve = RESERVE_SEGMENTS * SEGMENT_SIZE;
+            let keep = u.min_free_disk_space.saturating_sub(reserve);
+            room = room.min(u.disk_free_bytes.saturating_sub(keep) / SEGMENT_SIZE);
+        }
+        u.room_segments = if read_only { 0 } else { room };
+        u
+    }
+    /// What admission compares: segments free and not promised, and segments
+    /// the store may still grow by.
+    pub(crate) fn segments_free_and_room(&self) -> (u64, u64) {
+        (self.free_segment_count(), self.evaluate_limits().room_segments)
+    }
+
+    /// C++ `allocator::storage()`: where the store stands against its limits.
+    /// Any thread; also on a store opened read-only.
+    pub fn storage(&self) -> StorageUsage {
+        let mut u = self.evaluate_limits();
+        u.allocated_objects = self.ptrs.total_allocations();
+        if let Files::ReadWrite(rw) = &self.files {
+            let free = self.free_segment_count();
+            let promised = self.provider().promised;
+            u.free_segments = free;
+            u.available_segments = free as i64;
+            u.promised_segments = promised as i64;
+            // what claim_segments admits an ordinary write against
+            u.ordinary_segments_left = (free + u.room_segments).saturating_sub(RESERVE_SEGMENTS);
+            u.ordinary_bytes_left = u.ordinary_segments_left * SEGMENT_SIZE;
+            u.reserve_bytes_held = free.min(RESERVE_SEGMENTS) * SEGMENT_SIZE;
+            u.last_reservation_error = rw.last_reservation_error.load(Relaxed);
+            u.cannot_grow = rw.grow_refused.load(Relaxed);
+        }
+        // every file of the store (a dozen: one stat each)
+        fn add(dir: &Path, u: &mut StorageUsage) {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let Ok(md) = std::fs::metadata(entry.path()) else {
+                    continue;
+                };
+                if md.is_dir() {
+                    add(&entry.path(), u);
+                } else if md.is_file() {
+                    u.store_bytes += md.len();
+                    u.store_disk_bytes += md.blocks() * 512;
+                }
+            }
+        }
+        add(&self.dir, &mut u);
+        u
+    }
+    /// C++ `throw_storage_full(what_needed)`: the error of a write the store
+    /// cannot take, with the numbers it was refused by.
+    pub(crate) fn storage_full(&self, what_needed: &str) -> Error {
+        let u = self.evaluate_limits();
+        let err = match &self.files {
+            Files::ReadWrite(rw) => rw.last_reservation_error.load(Relaxed),
+            Files::ReadOnly { .. } => 0,
+        };
+        let mib = |b: u64| format!("{} MiB", b >> 20);
+        // A refused reservation is the disk's doing whatever the arithmetic says.
+        let which = if err != 0 {
+            StorageBound::DiskSpace
+        } else {
+            u.bound
+        };
+        let mut what = format!("{} cannot give {what_needed}: ", self.dir.display());
+        if which == StorageBound::ConfiguredSize {
+            if u.max_database_size <= u.address_space_bytes {
+                what += &format!(
+                    "the store is {} and its configured limit (max_database_size) is {}",
+                    mib(u.size_bytes),
+                    mib(u.max_database_size)
+                );
+            } else {
+                what += &format!(
+                    "the store is {} and the address space reserved for it when it was opened \
+                     is {} (max_database_size is {}: close and reopen the store to use it)",
+                    mib(u.size_bytes),
+                    mib(u.address_space_bytes),
+                    mib(u.max_database_size)
+                );
+            }
+        } else {
+            what += &format!(
+                "the filesystem has {} free and {} (min_free_disk_space) are kept free; the \
+                 store is {}",
+                mib(u.disk_free_bytes),
+                mib(u.min_free_disk_space),
+                mib(u.size_bytes)
+            );
+            if err != 0 {
+                what += &format!(
+                    "; reserving blocks for a segment failed: {}",
+                    std::io::Error::from_raw_os_error(err)
+                );
+            }
+        }
+        what += &format!(
+            "; {} segments are free, of which {RESERVE_SEGMENTS} are kept for removes and \
+             compaction",
+            self.free_segment_count()
+        );
+        Error::StorageFull(Box::new(crate::error::StorageFull {
+            what,
+            which,
+            limit_bytes: u.limit_bytes,
+            size_bytes: u.size_bytes,
+            disk_free_bytes: u.disk_free_bytes,
+            disk_margin_bytes: u.min_free_disk_space,
+            os_error: err,
+        }))
     }
 
     /// A segment for a session that holds no promise and found none free: one
     /// more block of the file, taken at once (so that no other session gets it
     /// in between). `None` when the store cannot grow.
     pub(crate) fn grow_and_take_segment(&self) -> Result<Option<u32>> {
-        if self.storage().growable_segments == 0 {
+        if self.evaluate_limits().room_segments == 0 {
             return Ok(None);
         }
         {
@@ -930,8 +1139,14 @@ impl Allocator {
         let rw = self.rw();
         let n = rw.segs.num_blocks();
         if !rw.segs.grow(n + 1)? {
+            // _grow_refused, _last_reservation_error
+            rw.grow_refused.store(true, Relaxed);
+            rw.last_reservation_error
+                .store(rw.segs.last_refusal(), Relaxed);
             return Ok(false);
         }
+        rw.grow_refused.store(false, Relaxed);
+        rw.last_reservation_error.store(0, Relaxed);
         // a block the file grew by: nothing in it, nobody's. Its footer and state
         // are written before the new size is published to readers.
         let s = Segment::new(self.segs, n);
@@ -959,7 +1174,7 @@ impl Allocator {
         if want <= held {
             return Ok(true);
         }
-        let mut room = self.storage().growable_segments;
+        let mut room = self.evaluate_limits().room_segments;
         let mut p = self.provider();
         self.provider_process_recycled_segments(&mut p)?;
         let others = p.promised.saturating_sub(held);
@@ -1095,8 +1310,18 @@ impl Allocator {
     pub(crate) fn root_lock(&self, ro: u32) -> &RwLock<()> {
         &self.root_object_mutex[ro as usize]
     }
+    /// Waits until root `ro` has no writer, or `timeout` has passed; true when
+    /// it has none now. For a caller that was told "busy" by
+    /// [`crate::AllocatorSession::try_start_transaction`] and wants to wait
+    /// without holding anything of its own meanwhile.
+    pub fn wait_root_writer(&self, ro: u32, timeout: std::time::Duration) -> bool {
+        match self.write_mutex.get(ro as usize) {
+            Some(lock) => lock.wait_free(timeout),
+            None => true,
+        }
+    }
     /// `_write_mutex[ro]`.
-    pub(crate) fn root_write_lock(&self, ro: u32) -> &Mutex<()> {
+    pub(crate) fn root_write_lock(&self, ro: u32) -> &RootWriteLock {
         &self.write_mutex[ro as usize]
     }
 
@@ -1366,8 +1591,85 @@ impl Drop for Allocator {
 fn root_locks() -> Box<[RwLock<()>]> {
     (0..ROOT_COUNT).map(|_| RwLock::new(())).collect()
 }
-fn write_locks() -> Box<[Mutex<()>]> {
-    (0..ROOT_COUNT).map(|_| Mutex::new(())).collect()
+fn write_locks() -> Box<[RootWriteLock]> {
+    (0..ROOT_COUNT).map(|_| RootWriteLock::default()).collect()
+}
+
+/// What an attempt to become a root's writer found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RootWriteAttempt {
+    Taken,
+    /// Another thread's transaction is the root's writer.
+    Busy,
+    /// A transaction started by the calling thread is the root's writer:
+    /// waiting for it would be waiting for oneself.
+    HeldByCaller,
+}
+
+/// `allocator::_write_mutex[root]`: one writer per root at a time.
+///
+/// The C++ is a `std::mutex`, locked in `start_transaction` and unlocked at
+/// commit or abort. Here it is a flag under a mutex with a condition variable,
+/// so that what holds it ([`crate::RootWriter`]) is not a guard of a lock (it
+/// can be kept in a structure that moves between threads), and so that the
+/// lock knows which thread took it: a thread that asks for a root it is
+/// already writing is told so instead of being left to wait for itself.
+#[derive(Default)]
+pub(crate) struct RootWriteLock {
+    holder: Mutex<Option<std::thread::ThreadId>>,
+    released: std::sync::Condvar,
+}
+impl RootWriteLock {
+    pub(crate) fn try_lock(&self) -> RootWriteAttempt {
+        let me = std::thread::current().id();
+        let mut holder = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        match *holder {
+            None => {
+                *holder = Some(me);
+                RootWriteAttempt::Taken
+            }
+            Some(other) if other == me => RootWriteAttempt::HeldByCaller,
+            Some(_) => RootWriteAttempt::Busy,
+        }
+    }
+    /// Waits for the root's writer to finish and takes its place. Does not
+    /// wait when the writer was started by this thread.
+    pub(crate) fn lock(&self) -> RootWriteAttempt {
+        let me = std::thread::current().id();
+        let mut holder = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match *holder {
+                None => {
+                    *holder = Some(me);
+                    return RootWriteAttempt::Taken;
+                }
+                Some(other) if other == me => return RootWriteAttempt::HeldByCaller,
+                Some(_) => {
+                    holder = self
+                        .released
+                        .wait(holder)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+    /// Waits until the root has no writer, or `timeout` has passed. True when
+    /// it has none now (it may have one again by the time the caller looks).
+    pub(crate) fn wait_free(&self, timeout: std::time::Duration) -> bool {
+        let holder = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        if holder.is_none() {
+            return true;
+        }
+        let (holder, _) = self
+            .released
+            .wait_timeout(holder, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        holder.is_none()
+    }
+    pub(crate) fn unlock(&self) {
+        *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.released.notify_all();
+    }
 }
 
 pub(crate) fn destroy_context<'a>(

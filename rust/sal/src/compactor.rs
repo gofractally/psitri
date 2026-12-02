@@ -167,7 +167,18 @@ fn compact_pass(
 ) -> Result<bool> {
     const N: usize = 16;
     let cfg = alloc.config_rw();
-    let threshold = cfg.compact_pinned_unused_threshold_mb as u64 * MB;
+    // The C++ applies the pinned threshold to segments it has `mlock`ed and the
+    // unpinned one to the rest, and pins nothing when the pinned cache is
+    // configured to 0 MiB (what the psibase node does). Nothing is pinned here,
+    // so the configuration decides for all segments: the pinned threshold when
+    // a pinned cache is configured (the C++ writers then allocate into pinned
+    // segments), the unpinned one when it is not.
+    let threshold = if cfg.max_pinned_cache_size_mb != 0 {
+        cfg.compact_pinned_unused_threshold_mb
+    } else {
+        cfg.compact_unpinned_unused_threshold_mb
+    } as u64
+        * MB;
     let total = alloc.segment_count() as u32;
     // the N youngest (by virtual age) of the segments that qualify
     let mut qualifying: Vec<(u32, u64)> = Vec::with_capacity(N + 1);
@@ -225,7 +236,7 @@ fn compact_deadest_segments(
         return Ok(());
     }
     // (asked last: it asks the filesystem how full it is; `_grow_refused` in C++)
-    if alloc.storage().growable_segments != 0 {
+    if alloc.segments_free_and_room().1 != 0 {
         return Ok(());
     }
     for (_, seg) in dead {

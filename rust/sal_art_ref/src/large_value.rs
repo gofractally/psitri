@@ -9,7 +9,7 @@
 use crate::key_val_node::KeyValNode;
 use crate::radix_type_ids;
 use core::mem::{offset_of, size_of};
-use sal::{pod, AllocHeader, Allocator, Error, PtrAddress, Result};
+use sal::{pod, AllocHeader, Error, PtrAddress, Reader, Result};
 
 /// `sal_art_ref::value_chunk`, the fixed part: `[ alloc_header | payload_size | data ]`.
 #[derive(Clone, Copy)]
@@ -41,7 +41,7 @@ fn bad(what: &'static str) -> Error {
 /// promise more bytes than its chunks could hold, checked before anything is
 /// allocated.
 pub fn read_chunked(
-    alloc: &Allocator,
+    alloc: Reader<'_>,
     head: &KeyValNode<'_>,
     head_addr: PtrAddress,
 ) -> Result<Vec<u8>> {

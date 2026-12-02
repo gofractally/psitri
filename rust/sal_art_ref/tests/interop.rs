@@ -1154,7 +1154,7 @@ fn a_damaged_store_gives_errors_not_panics() {
                 if cb.ref_count() == 0 || alloc.control_blocks().is_free(addr) {
                     return None;
                 }
-                let obj = alloc.resolve(addr).ok()?;
+                let obj = alloc.read_only_reader()?.resolve(addr).ok()?;
                 Some((cb.loc().absolute_address(), obj.size() as u64))
             })
             .collect()

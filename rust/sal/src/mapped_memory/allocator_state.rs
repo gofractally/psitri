@@ -184,6 +184,8 @@ pub const NATIVE_STATE_SIZE: usize = if LINE == 128 {
     size_of::<AllocatorState64>()
 };
 pub const OFFSET_SEGMENT_PROVIDER: usize = native!(segment_provider);
+/// `_compact_thread_state` (a `segment_thread_state`: running, pid, start, last alive).
+pub const OFFSET_COMPACT_THREAD_STATE: usize = native!(compact_thread_state);
 pub const OFFSET_CACHE_DIFFICULTY: usize = native!(cache_difficulty_state);
 pub const OFFSET_READ_LOCK_QUEUE: usize = native!(read_lock_queue);
 pub const OFFSET_SESSION_DATA: usize = native!(session_data);
@@ -280,6 +282,7 @@ pub mod segment_meta {
     pub const FREE: u32 = 1 << 4;
     pub const QUEUED: u32 = 1 << 5;
     const _: () = assert!(
-        SIZE * crate::config::MAX_SEGMENT_COUNT as usize == core::mem::size_of::<super::SegmentData>()
+        SIZE * crate::config::MAX_SEGMENT_COUNT as usize
+            == core::mem::size_of::<super::SegmentData>()
     );
 }

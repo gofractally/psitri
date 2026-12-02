@@ -1,0 +1,75 @@
+Rust port of psitri: readers beside a writer, the compactor, crash recovery. 2026-12-02 (second pass)
+======================================================================================================
+
+NOT release evidence. A dirty worktree (/Users/dlarimer/psitri-rust, branch rust-port at 22b25c44,
+everything of this pass uncommitted), one machine (Apple M5 Max, 18 cores, macOS 26.3.1 / Darwin
+25.3.0, arm64, 16 KiB pages), rustc/cargo 1.100.0 stable, and a machine that other work was using
+throughout (other agents' builds and test suites; the timings show it). The C++ judge and
+benchmark: rust/interop/cpp/build.sh from the same checkout (psitri_interop_gen: -O1 -g, assert()
+on; psitri_interop_gen_rel: -O3 -DNDEBUG), ucc headers from $HOME/gofractally/ucc.
+
+What is in this directory
+  cargo-test-after-A-B.txt   cd rust && cargo test, after steps A (readers) and B (compactor):
+                             exit 101. One failure: writer_limits::a_full_store_refuses_writes_and_
+                             nothing_else asserted that writes stay refused after removes "without a
+                             compactor"; with the compactor thread running they no longer do. The
+                             test was changed (compactor off for its exact sizes, then compact_now
+                             and a write that is admitted). Everything else passed, including
+                             writer_interop (20 passed, 665 s).
+  cargo-test.txt             cargo test -- --nocapture, after step C (recovery), before the three
+                             changes for speed and before a comment-only change: exit 0.
+                             sal 13, sal_art_ref 11, compaction 3, concurrent 3, crash 5 (+1 ignored:
+                             the child writer), interop 12, writer_interop 20 (903 s), writer_limits 2,
+                             writer_model 1, writer_smoke 3, doc tests 3.
+  cargo-test_final.txt       the same command on the final sources (see the last lines for the
+                             exit code and docs/rust_port_review_notes.md for what each test showed).
+                             exit 0. Run before `cargo fmt` and a change of one comment.
+  cargo-test_after-fmt_all-but-interop.txt
+                             PSITRI_STRESS_SECS=30 cargo test --lib --test concurrent --test crash
+                             --test compaction --test writer_smoke --test writer_limits --test
+                             writer_model -- --nocapture, on the sources as they are left: exit 0.
+                             (The machine was busy: the C++ --bench-write inside it took 31 s.)
+  cargo-clippy.txt           cargo clippy --all-targets: no warnings (again after cargo fmt).
+  concurrent_release_16-readers.txt
+                             PSITRI_STRESS_READERS=16 PSITRI_STRESS_SECS=60 PSITRI_STRESS_SEEDS=4,5
+                             cargo test --release --test concurrent -- --nocapture: 3 passed.
+                             (Run while cargo-test_final was running.)
+  crash_3x_seeds-4-5-6.txt   PSITRI_CRASH_ITERATIONS=3 PSITRI_CRASH_SEEDS=4,5,6 cargo test --test crash
+                             -- --nocapture: 5 passed, 117 kills (45 Rust->Rust, 27 Rust->C++, 27
+                             C++->Rust, 18 simulated power losses); 23 of the 117 stores had reused
+                             segments at the kill. (Run while cargo-test_final was running.)
+  bench/bench_write_run1.txt inserts and gets per second, three repetitions, each repetition:
+                             "before" (the sources without the three changes for speed, built from
+                             a copy in /tmp), "after" (the final sources), "cpp" (--bench-write of
+                             psitri_interop_gen_rel), for 1,000,000 and 5,000,000 inserts; and the
+                             bytes of the segment file each left. Workload: 8-byte keys in a random
+                             order, 24-byte values, a commit every 10,000, sync_mode none, one
+                             writer thread; the compactor thread runs in all three.
+  bench/sample_before_4M-inserts.txt, bench/sample_after_4M-inserts.txt
+                             /usr/bin/sample of bench_write (4,000,000 inserts), 4 s at 1 ms, before
+                             and after the three changes.
+
+Inserts per second (thousands), in the order run
+                          rep 1      rep 2      rep 3
+  1,000,000   before        422        758        771
+              after         644        962        947
+              C++         1,110      1,545      1,394
+  5,000,000   before        500        277        390
+              after         631        623        493
+              C++           930        911        313
+  Repetition 1 of the 1,000,000 runs and repetition 3 of the 5,000,000 runs were disturbed (every
+  program is slower in them, the C++ included). They are kept.
+  The three changes: no statvfs per write once the session holds its segment promise; the ageing
+  clock read once in 64 allocations; the compactor rebuilds a page once instead of twice.
+  What the "before" profile showed: 700 of 2,757 writer samples inside Transaction::upsert were
+  ensure_write_space -> storage -> statvfs.
+
+Segment file after 5,000,000 inserts (bytes; from the same runs)
+  before 436,207,616 / 402,653,184 / 402,653,184   after 402,653,184 / 436,207,616 / 369,098,752
+  C++ 570,425,344 / 570,425,344 / 503,316,480
+  (The previous pass, without a compactor: 9.2 GiB.) In the test profile (tests/compaction.rs):
+  Rust 384 MiB against C++ 640, 576 and 512 MiB in three runs of the suite, and 448 against
+  576 MiB in a fourth.
+
+Correctness beside the timing: every run reports "found n" of n; the same workload's store is
+verified by the C++ in tests/compaction.rs.

@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         order.swap(i as usize - 1, (r.next() % i) as usize);
     }
     let val = [b'v'; 24];
-    let mut db = Database::open(&dir, OpenMode::CreateNew)?;
+    let db = Database::open(&dir, OpenMode::CreateNew)?;
     let mut ws = db.start_write_session()?;
     let t0 = Instant::now();
     for batch in order.chunks(10_000) {

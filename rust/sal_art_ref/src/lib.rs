@@ -9,7 +9,7 @@
 //!
 //! ```no_run
 //! use sal_art_ref::{Database, OpenMode};
-//! let mut db = Database::open("accounts", OpenMode::CreateOrOpen)?;
+//! let db = Database::open("accounts", OpenMode::CreateOrOpen)?;
 //! let mut session = db.start_write_session()?;
 //! let mut tx = session.start_transaction(0)?;
 //! tx.upsert(b"account/alice", b"100")?;
@@ -21,18 +21,37 @@
 //! # Ok::<(), sal_art_ref::Error>(())
 //! ```
 //!
+//! A reader on another thread, beside the writer (and the compactor): it takes
+//! a snapshot of a root, which reads the same whatever is committed afterwards.
+//!
+//! ```no_run
+//! use sal_art_ref::{Database, OpenMode};
+//! let db = Database::open("accounts", OpenMode::OpenExisting)?;
+//! std::thread::scope(|scope| {
+//!     scope.spawn(|| -> sal_art_ref::Result<()> {
+//!         let mut session = db.start_read_session();
+//!         let snapshot = session.snapshot(0)?;
+//!         let tree = session.snapshot_tree(&snapshot)?;
+//!         let mut cursor = tree.cursor();
+//!         let mut more = cursor.lower_bound(b"account/")?;
+//!         while more {
+//!             println!("{:?} = {:?}", cursor.key(), cursor.value()?);
+//!             more = cursor.next()?;
+//!         }
+//!         session.release_snapshot(snapshot)
+//!     });
+//! });
+//! # Ok::<(), sal_art_ref::Error>(())
+//! ```
+//!
+//! A store that nothing writes, opened read-only:
+//!
 //! ```no_run
 //! use sal_art_ref::Database;
 //! let db = Database::open_read_only("accounts")?;
 //! let root = db.root(0)?;
 //! if let Some(value) = root.get(b"account/alice")? {
 //!     println!("{} bytes", value.len());
-//! }
-//! let mut cursor = root.cursor();
-//! let mut more = cursor.lower_bound(b"account/")?;
-//! while more {
-//!     println!("{:?} = {:?}", cursor.key(), cursor.value()?);
-//!     more = cursor.next()?;
 //! }
 //! # Ok::<(), sal_art_ref::Error>(())
 //! ```
@@ -46,14 +65,18 @@
 //! `remove_range_counted`, typed values, a nested tree built and attached,
 //! `commit`, `abort`, snapshots that stay as they were while the writer goes on.
 //!
-//! What is not: see `docs/rust_port_review_notes.md`. In short: one write session
-//! and no reader beside it, no recovery (a store that was not closed cleanly is
-//! refused), no compactor, no checksums, and none of the layouts that predate leaf
-//! pages.
+//! Beside the writer: readers on other threads ([`ReadSession`]), the compactor
+//! on a thread of its own, and at open the recovery of a store that was not
+//! closed cleanly ([`RecoveryMode`]).
+//!
+//! What is not: see `docs/rust_port_review_notes.md`. In short: sub-transactions,
+//! editing an existing subtree, typed values' hooks, and none of the layouts that
+//! predate leaf pages.
 //!
 //! This crate has no `unsafe`: every read of mapped bytes goes through
-//! [`sal::pod::read`] or a bounds-checked slice, and every write through a slice
-//! [`sal::AllocatorSession`] hands to a closure.
+//! [`sal::pod::read`] or a bounds-checked slice of an object a [`sal::Reader`]
+//! resolved, and every write through a slice [`sal::AllocatorSession`] hands to a
+//! closure.
 #![forbid(unsafe_code)]
 
 pub mod bitset;
@@ -72,10 +95,11 @@ pub mod radix_type_ids;
 pub mod smart_address;
 pub mod versioned;
 
-pub use radix_engine::{Cursor, Database, ReadSession, Tree, TreeStats, Value};
+pub use radix_engine::{Cursor, Database, ReadSession, Snapshot, Tree, TreeStats, Value};
 pub use radix_engine_mut::{
-    default_config, Snapshot, SubtreeWriter, Transaction, WriteSession, ABOVE_EVERY_KEY,
+    default_config, OpenOptions, RecoveryMode, SubtreeWriter, Transaction, WriteSession,
+    ABOVE_EVERY_KEY,
 };
-pub use sal::{OpenMode, RuntimeConfig, SyncType};
 pub use radix_type_ids::RadixKind;
 pub use sal::{Error, PtrAddress, Result};
+pub use sal::{OpenMode, RuntimeConfig, SyncType};

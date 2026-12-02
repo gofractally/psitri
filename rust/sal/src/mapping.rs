@@ -276,7 +276,8 @@ impl MappingRw {
         let mut len = file.metadata().map_err(|e| Error::io(path, e))?.len() as usize;
         let created = len == 0;
         if len < min_size {
-            file.set_len(min_size as u64).map_err(|e| Error::io(path, e))?;
+            file.set_len(min_size as u64)
+                .map_err(|e| Error::io(path, e))?;
             len = min_size;
         }
         // SAFETY: a fresh shared mapping of `len` bytes of a file this value keeps
@@ -311,7 +312,13 @@ impl MappingRw {
     /// `mapping::sync`: `msync(MS_SYNC)` and `fsync` (`F_FULLFSYNC` when `full`).
     pub(crate) fn sync(&self, full: bool) -> Result<()> {
         // SAFETY: msync over this value's own mapping.
-        if unsafe { libc::msync(self.region.ptr() as *mut _, self.region.len(), libc::MS_SYNC) } != 0
+        if unsafe {
+            libc::msync(
+                self.region.ptr() as *mut _,
+                self.region.len(),
+                libc::MS_SYNC,
+            )
+        } != 0
         {
             return Err(Error::io(&self.path, std::io::Error::last_os_error()));
         }
@@ -336,5 +343,17 @@ pub(crate) fn fsync_file(file: &File, path: &Path, full: bool) -> Result<()> {
         return Ok(());
     }
     let _ = full;
-    file.sync_all().map_err(|e| Error::io(path, e))
+    // `fsync(2)`, as the C++ `durable_fsync` calls it: not `File::sync_all`, which
+    // on macOS is `F_FULLFSYNC` (a flush of the drive's cache, an order of
+    // magnitude slower, and what `sync_type::full` is for).
+    loop {
+        // SAFETY: fsync on a descriptor the caller owns.
+        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(Error::io(path, err));
+        }
+    }
 }

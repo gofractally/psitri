@@ -1,0 +1,17 @@
+   Compiling sal_art_ref v0.1.0 (/Users/dlarimer/psitri-rust/rust/sal_art_ref)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.73s
+     Running tests/concurrent.rs (target/release/build/sal_art_ref/0f5270b3b722250f/out/concurrent-0f5270b3b722250f)
+
+running 3 tests
+test two_writers_on_two_roots ... ok
+concurrent seed 4 compactor true: 15 s, 1200414 writer ops, 17738 commits, 1937 aborts; 16 readers took 19226 snapshots (58866725 entries read), read 4349 kept snapshots again; segments: 7 at the end, 7 at most
+concurrent seed 5 compactor true: 15 s, 779189 writer ops, 11552 commits, 1242 aborts; 16 readers took 10132 snapshots (37269184 entries read), read 2547 kept snapshots again; segments: 6 at the end, 6 at most
+test readers_beside_a_writer_and_the_compactor ... ok
+test readers_beside_a_writer has been running for over 60 seconds
+concurrent seed 4 compactor false: 15 s, 1052084 writer ops, 15535 commits, 1699 aborts; 16 readers took 18008 snapshots (59661304 entries read), read 4109 kept snapshots again; segments: 74 at the end, 74 at most
+concurrent seed 5 compactor false: 15 s, 1403357 writer ops, 20749 commits, 2271 aborts; 16 readers took 21506 snapshots (81308266 entries read), read 5111 kept snapshots again; segments: 99 at the end, 99 at most
+test readers_beside_a_writer ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 134.33s
+
+exit 0

@@ -1,0 +1,448 @@
+//! `src/allocator.cpp`, the compactor: `compactor_loop`,
+//! `compact_pinned_segment` / `compact_unpinned_segment`,
+//! `compact_deadest_segments` and `compact_segment`.
+//!
+//! A segment that is wholly read-only (its session finalized and synced it) is
+//! the compactor's to take. Its dead space is counted as objects die or move
+//! (`segment_meta::_freed_space`). When enough segments hold enough of it, the
+//! compactor copies what is still live out of them into its own session's
+//! segment and hands the emptied segments back for reuse.
+//!
+//! # The move protocol
+//!
+//! For each object header found in the segment:
+//!
+//! 1. *Is it the live copy?* The control block of the address the header carries
+//!    must have a reference count above zero and point at this very location.
+//!    Otherwise the object was freed, or moved, or the address now names
+//!    something else: skipped.
+//! 2. *Copy.* Room is taken in the compactor's active segment (a header with the
+//!    same address and sequence), the engine writes the content
+//!    ([`crate::ObjectTypeOps::compact_to`]), the checksum is written when the
+//!    configuration asks. Nothing points at the copy yet.
+//! 3. *Publish.* [`crate::ControlBlock::cas_move`]: the control block is pointed
+//!    at the copy if it still points at the source and is still referenced. If
+//!    not (the object was released, or its one owner moved it, meanwhile), the
+//!    copy is given back.
+//! 4. The source's bytes are counted as freed. **They stay where they are**: a
+//!    session that loaded the control block before step 3 is still reading them.
+//!
+//! When the whole segment has been walked, the compactor syncs what it wrote and
+//! pushes the segment onto the read-lock queue. It is reused only when every
+//! session that held its read lock at that moment has given it back
+//! ([`crate::mapped_memory`]'s read-lock queue, and
+//! `Allocator::provider_process_recycled_segments`).
+//!
+//! # What is different from the C++
+//!
+//! * Nothing is `mlock`ed here, so there are no pinned segments. The C++ decides
+//!   by that flag which threshold a segment must reach to be worth moving
+//!   (`compact_pinned_unused_threshold_mb`, 4 MiB by default, for pinned ones;
+//!   `compact_unpinned_unused_threshold_mb`, 16 MiB, for the others), and its
+//!   writers allocate into pinned segments by default. This compactor applies the
+//!   pinned threshold to every segment: it is what a C++ owner applies to what
+//!   its writers wrote, and it is what keeps a store written here about as large
+//!   as the same store written there.
+//! * Nothing is promoted to a read cache (`compactor_promote_rcache_data`).
+//! * A compaction gives up no references (the C++ `pending_release_list` is for
+//!   typed values, whose hooks this port does not have).
+
+use crate::alloc_header::{self, AllocHeader, HeaderType};
+use crate::allocator::Allocator;
+use crate::allocator_session::{AllocatorSession, FRESH_ALLOCATION_CAPACITY};
+use crate::config::{SyncType, CACHELINE_SIZE, MB, SEGMENT_SIZE};
+use crate::error::{Error, Result};
+use crate::location::Location;
+use crate::mapped_memory::allocator_state as state;
+use crate::mapped_memory::segment::{SEGMENT_END_POS, SEGMENT_FOOTER_SIZE};
+use crate::segment_thread::{SegmentThread, ThreadControl};
+use core::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The background threads of an allocator (`start_background_threads`): the
+/// compactor. Stopped and joined by [`BackgroundThreads::stop`] and by `Drop`.
+///
+/// The thread holds the allocator alive (an `Arc`); the owner stops the threads
+/// before it closes the allocator, which needs it exclusively.
+pub struct BackgroundThreads {
+    compactor: SegmentThread,
+}
+impl BackgroundThreads {
+    /// `stop_background_threads()`: returns when the threads have ended. False
+    /// when one of them had panicked.
+    pub fn stop(&mut self) -> bool {
+        self.compactor.stop()
+    }
+    /// Whether the compactor thread has ended (it ends only when stopped, or by
+    /// a panic).
+    pub fn compactor_finished(&self) -> bool {
+        self.compactor.finished()
+    }
+}
+
+/// What a compaction did, for tests and tools.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompactStats {
+    /// Segments walked to their end and queued for reuse.
+    pub segments: u64,
+    /// Objects copied out and redirected.
+    pub objects_moved: u64,
+    /// Bytes of those objects' copies.
+    pub bytes_moved: u64,
+    /// Segments that kept an object that could not be moved (it failed its
+    /// checksum, or its header is damaged): not recycled.
+    pub left_behind: u64,
+}
+
+impl Allocator {
+    /// `start_background_threads()`: starts the compactor thread. The allocator
+    /// must be open for writing.
+    pub fn start_background_threads(this: &Arc<Allocator>) -> Result<BackgroundThreads> {
+        if this.read_only() {
+            return Err(Error::InvalidArgument(
+                "a read-only store has no background threads".into(),
+            ));
+        }
+        let alloc = Arc::clone(this);
+        let compactor = SegmentThread::start(
+            "compactor",
+            this.header_region(),
+            state::OFFSET_COMPACT_THREAD_STATE,
+            move |thread| compactor_loop(&alloc, thread),
+        )
+        .map_err(|e| Error::io(this.dir(), e))?;
+        Ok(BackgroundThreads { compactor })
+    }
+
+    /// Compacts, on the calling thread, every segment that is the compactor's to
+    /// take and holds at least `min_freed` bytes of dead space (0: every
+    /// read-only segment), and takes back what no reader holds. For tools and
+    /// tests; the compactor thread chooses by the configured thresholds.
+    pub fn compact_now(&self, min_freed: u32) -> Result<CompactStats> {
+        let mut ses = AllocatorSession::new(self)?;
+        let mut stats = CompactStats::default();
+        // the segments there are now: not the ones this pass fills
+        let candidates: Vec<u32> = (0..self.segment_count() as u32)
+            .filter(|&seg| self.may_compact(seg) && self.segment_freed_space(seg) >= min_freed)
+            .collect();
+        let mut result = Ok(());
+        for seg in candidates {
+            if let Err(e) = compact_segment(self, &mut ses, seg, None, &mut stats) {
+                result = Err(e);
+                break;
+            }
+        }
+        let finished = ses.finish();
+        self.recycle_segments()?;
+        result.and(finished).map(|()| stats)
+    }
+}
+
+/// `compactor_loop`.
+fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
+    let Ok(mut ses) = AllocatorSession::new(alloc) else {
+        return; // all 64 session numbers are taken: nothing to compact with
+    };
+    let mut stats = CompactStats::default();
+    while thread.yield_for(Duration::ZERO) {
+        // (an error: no room to copy into, or the file could not be extended:
+        // the compactor waits, it does not stop)
+        let worked = compact_pass(alloc, &mut ses, thread, &mut stats).unwrap_or(false);
+        let _ = alloc.recycle_segments();
+        if !worked && !thread.yield_for(Duration::from_millis(1)) {
+            break;
+        }
+    }
+    let _ = ses.finish();
+}
+
+/// One pass: `compact_pinned_segment` (see the module documentation for why its
+/// threshold) and `compact_deadest_segments`. True when a segment was compacted.
+fn compact_pass(
+    alloc: &Allocator,
+    ses: &mut AllocatorSession<'_>,
+    thread: &ThreadControl,
+    stats: &mut CompactStats,
+) -> Result<bool> {
+    const N: usize = 16;
+    let cfg = alloc.config_rw();
+    let threshold = cfg.compact_pinned_unused_threshold_mb as u64 * MB;
+    let total = alloc.segment_count() as u32;
+    // the N youngest (by virtual age) of the segments that qualify
+    let mut qualifying: Vec<(u32, u64)> = Vec::with_capacity(N + 1);
+    let mut potential_free_space = 0u64;
+    for seg in 0..total {
+        if !alloc.may_compact(seg) {
+            continue;
+        }
+        let freed = alloc.segment_freed_space(seg) as u64;
+        if freed < threshold {
+            continue;
+        }
+        // insert_sorted_pair: descending by age, at most N
+        let vage = alloc.meta_vage(seg).load(Relaxed);
+        if qualifying.len() < N || vage > qualifying[qualifying.len() - 1].1 {
+            let at = qualifying.partition_point(|&(_, v)| v >= vage);
+            qualifying.insert(at, (seg, vage));
+            qualifying.truncate(N);
+            potential_free_space += freed;
+        }
+    }
+    let before = stats.segments;
+    if potential_free_space >= SEGMENT_SIZE {
+        for &(seg, _) in &qualifying {
+            if thread.stopping() {
+                return Ok(false);
+            }
+            compact_segment(alloc, ses, seg, Some(thread), stats)?;
+        }
+    }
+    compact_deadest_segments(alloc, ses, thread, stats)?;
+    Ok(stats.segments != before)
+}
+
+/// `compact_deadest_segments`: on a store that cannot grow, space is what is
+/// short, not write volume, and the thresholds do not apply. The deadest
+/// segments are taken, whatever they are, as long as moving them gives back at
+/// least one whole segment: the 64 deadest must hold a segment's worth of dead
+/// space between them.
+fn compact_deadest_segments(
+    alloc: &Allocator,
+    ses: &mut AllocatorSession<'_>,
+    thread: &ThreadControl,
+    stats: &mut CompactStats,
+) -> Result<()> {
+    const MOST: usize = 64;
+    let mut dead: Vec<(u32, u32)> = (0..alloc.segment_count() as u32)
+        .filter(|&seg| alloc.may_compact(seg))
+        .map(|seg| (alloc.segment_freed_space(seg), seg))
+        .filter(|&(freed, _)| freed >= 64 * 1024)
+        .collect();
+    dead.sort_unstable_by_key(|d| core::cmp::Reverse(d.0));
+    dead.truncate(MOST);
+    if dead.iter().map(|&(freed, _)| freed as u64).sum::<u64>() < SEGMENT_SIZE {
+        return Ok(());
+    }
+    // (asked last: it asks the filesystem how full it is; `_grow_refused` in C++)
+    if alloc.storage().growable_segments != 0 {
+        return Ok(());
+    }
+    for (_, seg) in dead {
+        if thread.stopping() {
+            return Ok(());
+        }
+        compact_segment(alloc, ses, seg, Some(thread), stats)?;
+        // each emptied source comes back before the next destination is needed
+        alloc.recycle_segments()?;
+    }
+    Ok(())
+}
+
+/// `compact_segment`: moves what is live in segment `seg` into the session's own
+/// segments and queues `seg` for reuse.
+///
+/// An error (no room for a copy: the store filled after the room was promised)
+/// leaves the segment as it is: what was moved is moved, the rest stays, and the
+/// segment is compactable in a later pass.
+pub(crate) fn compact_segment(
+    alloc: &Allocator,
+    ses: &mut AllocatorSession<'_>,
+    seg: u32,
+    thread: Option<&ThreadControl>,
+    stats: &mut CompactStats,
+) -> Result<()> {
+    let r = compact_segment_locked(alloc, ses, seg, thread, stats);
+    // Give the lock back before the next segment: the compactor's own position
+    // must not hold back the segment it has just queued.
+    ses.release_read_lock();
+    r
+}
+
+fn compact_segment_locked(
+    alloc: &Allocator,
+    ses: &mut AllocatorSession<'_>,
+    seg: u32,
+    thread: Option<&ThreadControl>,
+    stats: &mut CompactStats,
+) -> Result<()> {
+    let cfg = alloc.config_rw();
+    // One compaction at a time in the process: the C++ has one compactor thread,
+    // and the read-lock queue one producer. (`compact_now` on another thread is
+    // serialized with the compactor thread here; whichever comes second finds
+    // the segment no longer compactable.)
+    let _one = alloc.compaction_lock();
+    // Only a segment its writer has frozen is walked, and only one the state word
+    // gives to the compactor (the acquire load in `may_compact` is what makes the
+    // writer's last stores to the segment visible here).
+    if (seg as u64) >= alloc.segment_count() || !alloc.may_compact(seg) {
+        return Ok(());
+    }
+    let s = alloc.segment(seg);
+    if !s.is_read_only() {
+        return Ok(());
+    }
+    let end = (s.alloc_pos_acquire() as u64).min(SEGMENT_END_POS) as usize;
+
+    // Compaction needs room to make room. A segment with nothing live in it needs
+    // none: it must come back even when the store has not one segment to promise.
+    let live = SEGMENT_SIZE - (alloc.segment_freed_space(seg) as u64).min(SEGMENT_SIZE);
+    let nothing_live = live <= SEGMENT_FOOTER_SIZE;
+    if !nothing_live
+        && !ses.try_ensure_background_space((live + MB).min(FRESH_ALLOCATION_CAPACITY as u64))?
+    {
+        std::thread::sleep(Duration::from_millis(1));
+        return Ok(());
+    }
+
+    let segs = alloc.segs_region();
+    let base = s.base();
+    let ops = alloc.ops();
+    // the read lock: the copies below read objects of this segment, and the
+    // session must not be passed by a recycle of anything it reads
+    let _ = ses.reader();
+    let mut left_behind = false;
+    let mut src_vage = s.age_average();
+    let mut pos = 0usize;
+    while pos + AllocHeader::SIZE <= end {
+        if thread.is_some_and(|t| t.stopping()) {
+            // not walked to its end: it stays compactable
+            return Ok(());
+        }
+        let header = segs.read::<AllocHeader>(base + pos);
+        let size = header.size() as usize;
+        if size < AllocHeader::SIZE || pos + size > SEGMENT_END_POS as usize {
+            // not a chain of objects: nothing behind this point can be found
+            left_behind = true;
+            break;
+        }
+        if header.header_type() == HeaderType::SYNC_HEAD {
+            if size >= 24 {
+                src_vage = segs.read::<u64>(base + pos + 16) / 1000;
+            }
+        } else if !copy_node(alloc, ses, ops, &cfg, base + pos, &header, src_vage, stats)? {
+            left_behind = true;
+        }
+        pos += size;
+    }
+
+    // Sync what was copied, with the sync headers' checksum as
+    // `checksum_on_compact` says (independent of `checksum_on_commit`).
+    let st = SyncType::from_raw(cfg.sync_mode).unwrap_or(SyncType::None);
+    ses.sync_with(st, &[], cfg.checksum_on_compact != 0)?;
+
+    // added_to_read_lock_queue: not chosen again until the provider has reused it
+    alloc.meta_enter(
+        seg,
+        state::segment_meta::READ_ONLY | state::segment_meta::PENDING,
+    );
+    if left_behind {
+        // The state keeps the compactor from choosing the segment again; not
+        // queueing it keeps it from being reused. It stays, with the object
+        // nothing could move, until a recovery rebuilds the segment states.
+        stats.left_behind += 1;
+        return Ok(());
+    }
+    let q = alloc.read_lock_queue();
+    while !q.push_recycled_segment(seg) {
+        // 1,024 emptied segments wait for readers: take back what can be taken
+        alloc.recycle_segments()?;
+        if thread.is_some_and(|t| t.stopping()) {
+            // left pending: the next open takes it back (repair, or recovery)
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    stats.segments += 1;
+    Ok(())
+}
+
+/// `try_copy_node`. False when the object is live and could not be moved.
+#[allow(clippy::too_many_arguments)]
+fn copy_node(
+    alloc: &Allocator,
+    ses: &mut AllocatorSession<'_>,
+    ops: &dyn crate::ObjectTypeOps,
+    cfg: &crate::RuntimeConfig,
+    offset: usize,
+    header: &AllocHeader,
+    vage: u64,
+    stats: &mut CompactStats,
+) -> Result<bool> {
+    let address = header.address();
+    let Some(cb) = alloc.control_blocks().control_block(address) else {
+        return Ok(true); // (bytes that are not an object's header any more)
+    };
+    let word = cb.load();
+    if word.ref_count() == 0 {
+        return Ok(true); // freed
+    }
+    // (A custom control block has a user value where the location is; the C++
+    // compares it with the object's location all the same.)
+    if word.is_custom() || word.loc().absolute_address() != offset as u64 {
+        return Ok(true); // moved, or the address names something else now
+    }
+    let Ok(obj) = alloc.object_at(address, offset as u64) else {
+        return Ok(false);
+    };
+    if cfg.validate_checksum_on_compact != 0 && !alloc_header::verify_checksum(obj.bytes()) {
+        // corruption: halt writes rather than spread it; do not touch the object
+        alloc.signal_corruption();
+        return Ok(false);
+    }
+    let size = obj.size() as u32;
+    let mut compact_size = ops.compact_size(obj);
+    if compact_size < AllocHeader::SIZE as u32
+        || compact_size % CACHELINE_SIZE != 0
+        || compact_size > size
+    {
+        compact_size = size; // (an engine that answers nonsense gets a plain copy)
+    }
+    let dst_offset = ses.alloc_data_vage(
+        compact_size,
+        vage,
+        header.header_type(),
+        address,
+        header.sequence(),
+    )?;
+    {
+        // SAFETY: `[dst_offset, dst_offset + compact_size)` was just taken from
+        // the session's own active segment (see `AllocatorSession::alloc`): no
+        // control block points at it and no other thread walks that segment. It
+        // does not overlap `obj` (another segment, or bytes below it in a
+        // segment that is not read-only, which this one is).
+        let dst = unsafe {
+            alloc
+                .segs_region()
+                .slice_mut(dst_offset, compact_size as usize)
+        };
+        if !ops.compact_to(obj, dst) {
+            if !ses.unalloc(dst_offset, compact_size) {
+                ses.record_freed_space(dst_offset, compact_size);
+            }
+            return Ok(false);
+        }
+        // The copy may be a rebuilt object (a page without its dead bytes): the
+        // source's checksum is not the copy's. The compactor writes one when the
+        // configuration says so (a writer may leave checksums out for speed),
+        // else the copy has none.
+        dst[0] = 0;
+        dst[1] = 0;
+        if cfg.update_checksum_on_compact != 0 {
+            let sum = alloc_header::calculate_checksum(dst);
+            dst[..2].copy_from_slice(&sum.to_le_bytes());
+        }
+    }
+    if cb.cas_move(
+        word.loc(),
+        Location::from_absolute_address(dst_offset as u64),
+    ) {
+        ses.record_freed_space(offset, size);
+        stats.objects_moved += 1;
+        stats.bytes_moved += compact_size as u64;
+    } else if !ses.unalloc(dst_offset, compact_size) {
+        // released, or moved by its owner, meanwhile: the copy is dead space
+        ses.record_freed_space(dst_offset, compact_size);
+    }
+    Ok(true)
+}

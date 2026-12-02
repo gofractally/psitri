@@ -751,6 +751,86 @@ pub fn build_redivide(dst: &mut [u8], src: &[u8], div: &[u8]) {
     );
 }
 
+std::thread_local! {
+    /// The page [`compact_size`] last rebuilt on this thread, and which bytes it
+    /// was rebuilt from (their address and length), so that the [`compact_to`]
+    /// that follows for the same page does not rebuild it again. The compactor
+    /// asks for the size and then for the copy, of one object at a time.
+    static COMPACTED: core::cell::RefCell<(usize, usize, Vec<u8>)> =
+        const { core::cell::RefCell::new((0, 0, Vec::new())) };
+}
+
+/// The page `src` rebuilt as the compactor leaves it (`compact_to`), into `image`
+/// (made `src`'s size, where the rebuild always fits: a rebuild of the same
+/// content never needs more than the page it came from): the same entries,
+/// common prefix and divider, without dead tail bytes and unused address bases,
+/// with column capacity for exactly its entries and a prefix width no wider than
+/// it had. False for bytes that are not a page.
+fn compact_image(src: &[u8], image: &mut Vec<u8>) -> bool {
+    // only a page whose structure checks out is rebuilt; anything else is copied
+    if crate::leaf_page::LeafPage::new(src).is_err() {
+        return false;
+    }
+    image.clear();
+    image.resize(src.len(), 0);
+    image[..16].copy_from_slice(&src[..16]);
+    // (compaction never changes the common prefix, so record fragments copy
+    // verbatim and no other object is read: no resolver)
+    let mut div = [0u8; DIV_MAX];
+    let d = divider(src);
+    div[..d.len()].copy_from_slice(d);
+    build_redivide(image, src, &div[..d.len()]);
+    true
+}
+/// `leaf_page::compact_size()`: the bytes the compactor's copy of the page needs,
+/// a multiple of the allocation grain, never more than the page has. `None` for
+/// bytes that are not a page this code would rebuild (they are copied as they are).
+///
+/// The C++ predicts the size from the page's counts; here the page is rebuilt and
+/// measured, so that the size and [`compact_to`] cannot disagree.
+pub fn compact_size(src: &[u8]) -> Option<u32> {
+    COMPACTED.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        cached.0 = 0; // (nothing is remembered if the rebuild stops half way)
+        if !compact_image(src, &mut cached.2) {
+            return None;
+        }
+        let need = (head_size(&cached.2) + tail_used(&cached.2)).next_multiple_of(128);
+        (cached.0, cached.1) = (src.as_ptr() as usize, src.len());
+        Some(need.min(src.len()) as u32)
+    })
+}
+/// `leaf_page::compact_to(dst)`: writes the rebuilt page into `dst`, whose length
+/// is [`compact_size`] and whose first 16 bytes (its `alloc_header`) are kept.
+/// False, with `dst` untouched, when `src` is not a page this code rebuilds or the
+/// rebuild does not fit `dst`.
+pub fn compact_to(src: &[u8], dst: &mut [u8]) -> bool {
+    COMPACTED.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        // The image of these very bytes, if `compact_size` has just made it. (The
+        // bytes of an object the compactor is copying do not change: an address
+        // and a length name the same content. Used once, so that the image of an
+        // object cannot be taken for another's that later lies at the address.)
+        let fresh = (cached.0, cached.1) == (src.as_ptr() as usize, src.len());
+        cached.0 = 0;
+        if !fresh && !compact_image(src, &mut cached.2) {
+            return false;
+        }
+        let image = &cached.2;
+        let (hs, tu) = (head_size(image), tail_used(image));
+        if hs + tu > dst.len() || dst.len() > image.len() {
+            return false;
+        }
+        // blit_head_tail: the head, and the used tail at the end (tail offsets are
+        // relative to the end of the page, so they hold in a page of another size)
+        dst[16..hs].copy_from_slice(&image[16..hs]);
+        let (dl, il) = (dst.len(), image.len());
+        dst[hs..dl - tu].fill(0);
+        dst[dl - tu..].copy_from_slice(&image[il - tu..]);
+        true
+    })
+}
+
 /// `init_from`: the one rebuild. Copies entries `[lo, hi)` of `src` under a common
 /// prefix of length `ncp` (`extra` = the bytes appended to `src`'s when it grows;
 /// shorter than `src`'s means the suffixes re-expand), with at most one insert,
@@ -1559,6 +1639,65 @@ mod tests {
                 k
             })
             .collect()
+    }
+
+    /// The compactor's copy of a page: smaller when the page has dead bytes or
+    /// spare capacity, with the same entries, prefix and divider, and exactly as
+    /// large as `compact_size` says.
+    #[test]
+    fn a_compacted_page_is_smaller_and_holds_the_same() {
+        let mut p = page();
+        let mut state = 99u64;
+        let mut rnd = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let mut sizes = std::collections::BTreeSet::new();
+        for round in 0..300 {
+            let mut key = b"shared/prefix/".to_vec();
+            key.extend((0..1 + rnd() % 5).map(|_| (rnd() % 7) as u8 + b'a'));
+            let value: Vec<u8> = (0..rnd() % 24).map(|_| rnd() as u8).collect();
+            match find(&p, &key, &NoResolver) {
+                Some(i) => apply_remove(&mut p, i), // leaves dead bytes
+                None => {
+                    let op = ins(&key, &value);
+                    if can_apply_insert(&p, &op, false) {
+                        apply_insert(&mut p, &op, &NoResolver);
+                    }
+                }
+            }
+            if round % 7 != 0 {
+                continue;
+            }
+            let size = compact_size(&p).expect("a page") as usize;
+            assert!(size % 128 == 0 && size >= 128 && size <= p.len());
+            sizes.insert(size);
+            let mut q = vec![0xEEu8; size];
+            q[..16].copy_from_slice(&p[..16]);
+            if size == p.len() {
+                continue; // (the caller copies such a page as it is)
+            }
+            assert!(compact_to(&p, &mut q));
+            assert!(LeafPage::new(&q).is_ok());
+            assert!(validate_invariants(&q), "round {round}");
+            assert_eq!(keys_of(&q), keys_of(&p));
+            assert_eq!(common_prefix(&q), common_prefix(&p));
+            assert_eq!(divider(&q), divider(&p));
+            for i in 0..num_keys(&p) {
+                assert_eq!(record(&q, i).value(&q), record(&p, i).value(&p));
+            }
+            assert_eq!(dead(&q), 0);
+            // a compacted page compacts to itself
+            assert_eq!(compact_size(&q), Some(size as u32));
+            // too small a destination is refused, and left alone
+            let mut small = vec![7u8; size - 128];
+            assert!(!compact_to(&p, &mut small) || size == 128);
+        }
+        assert!(sizes.len() > 3 && *sizes.iter().next().unwrap() < PAGE_BYTES);
+        // what is not a page is not rebuilt
+        assert_eq!(compact_size(&[0u8; 256]), None);
     }
 
     #[test]

@@ -53,6 +53,16 @@ impl ImplicitRefPool {
         }
         Ok(false)
     }
+    /// `recovery_retain()`: the recovery walk reached one more owner of the
+    /// branch set this counter stands for (the pool was cleared before the
+    /// walk). True for the first owner, which then retains the set's branches.
+    pub(crate) fn recovery_retain(&self, counter: PtrAddress) -> Result<bool> {
+        self.files.recovery_retain(counter)
+    }
+    /// `clear_all()`: every counter free and zero (before a recovery walk).
+    pub(crate) fn clear_all(&self) {
+        self.files.clear_all();
+    }
     /// `used()`: counters in use.
     pub(crate) fn used(&self) -> u64 {
         self.files.used()

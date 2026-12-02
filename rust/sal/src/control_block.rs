@@ -3,7 +3,7 @@
 use crate::location::Location;
 use core::mem::size_of;
 use core::sync::atomic::AtomicU64;
-use core::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+use core::sync::atomic::Ordering::{Relaxed, Release, SeqCst};
 
 /// `sal::control_block`: one atomic word per object, in `ptrs/zone.bin`, indexed by
 /// `ptr_address`. The read-only view never writes it and reads it as a plain word
@@ -30,9 +30,16 @@ pub enum RefError {
 
 impl ControlBlock {
     /// `load()`.
+    ///
+    /// SeqCst where the C++ loads with acquire (the same instruction on arm64 and
+    /// x86-64). A reader takes its read lock (a SeqCst `fetch_add`) and then loads
+    /// the control block; the compactor moves the object ([`ControlBlock::cas_move`],
+    /// SeqCst) and later the provider loads the read locks (SeqCst). With all four
+    /// in one total order, a reader that still saw the old location is a reader
+    /// whose lock the provider sees: the old bytes are not recycled under it.
     #[inline(always)]
     pub fn load(&self) -> ControlBlockData {
-        ControlBlockData(self.data.load(Acquire))
+        ControlBlockData(self.data.load(SeqCst))
     }
     /// `store()`: used when a control block is first given its object.
     #[inline]
@@ -88,7 +95,7 @@ impl ControlBlock {
             if prior.pending_cache() || prior.active() {
                 self.clear_pending_cache();
             }
-            return Ok((true, ControlBlockData(self.data.load(Acquire))));
+            return Ok((true, ControlBlockData(self.data.load(SeqCst))));
         }
         Ok((false, prior))
     }
@@ -108,6 +115,48 @@ impl ControlBlock {
             {
                 Ok(_) => return,
                 Err(now) => expected = now,
+            }
+        }
+    }
+    /// `cas_move(expected_loc, desired_loc)`: the compactor's redirect. Points the
+    /// control block at `desired` if it still points at `expected` and the object
+    /// is still referenced; other fields may change meanwhile (references taken
+    /// and given back by other threads).
+    pub fn cas_move(&self, expected: Location, desired: Location) -> bool {
+        let mut cur = self.data.load(Relaxed);
+        loop {
+            let prior = ControlBlockData(cur);
+            if prior.cacheline_offset() != expected.cacheline() || prior.ref_count() == 0 {
+                return false;
+            }
+            let updated = (cur
+                & !(ControlBlockData::MAX_CACHELINE_OFFSET << ControlBlockData::LOCATION_OFFSET))
+                | (desired.cacheline() << ControlBlockData::LOCATION_OFFSET);
+            match self
+                .data
+                .compare_exchange_weak(cur, updated, SeqCst, Relaxed)
+            {
+                Ok(_) => return true,
+                Err(now) => cur = now,
+            }
+        }
+    }
+    /// `set_type(t)`: sets the 6 bits SAL does not interpret (the engine's
+    /// dispatch hint) without disturbing the other fields.
+    pub fn set_type(&self, t: u8) {
+        let mut cur = self.data.load(Relaxed);
+        loop {
+            let updated = (cur & !(0x3Fu64 << ControlBlockData::REF_BITS))
+                | ((t as u64 & 0x3F) << ControlBlockData::REF_BITS);
+            if updated == cur {
+                return;
+            }
+            match self
+                .data
+                .compare_exchange_weak(cur, updated, Relaxed, Relaxed)
+            {
+                Ok(_) => return,
+                Err(now) => cur = now,
             }
         }
     }
@@ -233,6 +282,72 @@ impl core::fmt::Debug for ControlBlockData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// References are taken and given back by several threads while another
+    /// moves the object (the compactor's `cas_move`) and stamps its type: no
+    /// update of one field is lost to an update of another.
+    #[test]
+    fn counts_moves_and_stamps_from_several_threads() {
+        const THREADS: u64 = 6;
+        const ROUNDS: u64 = if cfg!(miri) { 200 } else { 100_000 };
+        let cb = ControlBlock {
+            data: AtomicU64::new(ControlBlockData::from_fields(1, 0, 1000, false, false).0),
+        };
+        let moves = std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for i in 0..ROUNDS {
+                        cb.retain().unwrap();
+                        if i % 3 == 0 {
+                            // (never the last: the owner's reference stays)
+                            assert!(cb.release_if_shared().unwrap());
+                        } else {
+                            assert!(!cb.release().unwrap().0);
+                        }
+                    }
+                });
+            }
+            s.spawn(|| {
+                for i in 0..ROUNDS {
+                    cb.set_type((i % 4) as u8);
+                }
+                cb.set_type(3);
+            });
+            let mover = s.spawn(|| {
+                let mut at = 1000u64;
+                for _ in 0..ROUNDS {
+                    // the location it expects is the one it left: always succeeds
+                    assert!(cb.cas_move(
+                        Location::from_cacheline(at),
+                        Location::from_cacheline(at + 1)
+                    ));
+                    at += 1;
+                    // a stale expectation never does
+                    assert!(!cb.cas_move(
+                        Location::from_cacheline(at - 1),
+                        Location::from_cacheline(7)
+                    ));
+                }
+                at
+            });
+            mover.join().unwrap()
+        });
+        let end = cb.load();
+        assert_eq!(end.ref_count(), 1);
+        assert_eq!(end.cacheline_offset(), moves);
+        assert_eq!(end.user_type(), 3);
+        assert!(!end.active() && !end.pending_cache());
+        // the last reference: the word that comes back carries the location
+        let (last, word) = cb.release().unwrap();
+        assert!(last);
+        assert_eq!((word.ref_count(), word.cacheline_offset()), (0, moves));
+        // a dead object is not moved, retained or released
+        assert!(!cb.cas_move(Location::from_cacheline(moves), Location::from_cacheline(1)));
+        assert_eq!(cb.retain().unwrap_err(), RefError::RetainOfDead);
+        assert_eq!(cb.release().unwrap_err(), RefError::ReleaseOfDead);
+        assert_eq!(cb.release_if_shared().unwrap_err(), RefError::ReleaseOfDead);
+        assert_eq!(cb.load().ref_count(), 0);
+    }
     #[test]
     fn bitfields_round_trip() {
         let d = ControlBlockData::from_fields(0x2_ABCD, 0x2A, 0x12_3456_789A, true, false);

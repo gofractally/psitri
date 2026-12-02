@@ -1,0 +1,280 @@
+   Compiling sal_art_ref v0.1.0 (/Users/dlarimer/psitri-rust/rust/sal_art_ref)
+    Finished `test` profile [optimized + debuginfo] target(s) in 3.20s
+     Running unittests src/lib.rs (target/debug/build/sal/f023de12ed1d271e/out/sal-f023de12ed1d271e)
+
+running 13 tests
+test allocator::tests::empty_root_record_checks ... ok
+test control_block::tests::bitfields_round_trip ... ok
+test alloc_header::tests::size_and_type_share_a_word ... ok
+test allocator::tests::stamps ... ok
+test mapped_memory::read_lock_queue::tests::a_locked_session_holds_back_what_was_pushed_after_it_locked ... ok
+test mapped_memory::read_lock_queue::tests::halves_are_written_by_adding_the_difference ... ok
+test mapped_memory::read_lock_queue::tests::a_position_behind_the_queue_hands_out_nothing ... ok
+test pod::tests::reads_are_bounded ... ok
+test shutdown_record::tests::field_parsing ... ok
+test mapped_memory::read_lock_queue::tests::the_queue_wraps_and_fills ... ok
+test recovery::tests::the_newest_copy_of_an_address_wins ... ok
+test mapped_memory::read_lock_queue::tests::both_halves_from_two_threads ... ok
+test control_block::tests::counts_moves_and_stamps_from_several_threads ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/debug/build/sal_art_ref/d16d17c55f4f136a/out/sal_art_ref-d16d17c55f4f136a)
+
+running 11 tests
+test bitset::tests::rank_next_prev ... ok
+test leaf_page::tests::a_short_or_inconsistent_page_is_refused ... ok
+test leaf_page::tests::fingerprint_matches_the_cpp_function ... ok
+test radix_nodes::tests::bitset_and_full ... ok
+test radix_nodes::tests::setlist_layout ... ok
+test radix_nodes::tests::c1_window ... ok
+test leaf_page_mut::tests::a_split_gives_two_valid_halves ... ok
+test leaf_page_mut::tests::a_compacted_page_is_smaller_and_holds_the_same ... ok
+test leaf_page_mut::tests::in_place_inserts_updates_and_removes_keep_the_invariants ... ok
+test radix_nodes_mut::tests::every_tier_round_trips_and_grows_by_the_rules ... ok
+test leaf_page::tests::find_byte_agrees_with_a_plain_search ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/compaction.rs (target/debug/build/sal_art_ref/783a5882509aab99/out/compaction-783a5882509aab99)
+
+running 3 tests
+compaction of churn-1: 27215 objects; pass 1 CompactStats { segments: 2, objects_moved: 27215, bytes_moved: 14109952, left_behind: 0 }; pass 2 CompactStats { segments: 1, objects_moved: 27215, bytes_moved: 14109952, left_behind: 0 }; dead space before 181453 KiB; segment file 192 -> 64 MiB
+compaction: 500000 inserts: 160 MiB with the compactor, 544 MiB without
+test without_the_compactor_the_store_only_grows ... ok
+compaction of churn-2: 27203 objects; pass 1 CompactStats { segments: 2, objects_moved: 27203, bytes_moved: 14175360, left_behind: 0 }; pass 2 CompactStats { segments: 1, objects_moved: 27203, bytes_moved: 14175360, left_behind: 0 }; dead space before 181242 KiB; segment file 192 -> 64 MiB
+compaction of churn-3: 27341 objects; pass 1 CompactStats { segments: 2, objects_moved: 27341, bytes_moved: 14121472, left_behind: 0 }; pass 2 CompactStats { segments: 1, objects_moved: 27341, bytes_moved: 14121472, left_behind: 0 }; dead space before 181228 KiB; segment file 192 -> 64 MiB
+compaction of random100k-1: 79112 objects; pass 1 CompactStats { segments: 2, objects_moved: 79112, bytes_moved: 38674816, left_behind: 0 }; pass 2 CompactStats { segments: 2, objects_moved: 79112, bytes_moved: 38674816, left_behind: 0 }; dead space before 158839 KiB; segment file 192 -> 96 MiB
+compaction size: 5000000 inserts: rust segment file 384 MiB at close (416 MiB at most)
+compaction of random100k-2: 78994 objects; pass 1 CompactStats { segments: 2, objects_moved: 78994, bytes_moved: 38561536, left_behind: 0 }; pass 2 CompactStats { segments: 2, objects_moved: 78994, bytes_moved: 38561536, left_behind: 0 }; dead space before 158949 KiB; segment file 192 -> 96 MiB
+compaction of random100k-3: 78862 objects; pass 1 CompactStats { segments: 2, objects_moved: 78862, bytes_moved: 38568448, left_behind: 0 }; pass 2 CompactStats { segments: 2, objects_moved: 78862, bytes_moved: 38568448, left_behind: 0 }; dead space before 158943 KiB; segment file 192 -> 96 MiB
+compaction size: 5000000 inserts: C++ segment file 512 MiB at close; ratio 0.75 (cpp write: 5000000 inserts in 6.766 s (738990/s), 5000000 gets in 3.838 s (1302769/s), found 5000000)
+compaction of large-1: 243 objects; pass 1 CompactStats { segments: 6, objects_moved: 243, bytes_moved: 169982208, left_behind: 0 }; pass 2 CompactStats { segments: 6, objects_moved: 243, bytes_moved: 169982208, left_behind: 0 }; dead space before 30597 KiB; segment file 192 -> 192 MiB
+compaction of large-2: 245 objects; pass 1 CompactStats { segments: 6, objects_moved: 245, bytes_moved: 169880704, left_behind: 0 }; pass 2 CompactStats { segments: 6, objects_moved: 245, bytes_moved: 169880704, left_behind: 0 }; dead space before 30689 KiB; segment file 192 -> 192 MiB
+compaction of large-3: 241 objects; pass 1 CompactStats { segments: 6, objects_moved: 241, bytes_moved: 169895424, left_behind: 0 }; pass 2 CompactStats { segments: 6, objects_moved: 241, bytes_moved: 169895424, left_behind: 0 }; dead space before 30681 KiB; segment file 192 -> 192 MiB
+compaction of subtree_typed-1: 1387 objects; pass 1 CompactStats { segments: 1, objects_moved: 1387, bytes_moved: 1607168, left_behind: 0 }; pass 2 CompactStats { segments: 1, objects_moved: 1387, bytes_moved: 1607168, left_behind: 0 }; dead space before 30626 KiB; segment file 32 -> 32 MiB
+compaction of subtree_typed-2: 1427 objects; pass 1 CompactStats { segments: 1, objects_moved: 1427, bytes_moved: 1618944, left_behind: 0 }; pass 2 CompactStats { segments: 1, objects_moved: 1427, bytes_moved: 1618944, left_behind: 0 }; dead space before 30566 KiB; segment file 32 -> 32 MiB
+compaction of subtree_typed-3: 1405 objects; pass 1 CompactStats { segments: 1, objects_moved: 1405, bytes_moved: 1611008, left_behind: 0 }; pass 2 CompactStats { segments: 1, objects_moved: 1405, bytes_moved: 1611008, left_behind: 0 }; dead space before 30600 KiB; segment file 32 -> 32 MiB
+test a_store_written_here_is_about_as_large_as_the_cpp_leaves_it ... ok
+compaction of dense-1: 48425 objects; pass 1 CompactStats { segments: 3, objects_moved: 48425, bytes_moved: 46328064, left_behind: 0 }; pass 2 CompactStats { segments: 2, objects_moved: 48425, bytes_moved: 46328064, left_behind: 0 }; dead space before 177593 KiB; segment file 224 -> 96 MiB
+test a_store_the_cpp_wrote_is_compacted_and_still_verifies has been running for over 60 seconds
+compaction of dense-2: 47656 objects; pass 1 CompactStats { segments: 3, objects_moved: 47656, bytes_moved: 45009536, left_behind: 0 }; pass 2 CompactStats { segments: 2, objects_moved: 47656, bytes_moved: 45009536, left_behind: 0 }; dead space before 178941 KiB; segment file 224 -> 96 MiB
+compaction of dense-3: 48453 objects; pass 1 CompactStats { segments: 3, objects_moved: 48453, bytes_moved: 45917696, left_behind: 0 }; pass 2 CompactStats { segments: 2, objects_moved: 48453, bytes_moved: 45917696, left_behind: 0 }; dead space before 177247 KiB; segment file 224 -> 96 MiB
+test a_store_the_cpp_wrote_is_compacted_and_still_verifies ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 136.60s
+
+     Running tests/concurrent.rs (target/debug/build/sal_art_ref/1a3eb897dfbe98e3/out/concurrent-1a3eb897dfbe98e3)
+
+running 3 tests
+test two_writers_on_two_roots ... ok
+concurrent seed 1 compactor true: 10 s, 1548691 writer ops, 22928 commits, 2502 aborts; 6 readers took 8302 snapshots (32116134 entries read), read 2066 kept snapshots again; segments: 6 at the end, 6 at most
+concurrent seed 2 compactor true: 10 s, 1196188 writer ops, 17677 commits, 1925 aborts; 6 readers took 7214 snapshots (26339737 entries read), read 1753 kept snapshots again; segments: 5 at the end, 5 at most
+concurrent seed 3 compactor true: 10 s, 1664337 writer ops, 24645 commits, 2685 aborts; 6 readers took 9846 snapshots (38071572 entries read), read 2287 kept snapshots again; segments: 5 at the end, 5 at most
+test readers_beside_a_writer_and_the_compactor ... ok
+concurrent seed 1 compactor false: 10 s, 1304447 writer ops, 19285 commits, 2083 aborts; 6 readers took 8912 snapshots (32313321 entries read), read 2219 kept snapshots again; segments: 92 at the end, 92 at most
+test readers_beside_a_writer has been running for over 60 seconds
+concurrent seed 2 compactor false: 10 s, 1541887 writer ops, 22826 commits, 2490 aborts; 6 readers took 10166 snapshots (38740720 entries read), read 2447 kept snapshots again; segments: 109 at the end, 109 at most
+concurrent seed 3 compactor false: 10 s, 1716289 writer ops, 25419 commits, 2769 aborts; 6 readers took 11480 snapshots (41948121 entries read), read 2714 kept snapshots again; segments: 121 at the end, 121 at most
+test readers_beside_a_writer ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 142.94s
+
+     Running tests/crash.rs (target/debug/build/sal_art_ref/3bbaefd5df3ca2de/out/crash-3bbaefd5df3ca2de)
+
+running 6 tests
+test child_writer ... ignored, the writer process of the crash tests: started by them
+C++ writer, rust recovery: seed 1 kill 0 (fsync): 54 acknowledged, commit 54 recovered (192 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 1 kill 0 (fsync): 7 acknowledged, commit 7 recovered (32 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 1 kill 1 (fsync): 53 acknowledged, commit 53 recovered (224 MiB of segments, 0 segment(s) reused)
+test full_verify_refuses_a_flipped_bit ... ok
+rust writer, rust recovery: seed 1 kill 1 (fsync): 376 acknowledged, commit 377 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 1 kill 2 (fsync): 55 acknowledged, commit 55 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 1 kill 0 (fsync): 1230 acknowledged, commit 1230 recovered (128 MiB of segments, 0 segment(s) reused): recovered app_crash objects 3487 was_clean 0
+rust writer, C++ recovery: seed 1 kill 1 (fsync): 62 acknowledged, commit 63 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 81 was_clean 0
+rust writer, C++ recovery: seed 1 kill 2 (none): 5122 acknowledged, commit 5122 recovered (160 MiB of segments, 9 segment(s) reused): recovered app_crash objects 9179 was_clean 0
+rust writer, rust recovery: seed 1 kill 3 (fsync): 5210 acknowledged, commit 5210 recovered (128 MiB of segments, 7 segment(s) reused)
+C++ writer, rust recovery: seed 1 kill 2 (none): 13283 acknowledged, commit 13284 recovered (416 MiB of segments, 35 segment(s) reused)
+rust writer, rust recovery: seed 1 kill 4 (none): 2490 acknowledged, commit 2490 recovered (128 MiB of segments, 2 segment(s) reused)
+power loss: seed 1 kill 0: 6256 acknowledged, commit 6257 recovered (160 MiB of segments, 12 segment(s) reused); 2309 KiB of unflushed segment tails overwritten
+power loss: seed 1 kill 1: 10 acknowledged, commit 10 recovered (32 MiB of segments, 0 segment(s) reused); 2 KiB of unflushed segment tails overwritten
+power loss: seed 2 kill 0: 25 acknowledged, commit 25 recovered (32 MiB of segments, 0 segment(s) reused); 2 KiB of unflushed segment tails overwritten
+rust writer, C++ recovery: seed 2 kill 0 (fsync): 6042 acknowledged, commit 6043 recovered (160 MiB of segments, 11 segment(s) reused): recovered app_crash objects 10028 was_clean 0
+C++ writer, rust recovery: seed 2 kill 0 (fsync): 758 acknowledged, commit 758 recovered (320 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 2 kill 1 (fsync): 154 acknowledged, commit 154 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 164 was_clean 0
+rust writer, C++ recovery: seed 2 kill 2 (none): 124 acknowledged, commit 125 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 366 was_clean 0
+C++ writer, rust recovery: seed 2 kill 1 (fsync): 181 acknowledged, commit 182 recovered (288 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 3 kill 0 (fsync): 28 acknowledged, commit 28 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 119 was_clean 0
+rust writer, rust recovery: seed 2 kill 0 (fsync): 4836 acknowledged, commit 4837 recovered (160 MiB of segments, 8 segment(s) reused)
+C++ writer, rust recovery: seed 2 kill 2 (none): 987 acknowledged, commit 987 recovered (320 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 2 kill 1 (fsync): 55 acknowledged, commit 55 recovered (32 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 3 kill 0 (fsync): 131 acknowledged, commit 131 recovered (288 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 2 kill 2 (fsync): 125 acknowledged, commit 125 recovered (32 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 3 kill 1 (fsync): 60 acknowledged, commit 60 recovered (192 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 2 kill 3 (fsync): 24 acknowledged, commit 24 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 3 kill 1 (fsync): 1119 acknowledged, commit 1119 recovered (64 MiB of segments, 0 segment(s) reused): recovered app_crash objects 856 was_clean 0
+C++ writer, rust recovery: seed 3 kill 2 (none): 1028 acknowledged, commit 1029 recovered (320 MiB of segments, 0 segment(s) reused)
+test a_killed_cpp_writer_is_recovered_by_the_rust ... ok
+rust writer, rust recovery: seed 2 kill 4 (none): 4510 acknowledged, commit 4510 recovered (160 MiB of segments, 7 segment(s) reused)
+power loss: seed 2 kill 1: 3428 acknowledged, commit 3428 recovered (128 MiB of segments, 4 segment(s) reused); 67 KiB of unflushed segment tails overwritten
+rust writer, rust recovery: seed 3 kill 0 (fsync): 686 acknowledged, commit 686 recovered (64 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 3 kill 2 (none): 7068 acknowledged, commit 7068 recovered (160 MiB of segments, 16 segment(s) reused): recovered app_crash objects 10861 was_clean 0
+test a_killed_rust_writer_is_recovered_by_the_cpp ... ok
+rust writer, rust recovery: seed 3 kill 1 (fsync): 131 acknowledged, commit 131 recovered (32 MiB of segments, 0 segment(s) reused)
+power loss: seed 3 kill 0: 20 acknowledged, commit 21 recovered (32 MiB of segments, 0 segment(s) reused); 2 KiB of unflushed segment tails overwritten
+rust writer, rust recovery: seed 3 kill 2 (fsync): 10239 acknowledged, commit 10240 recovered (160 MiB of segments, 26 segment(s) reused)
+rust writer, rust recovery: seed 3 kill 3 (fsync): 1571 acknowledged, commit 1571 recovered (128 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 3 kill 4 (none): 73 acknowledged, commit 73 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: 15 kills; segments reused before a kill, in all: 147
+test a_killed_rust_writer_is_recovered_by_the_rust ... ok
+power loss: seed 3 kill 1: 6450 acknowledged, commit 6451 recovered (128 MiB of segments, 10 segment(s) reused); 4 KiB of unflushed segment tails overwritten
+test a_power_loss_is_recovered_from_what_the_commits_flushed ... ok
+
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 50.71s
+
+     Running tests/interop.rs (target/debug/build/sal_art_ref/0735492a418cfda0/out/interop-0735492a418cfda0)
+
+running 12 tests
+interop[empty seed 1]: 0 keys scanned both ways, 0 gets, 305 absent, 3000 bound probes; objects [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; records [0, 0, 0, 0, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 0; generate 0.2s, check 0.1s
+interop[empty seed 2]: 0 keys scanned both ways, 0 gets, 307 absent, 3000 bound probes; objects [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; records [0, 0, 0, 0, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 0; generate 0.2s, check 0.1s
+interop[empty seed 3]: 0 keys scanned both ways, 0 gets, 312 absent, 3000 bound probes; objects [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; records [0, 0, 0, 0, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 0; generate 0.2s, check 0.1s
+test interop_empty ... ok
+interop[churn seed 1]: 121274 keys scanned both ways, 121274 gets, 1456 absent, 3000 bound probes; objects [0, 741, 0, 0, 0, 9, 1, 9, 0, 0, 0, 0, 6487, 19968, 0]; records [101306, 0, 858, 19110, 0, 0]; chunked 0; subtrees 0; empty pages 1; depth 4; generate 1.1s, check 0.4s
+interop[churn seed 2]: 121267 keys scanned both ways, 121267 gets, 1470 absent, 3000 bound probes; objects [0, 758, 0, 0, 0, 10, 1, 9, 0, 1, 0, 0, 6531, 19893, 0]; records [101374, 0, 870, 19023, 0, 0]; chunked 0; subtrees 0; empty pages 1; depth 4; generate 7.1s, check 0.3s
+interop[churn seed 3]: 121412 keys scanned both ways, 121412 gets, 1458 absent, 3000 bound probes; objects [0, 740, 0, 0, 0, 8, 1, 9, 0, 0, 0, 0, 6488, 20095, 0]; records [101317, 0, 850, 19245, 0, 0]; chunked 0; subtrees 0; empty pages 1; depth 4; generate 1.1s, check 0.4s
+test interop_churn ... ok
+interop[multiroot seed 1]: 28282 keys scanned both ways, 28282 gets, 3072 absent, 7000 bound probes; objects [0, 262, 0, 0, 0, 1, 1, 4, 0, 0, 0, 0, 1482, 14348, 0]; records [13934, 0, 0, 14348, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 3; generate 4.6s, check 0.2s
+interop[multiroot seed 2]: 11616 keys scanned both ways, 11616 gets, 3040 absent, 7000 bound probes; objects [0, 39, 0, 0, 0, 1, 3, 2, 0, 0, 0, 0, 614, 5901, 0]; records [5715, 0, 0, 5901, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 3; generate 0.2s, check 0.1s
+interop[multiroot seed 3]: 15267 keys scanned both ways, 15267 gets, 3055 absent, 7000 bound probes; objects [0, 123, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 809, 7649, 0]; records [7618, 0, 0, 7649, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 3; generate 0.2s, check 0.1s
+test interop_multiroot ... ok
+interop[dense seed 1]: 1429776 keys scanned both ways, 1429776 gets, 1588 absent, 4000 bound probes; objects [0, 10201, 0, 0, 0, 41, 37, 66, 0, 6, 8, 2, 38064, 0, 0]; records [1429776, 0, 0, 0, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 6; generate 1.9s, check 1.4s
+interop[dense seed 2]: 1389124 keys scanned both ways, 1389124 gets, 1606 absent, 4000 bound probes; objects [0, 10136, 0, 0, 0, 39, 40, 61, 0, 6, 8, 5, 37361, 0, 0]; records [1389124, 0, 0, 0, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 6; generate 2.0s, check 1.3s
+interop[dense seed 3]: 1415986 keys scanned both ways, 1415986 gets, 1569 absent, 4000 bound probes; objects [0, 10130, 0, 0, 0, 37, 42, 63, 0, 6, 7, 5, 38163, 0, 0]; records [1415986, 0, 0, 0, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 6; generate 1.9s, check 3.5s
+test interop_dense ... ok
+test a_damaged_store_gives_errors_not_panics has been running for over 60 seconds
+test interop_commits has been running for over 60 seconds
+test interop_large has been running for over 60 seconds
+test interop_one has been running for over 60 seconds
+test interop_prefix has been running for over 60 seconds
+test interop_random100k has been running for over 60 seconds
+test interop_subtree_typed has been running for over 60 seconds
+test refuses_stores_it_must_not_read has been running for over 60 seconds
+interop[commits seed 1]: 96430 keys scanned both ways, 96430 gets, 853 absent, 2000 bound probes; objects [0, 266, 0, 0, 0, 22, 0, 2, 0, 0, 0, 0, 4967, 50958, 0]; records [45472, 0, 0, 50958, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 3; generate 38.6s, check 0.3s
+interop[commits seed 2]: 96466 keys scanned both ways, 96466 gets, 843 absent, 2000 bound probes; objects [0, 268, 0, 0, 0, 21, 0, 2, 0, 0, 0, 0, 4991, 50946, 0]; records [45520, 0, 0, 50946, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 3; generate 22.0s, check 0.3s
+interop[commits seed 3]: 96426 keys scanned both ways, 96426 gets, 851 absent, 2000 bound probes; objects [0, 276, 0, 0, 0, 13, 0, 2, 0, 0, 0, 0, 4974, 50774, 0]; records [45652, 0, 0, 50774, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 3; generate 21.2s, check 0.3s
+test interop_commits ... ok
+interop[large seed 1]: 215 keys scanned both ways, 215 gets, 622 absent, 2000 bound probes; objects [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 23, 214, 4]; records [1, 0, 74, 140, 0, 0]; chunked 3; subtrees 0; empty pages 0; depth 2; generate 0.5s, check 0.6s
+interop[large seed 2]: 214 keys scanned both ways, 214 gets, 630 absent, 2000 bound probes; objects [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 26, 213, 4]; records [1, 0, 69, 144, 0, 0]; chunked 3; subtrees 0; empty pages 0; depth 2; generate 0.5s, check 0.6s
+interop[large seed 3]: 215 keys scanned both ways, 215 gets, 628 absent, 2000 bound probes; objects [0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 22, 213, 4]; records [2, 0, 79, 134, 0, 0]; chunked 3; subtrees 0; empty pages 0; depth 2; generate 0.5s, check 0.6s
+test interop_large ... ok
+interop[one seed 1]: 5 keys scanned both ways, 5 gets, 1124 absent, 5000 bound probes; objects [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 3, 0]; records [2, 0, 2, 1, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 0; generate 0.2s, check 0.1s
+interop[one seed 2]: 5 keys scanned both ways, 5 gets, 1090 absent, 5000 bound probes; objects [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 3, 0]; records [2, 0, 2, 1, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 0; generate 0.2s, check 0.1s
+interop[one seed 3]: 5 keys scanned both ways, 5 gets, 1077 absent, 5000 bound probes; objects [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 3, 0]; records [2, 0, 2, 1, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 0; generate 0.1s, check 0.1s
+test interop_one ... ok
+interop[prefix seed 1]: 6066 keys scanned both ways, 6066 gets, 493 absent, 1000 bound probes; objects [0, 723, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 983, 3363, 0]; records [2703, 0, 2126, 1237, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 115; generate 0.2s, check 0.1s
+interop[prefix seed 2]: 5556 keys scanned both ways, 5556 gets, 490 absent, 1000 bound probes; objects [0, 786, 0, 0, 0, 23, 0, 0, 0, 0, 0, 0, 999, 2872, 0]; records [2684, 0, 1676, 1196, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 148; generate 0.2s, check 0.1s
+interop[prefix seed 3]: 6127 keys scanned both ways, 6127 gets, 497 absent, 1000 bound probes; objects [0, 465, 0, 0, 0, 23, 0, 0, 0, 0, 0, 0, 708, 2164, 0]; records [3963, 0, 880, 1284, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 116; generate 0.2s, check 0.1s
+test interop_prefix ... ok
+interop[random100k seed 1]: 96560 keys scanned both ways, 96560 gets, 494 absent, 1000 bound probes; objects [0, 0, 0, 0, 0, 256, 0, 1, 0, 0, 0, 0, 6732, 72124, 0]; records [24436, 0, 14817, 57307, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 2; generate 0.6s, check 0.4s
+interop[random100k seed 2]: 96549 keys scanned both ways, 96549 gets, 494 absent, 1000 bound probes; objects [0, 1, 0, 0, 0, 255, 0, 1, 0, 0, 0, 0, 6735, 72002, 0]; records [24547, 0, 14721, 57281, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 2; generate 0.6s, check 0.4s
+interop[random100k seed 3]: 96516 keys scanned both ways, 96516 gets, 494 absent, 1000 bound probes; objects [0, 1, 0, 0, 0, 255, 0, 1, 0, 0, 0, 0, 6686, 71916, 0]; records [24600, 0, 14740, 57176, 0, 0]; chunked 0; subtrees 0; empty pages 0; depth 2; generate 0.6s, check 0.4s
+test interop_random100k ... ok
+interop[subtree_typed seed 1]: 22066 keys scanned both ways, 22066 gets, 493 absent, 6000 bound probes; objects [0, 264, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1016, 105, 0]; records [21674, 4, 7, 98, 283, 0]; chunked 0; subtrees 5; empty pages 0; depth 3; generate 0.2s, check 0.1s
+interop[subtree_typed seed 2]: 22076 keys scanned both ways, 22076 gets, 496 absent, 6000 bound probes; objects [0, 265, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1044, 116, 0]; records [21678, 4, 10, 106, 278, 0]; chunked 0; subtrees 5; empty pages 0; depth 3; generate 0.2s, check 0.1s
+interop[subtree_typed seed 3]: 22114 keys scanned both ways, 22114 gets, 496 absent, 6000 bound probes; objects [0, 264, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1029, 110, 0]; records [21720, 4, 10, 100, 280, 0]; chunked 0; subtrees 5; empty pages 0; depth 3; generate 0.2s, check 0.1s
+test interop_subtree_typed ... ok
+damage: 400 damaged stores (3815 live objects) read without a panic; 138 reported an error
+test a_damaged_store_gives_errors_not_panics ... ok
+test refuses_stores_it_must_not_read ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 123.22s
+
+     Running tests/writer_interop.rs (target/debug/build/sal_art_ref/a2cabcfe092234f1/out/writer_interop-a2cabcfe092234f1)
+
+running 20 tests
+test cpp_written_store::churn ... ok
+test cpp_written_store::empty ... ok
+test cpp_written_store::commits has been running for over 60 seconds
+test cpp_written_store::dense has been running for over 60 seconds
+test cpp_written_store::large has been running for over 60 seconds
+test cpp_written_store::multiroot has been running for over 60 seconds
+test cpp_written_store::one has been running for over 60 seconds
+test cpp_written_store::prefix has been running for over 60 seconds
+test cpp_written_store::random100k has been running for over 60 seconds
+test cpp_written_store::subtree_typed has been running for over 60 seconds
+test rust_written_store::churn has been running for over 60 seconds
+test rust_written_store::commits has been running for over 60 seconds
+test rust_written_store::dense has been running for over 60 seconds
+test rust_written_store::empty has been running for over 60 seconds
+test rust_written_store::large has been running for over 60 seconds
+test rust_written_store::multiroot has been running for over 60 seconds
+test rust_written_store::one has been running for over 60 seconds
+test rust_written_store::prefix has been running for over 60 seconds
+test rust_written_store::random100k has been running for over 60 seconds
+test rust_written_store::subtree_typed has been running for over 60 seconds
+test cpp_written_store::dense ... ok
+test cpp_written_store::commits ... ok
+test cpp_written_store::large ... ok
+test cpp_written_store::multiroot ... ok
+test cpp_written_store::one ... ok
+test cpp_written_store::random100k ... ok
+test cpp_written_store::prefix ... ok
+test cpp_written_store::subtree_typed ... ok
+test rust_written_store::churn ... ok
+test rust_written_store::commits ... ok
+test rust_written_store::dense ... ok
+test rust_written_store::empty ... ok
+test rust_written_store::large ... ok
+test rust_written_store::multiroot ... ok
+test rust_written_store::one ... ok
+test rust_written_store::prefix ... ok
+test rust_written_store::random100k ... ok
+test rust_written_store::subtree_typed ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 728.17s
+
+     Running tests/writer_limits.rs (target/debug/build/sal_art_ref/465ac199cf6a471c/out/writer_limits-465ac199cf6a471c)
+
+running 2 tests
+refused after 119 MiB in 124 values: /var/folders/x0/js1_f1mn4hx_5j9pmxhmgv340000gn/T/psitri-rust-writer-51465-full/db cannot give a write the 1 segment(s) it may need: the segment file is 128 MiB of at most 256 MiB, 0 segment(s) are free and 4 can be added
+full store compacted: CompactStats { segments: 4, objects_moved: 34, bytes_moved: 31204736, left_behind: 0 }; free segments 0 -> 4
+test nothing_is_left_when_everything_is_removed ... ok
+test a_full_store_refuses_writes_and_nothing_else ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.10s
+
+     Running tests/writer_model.rs (target/debug/build/sal_art_ref/ae1f782f468465bb/out/writer_model-ae1f782f468465bb)
+
+running 1 test
+model seed 11: 100001 operations, 4593 keys at the end, 1037 commits, 157 aborts, 408 snapshots, 18 reopens, object kinds seen {1, 5, 6, 7, 9, 10, 11, 12, 13, 14}
+model seed 12: 100078 operations, 3503 keys at the end, 1074 commits, 128 aborts, 423 snapshots, 21 reopens, object kinds seen {1, 5, 6, 7, 9, 10, 11, 12, 13, 14}
+model seed 13: 100098 operations, 4459 keys at the end, 1075 commits, 131 aborts, 432 snapshots, 20 reopens, object kinds seen {1, 5, 6, 7, 9, 10, 11, 12, 13, 14}
+test random_operations_against_a_btreemap ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.49s
+
+     Running tests/writer_smoke.rs (target/debug/build/sal_art_ref/44383e7744a27c1c/out/writer_smoke-44383e7744a27c1c)
+
+running 3 tests
+test a_new_header_is_what_the_cpp_constructs ... ok
+test an_empty_store_and_a_small_one_are_accepted_by_the_cpp ... ok
+test a_durable_store_survives_the_cpp_power_loss_recovery ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.14s
+
+   Doc-tests sal
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sal_art_ref
+
+running 3 tests
+test sal_art_ref/src/lib.rs - (line 10) - compile ... ok
+test sal_art_ref/src/lib.rs - (line 27) - compile ... ok
+test sal_art_ref/src/lib.rs - (line 49) - compile ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+exit 0

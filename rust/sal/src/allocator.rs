@@ -1,11 +1,28 @@
 //! `sal/allocator.hpp` and `src/allocator.cpp`: a store's files, its roots, the
 //! resolution of a `ptr_address` to an object, and, for a writer, the segments.
 //!
-//! What a C++ writer's background threads do is not here: there is no segment
-//! provider (a session takes a free segment, or grows the file, itself), no
-//! compactor (a segment whose objects have all died stays as it is until a C++
-//! owner compacts it), no release thread (the last reference to an object destroys
-//! it at once) and no read-bit decay (nothing is promoted to a pinned cache).
+//! # Threads
+//!
+//! An [`Allocator`] opened for writing is shared (`&Allocator`, it is `Sync`) by
+//! the sessions of any number of threads: one [`crate::AllocatorSession`] per
+//! thread that reads or writes, and the session of the compactor thread
+//! ([`crate::compactor`]). What they share is, as in C++:
+//!
+//! * atomics in the mapped files (control blocks, free maps, segment metadata,
+//!   the read locks and the queue of emptied segments, the root records);
+//! * the bytes of objects, which are immutable once another session can reach
+//!   them (see [`Reader::resolve`]);
+//! * process-local locks: one reader-writer lock per root for the load-and-retain
+//!   of [`crate::AllocatorSession::get_root`] against a commit's exchange
+//!   (`_root_object_mutex`), one mutex per root for its one writer
+//!   (`_write_mutex`), and one mutex for the segment provider's work.
+//!
+//! Of the C++ background threads there is the compactor. There is no segment
+//! provider thread (a session that needs a segment takes a free one, or grows the
+//! file, under the provider mutex; recycled segments are taken off the read-lock
+//! queue at the same moment), no release thread (the last reference to an object
+//! destroys it at once, on the releasing thread) and no read-bit decay (nothing
+//! is promoted to a pinned cache; nothing is `mlock`ed).
 //!
 //! Files of a store directory (C++ `allocator::allocator`):
 //!
@@ -28,6 +45,7 @@ use crate::control_block_alloc::ControlBlockAlloc;
 use crate::error::{Error, Result};
 use crate::implicit_ref_pool::ImplicitRefPool;
 use crate::mapped_memory::allocator_state as state;
+use crate::mapped_memory::read_lock_queue::ReadLockQueue;
 use crate::mapped_memory::segment::{os_page_size, Segment, SEGMENT_END_POS};
 use crate::mapping::{Mapping, MappingRw, MemRegion};
 use crate::numbers::{PtrAddress, TreeId, NULL_PTR_ADDRESS};
@@ -35,9 +53,10 @@ use crate::pod;
 use crate::shutdown_record::{self, ShutdownState};
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use core::sync::atomic::{AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 /// `allocator::root_object_record`: one slot of the `roots` file. Atomics in C++.
 #[derive(Clone, Copy, Debug)]
@@ -110,9 +129,10 @@ impl<'a> Object<'a> {
     }
 }
 
-/// C++ `object_type_ops`, as far as a writer without a compactor needs it: what an
-/// object of the engine's owns. Registered once, when the store is opened for
-/// writing (`register_type_ops`).
+/// C++ `object_type_ops`: what the allocator needs to know about the engine's
+/// objects. Registered once, when the store is opened for writing
+/// (`register_type_ops`). Called from any session's thread, the compactor's
+/// included.
 pub trait ObjectTypeOps: Send + Sync {
     /// `destroy`: the last reference to `obj` is gone. Give up every reference the
     /// object owns through `ctx`. The object's bytes are still intact; its space is
@@ -120,6 +140,49 @@ pub trait ObjectTypeOps: Send + Sync {
     fn destroy(&self, obj: Object<'_>, ctx: &mut DestroyContext<'_>) -> Result<()>;
     /// The header types this engine writes, bit `t` for type `t` (`types.bin`).
     fn registered_types(&self) -> u128;
+    /// `compact_size`: the bytes the compactor's copy of `obj` needs: a multiple
+    /// of the grain, at least a header, at most `obj.size()`.
+    fn compact_size(&self, obj: Object<'_>) -> u32 {
+        obj.size() as u32
+    }
+    /// `compact_to`: writes the content of `obj` into `dst`, whose length is
+    /// [`ObjectTypeOps::compact_size`] and whose first 16 bytes already are its
+    /// `alloc_header` (the same address, sequence and type, its own size, no
+    /// checksum): they must be left as they are. No other object may be read
+    /// (the C++ `passive_compact_to`: the compactor's copy is made from the
+    /// object's bytes alone). False when the copy could not be made: the object
+    /// then stays where it is and its segment is not recycled.
+    fn compact_to(&self, obj: Object<'_>, dst: &mut [u8]) -> bool {
+        if dst.len() != obj.size() {
+            return false;
+        }
+        dst[AllocHeader::SIZE..].copy_from_slice(&obj.bytes()[AllocHeader::SIZE..]);
+        true
+    }
+    /// The recovery walk (`recovery_hooks::walk`, else `visit_children`): calls
+    /// `retain` once for every reference `obj` owns. A node whose branch sets are
+    /// shared through the implicit reference pool takes its share of each set
+    /// through `ctx` and retains the branches of a set only when it is the set's
+    /// first owner, so that a shared set owns its branches once.
+    fn recovery_walk(&self, obj: Object<'_>, ctx: &mut RecoveryContext<'_>) -> Result<()>;
+}
+
+/// What [`ObjectTypeOps::recovery_walk`] reports through.
+pub struct RecoveryContext<'a> {
+    pub(crate) children: &'a mut Vec<PtrAddress>,
+    pub(crate) iref: &'a ImplicitRefPool,
+}
+impl RecoveryContext<'_> {
+    /// One reference `obj` owns.
+    pub fn retain(&mut self, child: PtrAddress) {
+        self.children.push(child);
+    }
+    /// `implicit_ref_pool::recovery_retain`: the walk reached one more owner of
+    /// the branch set `counter` stands for. True for the first: the caller then
+    /// retains the set's branches.
+    pub fn rr_retain(&mut self, counter: PtrAddress) -> Result<bool> {
+        self.iref.recovery_retain(counter)
+    }
 }
 
 /// What [`ObjectTypeOps::destroy`] releases through.
@@ -162,16 +225,34 @@ struct ReadWrite {
     iref: ImplicitRefPool,
     cfg: RuntimeConfig,
     ops: Box<dyn ObjectTypeOps>,
+    /// The segment provider's state, and the lock under which the segment file
+    /// grows and emptied segments come back from the read-lock queue.
+    provider: Mutex<Provider>,
+    /// Segment pages were made read-only (a sync mode above `none`).
+    protected: AtomicBool,
+    /// `_corruption_detected`: the compactor found an object that does not match
+    /// its checksum; writes are refused from then on.
+    corruption_detected: AtomicBool,
+    /// Sessions alive (an allocator is not closed under one).
+    sessions: AtomicU32,
+    /// Held while a segment is compacted (one compaction at a time).
+    compaction: Mutex<()>,
+    closed: bool,
+}
+
+/// What the C++ keeps in `mapped_memory::segment_provider` and its provider
+/// thread's members.
+#[derive(Default)]
+pub(crate) struct Provider {
     /// Segments that are nobody's and hold nothing: the provider's free map. Kept
     /// here; in the files a free segment is one whose state word says `free` and
     /// whose footer says nothing is allocated (what `repair_provider_state`
     /// rebuilds the map from on every open).
     free: BTreeSet<u32>,
-    /// A session exists (this step of the port has one at a time).
-    session_active: bool,
-    /// Segment pages were made read-only (a sync mode above `none`).
-    protected: bool,
-    closed: bool,
+    /// `_seg_promised`: free segments promised to sessions that announced a write
+    /// (`claim_segments`) and have not taken them yet. Nobody else takes a free
+    /// segment while no more are free than are promised.
+    promised: u64,
 }
 
 enum Files {
@@ -185,20 +266,114 @@ enum Files {
 
 /// `sal::allocator`: a store's files, its roots, and the resolution of a
 /// `ptr_address` to an object. Opened read-only (nothing is written anywhere) or
-/// read-write (one [`crate::AllocatorSession`] at a time allocates, counts
-/// references and commits; there are no background threads).
+/// read-write (sessions allocate, count references and commit; see the module
+/// documentation for what threads share).
+///
+/// # `Send` and `Sync`
+///
+/// Both hold (through the fields: the raw pointers are inside [`MemRegion`] and
+/// the mapping types, which state their own reasons). Everything reachable
+/// through `&Allocator` is an atomic of a mapped file, a lock, a field that
+/// does not change after open, or bytes handed out under the rules of
+/// [`Reader::resolve`]. What needs exclusive access (closing, recovery) takes
+/// `&mut Allocator`.
 pub struct Allocator {
     dir: PathBuf,
+    /// The segment file's mapping: its start never moves. For a writer the region
+    /// is the whole reservation, of which `segs_len` bytes are the file.
     segs: MemRegion,
+    /// Bytes of the segment file that are mapped. Stored (Release) after the file
+    /// grew and the new blocks are mapped; loaded (Acquire) to bound every access.
+    segs_len: AtomicUsize,
     roots: MemRegion,
     header: MemRegion,
     ptrs: ControlBlockAlloc,
     layout_stamp: u64,
     registered_types: Option<u128>,
-    /// The address of the object a session is changing in place, which `resolve`
-    /// refuses meanwhile (see [`crate::AllocatorSession::modify`]); null otherwise.
-    writing: AtomicU32,
+    /// `_root_object_mutex`: taken shared around a reader's load of a root record
+    /// and the retain of what it names, exclusive around a commit's exchange.
+    /// Without it the exchange can come between the two, the committer releases
+    /// the old root, and the reader retains a freed object.
+    root_object_mutex: Box<[RwLock<()>]>,
+    /// `_write_mutex`: held by the one transaction that may write a root.
+    write_mutex: Box<[Mutex<()>]>,
     files: Files,
+}
+
+/// A handle through which objects are read: `&Allocator` together with the
+/// permission to dereference addresses. It is given by
+///
+/// * a session, which takes its read lock when it hands one out and keeps it
+///   until the session is next borrowed mutably
+///   ([`crate::AllocatorSession::reader`]): every slice read through the reader
+///   borrows the session, so none of them is alive when the lock is given back;
+/// * a store opened read-only ([`Allocator::read_only_reader`]), where nothing
+///   moves and nothing is recycled.
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    alloc: &'a Allocator,
+    /// The address of the object the session is changing in place, which
+    /// `resolve` refuses meanwhile (see [`crate::AllocatorSession::modify`]).
+    writing: PtrAddress,
+}
+impl<'a> Reader<'a> {
+    pub(crate) fn new(alloc: &'a Allocator, writing: PtrAddress) -> Self {
+        Reader { alloc, writing }
+    }
+    /// The store (roots, statistics). Objects are read through `resolve`.
+    #[inline(always)]
+    pub fn allocator(&self) -> &'a Allocator {
+        self.alloc
+    }
+    /// The control block word of `address`.
+    #[inline(always)]
+    pub fn control_block(&self, address: PtrAddress) -> Option<ControlBlockData> {
+        self.alloc.ptrs.get(address)
+    }
+    /// `allocator_session::get_ref`: the object `address` names.
+    ///
+    /// Checked on every call, so that a damaged file gives an error and not a read
+    /// out of bounds: the address has a control block; the block's reference count
+    /// is not zero; the object's header lies inside the segment file; its `size()`
+    /// is a multiple of 128, not zero, and ends inside the object area of its
+    /// segment; and the header carries `address` (every object records the address
+    /// it was allocated for). Not checked: the object's checksum.
+    ///
+    /// # Why the bytes may be held as a slice
+    ///
+    /// The slice lives as long as the reader's borrow, during which the read lock
+    /// is held (or the store is read-only). Two things could change bytes under it:
+    ///
+    /// * *The segment is recycled and written again.* A segment is recycled only
+    ///   after the compactor has redirected every live object out of it and every
+    ///   session that held its read lock at that moment has given it back
+    ///   ([`crate::mapped_memory`]'s read-lock queue): not while this lock is held.
+    /// * *The object is changed in place.* A session changes an object in place
+    ///   only when it holds the single reference to it and to every object on the
+    ///   path from its working root ([`crate::AllocatorSession::modify`]), so no
+    ///   other session can have read the address out of an object it reaches; and
+    ///   the changing session's own reader refuses the address meanwhile.
+    ///
+    /// The second rests on a rule the compiler does not check, the one the C++
+    /// rests on: **an address passed to `resolve` was read from a root the session
+    /// holds a reference to, or from an object so reached.** An address made up
+    /// from a number may name an object another session is building or changing,
+    /// and reading it is a data race.
+    #[inline(always)]
+    pub fn resolve(&self, address: PtrAddress) -> Result<Object<'a>> {
+        let Some(cb) = self.alloc.ptrs.get(address) else {
+            return Err(self.alloc.bad_address(address, "has no control block"));
+        };
+        if cb.ref_count() == 0 {
+            return Err(self
+                .alloc
+                .bad_address(address, "names a freed object (reference count 0)"));
+        }
+        if address == self.writing {
+            return Err(self.alloc.bad_address(address, "is being modified"));
+        }
+        self.alloc.object_at(address, cb.loc().absolute_address())
+    }
 }
 
 /// `storage_usage`, as far as this port works it out.
@@ -208,7 +383,8 @@ pub struct StorageUsage {
     pub size_bytes: u64,
     /// `max_database_size`, bounded by the address space reserved at open.
     pub configured_bytes: u64,
-    /// Segments that exist and are free.
+    /// Segments that exist, are free, and are not promised to a session that
+    /// announced a write.
     pub free_segments: u64,
     /// Segments the file could still grow by, within the configured size and the disk.
     pub growable_segments: u64,
@@ -278,12 +454,14 @@ impl Allocator {
         Ok(Allocator {
             dir: dir.to_path_buf(),
             segs: segs.region(),
+            segs_len: AtomicUsize::new(segs.len()),
             roots: roots.region(),
             header: header.region(),
             ptrs,
             layout_stamp: stamp,
             registered_types,
-            writing: AtomicU32::new(u32::MAX),
+            root_object_mutex: root_locks(),
+            write_mutex: write_locks(),
             files: Files::ReadOnly {
                 _segs: segs,
                 _roots: roots,
@@ -392,12 +570,14 @@ impl Allocator {
         let mut this = Allocator {
             dir: dir.to_path_buf(),
             segs: segs.region(),
+            segs_len: AtomicUsize::new(segs.file_size()),
             roots: roots.region(),
             header: h,
             ptrs,
             layout_stamp: state::NATIVE_LAYOUT_STAMP,
             registered_types: Some(merged),
-            writing: AtomicU32::new(u32::MAX),
+            root_object_mutex: root_locks(),
+            write_mutex: write_locks(),
             files: Files::ReadWrite(Box::new(ReadWrite {
                 segs,
                 roots,
@@ -406,15 +586,16 @@ impl Allocator {
                 iref,
                 cfg,
                 ops,
-                free: BTreeSet::new(),
-                session_active: false,
-                protected: false,
+                provider: Mutex::new(Provider::default()),
+                protected: AtomicBool::new(false),
+                corruption_detected: AtomicBool::new(false),
+                sessions: AtomicU32::new(0),
+                compaction: Mutex::new(()),
                 closed: false,
             })),
         };
         this.store_config(&cfg);
         this.reset_process_state();
-        this.process_recycled_segments();
         this.repair_provider_state();
         if let Files::ReadWrite(rw) = &this.files {
             rw.segs.advise_random();
@@ -437,6 +618,33 @@ impl Allocator {
     /// Whether the store was opened read-only.
     pub fn read_only(&self) -> bool {
         matches!(self.files, Files::ReadOnly { .. })
+    }
+    /// A reader of a store that was opened read-only: nothing moves and nothing is
+    /// recycled there, so no read lock is needed. `None` for a store opened for
+    /// writing, whose objects are read through a session
+    /// ([`crate::AllocatorSession::reader`]).
+    pub fn read_only_reader(&self) -> Option<Reader<'_>> {
+        self.read_only()
+            .then(|| Reader::new(self, NULL_PTR_ADDRESS))
+    }
+    fn provider(&self) -> MutexGuard<'_, Provider> {
+        // A panic while the lock was held leaves the set as it was after the last
+        // completed insert or removal: usable.
+        self.rw().provider.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(crate) fn compaction_lock(&self) -> MutexGuard<'_, ()> {
+        self.rw()
+            .compaction
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+    pub(crate) fn read_lock_queue(&self) -> ReadLockQueue {
+        ReadLockQueue::new(self.header)
+    }
+    /// The bytes of the segment file that are mapped.
+    #[inline(always)]
+    pub(crate) fn segs_len(&self) -> usize {
+        self.segs_len.load(Acquire)
     }
 
     /// `_mapped_state->_config = cfg`, field by field (the padding is left zero),
@@ -461,8 +669,14 @@ impl Allocator {
             at + offset_of!(C, write_protect_on_commit),
             cfg.write_protect_on_commit,
         );
-        h.write::<u8>(at + offset_of!(C, checksum_on_commit), cfg.checksum_on_commit);
-        h.write::<u8>(at + offset_of!(C, checksum_on_compact), cfg.checksum_on_compact);
+        h.write::<u8>(
+            at + offset_of!(C, checksum_on_commit),
+            cfg.checksum_on_commit,
+        );
+        h.write::<u8>(
+            at + offset_of!(C, checksum_on_compact),
+            cfg.checksum_on_compact,
+        );
         h.write::<u8>(
             at + offset_of!(C, update_checksum_on_upsert),
             cfg.update_checksum_on_upsert,
@@ -488,7 +702,10 @@ impl Allocator {
             cfg.compact_unpinned_unused_threshold_mb,
         );
         h.write::<i64>(at + offset_of!(C, max_database_size), cfg.max_database_size);
-        h.write::<i64>(at + offset_of!(C, min_free_disk_space), cfg.min_free_disk_space);
+        h.write::<i64>(
+            at + offset_of!(C, min_free_disk_space),
+            cfg.min_free_disk_space,
+        );
         h.write::<u64>(
             state::cache_difficulty::TOTAL_CACHE_SIZE,
             cfg.max_pinned_cache_size_mb.wrapping_mul(MB),
@@ -522,32 +739,28 @@ impl Allocator {
             h.write::<u32>(sd::SESSION_SEG_SEQ + i * 4, 0);
             h.write::<u64>(sd::TOTAL_BYTES_WRITTEN + i * 8, 0);
         }
-        let end = h.atomic_u64(rlq::RECYCLED_PUSH_POS).load(Relaxed) as u32;
-        for i in 0..64 {
-            // unlock (low half all ones), then broadcast_end_ptr (high half)
-            h.atomic_u64(rlq::SESSION_LOCKS + i * rlq::SESSION_LOCK_STRIDE)
-                .store(((end as u64) << 32) | u32::MAX as u64, Relaxed);
-        }
+        let _ = rlq::SESSION_LOCKS;
+        self.read_lock_queue().reset_all_session_locks();
     }
 
-    fn meta_flags(&self, seg: u32) -> &AtomicU32 {
+    pub(crate) fn meta_flags(&self, seg: u32) -> &AtomicU32 {
         use state::segment_meta as m;
         self.header
             .atomic_u32(state::OFFSET_SEGMENT_DATA + seg as usize * m::SIZE + m::FLAGS)
     }
-    fn meta_freed(&self, seg: u32) -> &AtomicU32 {
+    pub(crate) fn meta_freed(&self, seg: u32) -> &AtomicU32 {
         use state::segment_meta as m;
         self.header
             .atomic_u32(state::OFFSET_SEGMENT_DATA + seg as usize * m::SIZE + m::FREED_SPACE)
     }
-    fn meta_vage(&self, seg: u32) -> &AtomicU64 {
+    pub(crate) fn meta_vage(&self, seg: u32) -> &AtomicU64 {
         use state::segment_meta as m;
         self.header
             .atomic_u64(state::OFFSET_SEGMENT_DATA + seg as usize * m::SIZE + m::VAGE)
     }
     /// `segment_meta::enter`: moves the segment to a state of its life cycle,
     /// keeping `pinned`.
-    fn meta_enter(&self, seg: u32, new_state: u32) {
+    pub(crate) fn meta_enter(&self, seg: u32, new_state: u32) {
         use state::segment_meta::PINNED;
         let flags = self.meta_flags(seg);
         let mut cur = flags.load(Relaxed);
@@ -562,27 +775,63 @@ impl Allocator {
     }
     /// Number of segments in the `segs` file.
     pub fn segment_count(&self) -> u64 {
-        self.segs.len() as u64 / SEGMENT_SIZE
+        self.segs_len() as u64 / SEGMENT_SIZE
+    }
+    /// `segment_meta::may_compact`: read-only and in no other state. (Acquire: the
+    /// state word hands the segment from its session to the compactor; see
+    /// `meta_enter`.)
+    pub(crate) fn may_compact(&self, seg: u32) -> bool {
+        self.meta_flags(seg).load(Acquire) & !state::segment_meta::PINNED
+            == state::segment_meta::READ_ONLY
     }
 
-    /// `provider_process_recycled_segments`, at open: segments the compactor of an
-    /// earlier owner emptied and queued for the provider become free. No reader of
-    /// this process holds a lock (there is no session yet), so all of them may.
-    fn process_recycled_segments(&mut self) {
-        use state::read_lock_queue as rlq;
-        let h = self.header;
-        let push = h.atomic_u64(rlq::RECYCLED_PUSH_POS).load(Relaxed);
-        let mut read = h.atomic_u64(rlq::RECYCLED_READ_POS).load(Relaxed);
+    /// `provider_process_recycled_segments`: segments the compactor emptied and
+    /// queued come back as free, once no session that held its read lock when
+    /// they were queued still holds it. A segment that comes back has no reader
+    /// left: its footer is made writable again (it was synced, so its pages are
+    /// read-only when a sync mode protects them) and says "nothing allocated",
+    /// its state word says `free`.
+    ///
+    /// The C++ provider thread also gives the segment's blocks back to the
+    /// filesystem (`punch_hole`) while the store can still grow; this port keeps
+    /// them (what the C++ does on a store that cannot grow) and reuses the
+    /// segment of the lowest number first.
+    fn provider_process_recycled_segments(&self, p: &mut Provider) -> Result<()> {
+        let q = self.read_lock_queue();
         let count = self.segment_count();
-        while read < push && push - read <= rlq::RECYCLED_CAPACITY as u64 {
-            let seg = h.read::<u32>(rlq::RECYCLED_BUF + 4 * (read as usize % rlq::RECYCLED_CAPACITY));
-            read += 1;
-            if (seg as u64) < count {
+        let mut segs = [0u32; 256];
+        loop {
+            let available = q.available_to_pop() as usize;
+            if available == 0 {
+                return Ok(());
+            }
+            let n = q.pop_recycled_segments(&mut segs[..available.min(256)]);
+            for &seg in &segs[..n] {
+                if (seg as u64) >= count {
+                    continue;
+                }
+                if self.rw().protected.load(Relaxed) {
+                    self.rw().segs.protect(
+                        seg as usize * SEGMENT_SIZE as usize,
+                        SEGMENT_SIZE as usize,
+                        true,
+                    )?;
+                }
                 self.segment(seg).set_alloc_pos(0);
                 self.meta_enter(seg, state::segment_meta::FREE);
+                p.free.insert(seg);
+            }
+            if n == 0 {
+                return Ok(());
             }
         }
-        h.atomic_u64(rlq::RECYCLED_READ_POS).store(read, Relaxed);
+    }
+    /// Takes emptied segments off the read-lock queue (see
+    /// `provider_process_recycled_segments`): the compactor calls it between
+    /// segments, so that what it emptied is reusable before a writer needs it.
+    pub(crate) fn recycle_segments(&self) -> Result<()> {
+        let mut p = self.provider();
+        self.provider_process_recycled_segments(&mut p)
     }
 
     /// `repair_provider_state`: which segments are free. A segment is free when its
@@ -592,7 +841,7 @@ impl Allocator {
     /// emptied (this port keeps the free set in process memory, and pins nothing),
     /// which leaves exactly what the next `repair_provider_state`, here or in C++,
     /// rebuilds the same set from.
-    fn repair_provider_state(&mut self) {
+    pub(crate) fn repair_provider_state(&mut self) {
         use state::provider as p;
         use state::segment_meta as m;
         let h = self.header;
@@ -627,12 +876,17 @@ impl Allocator {
         for seg in 0..count {
             self.meta_flags(seg).fetch_and(!m::PINNED, Relaxed);
         }
-        self.rw_mut().free = free;
+        let mut p = self.provider();
+        p.free = free;
+        // Segments an earlier owner's compactor emptied and queued: no session of
+        // this process holds a lock yet, so all of them come back.
+        let _ = self.provider_process_recycled_segments(&mut p);
     }
 
     /// Where the store stands against its limits (`evaluate_limits`).
     pub fn storage(&self) -> StorageUsage {
         let rw = self.rw();
+        let free_segments = self.free_segment_count();
         let size = rw.segs.file_size() as u64;
         let address_space = rw.segs.max_blocks() as u64 * SEGMENT_SIZE;
         let configured = (rw.cfg.max_database_size.max(0) as u64).min(address_space);
@@ -647,46 +901,116 @@ impl Allocator {
         StorageUsage {
             size_bytes: size,
             configured_bytes: configured,
-            free_segments: rw.free.len() as u64,
+            free_segments,
             growable_segments: room,
             allocated_objects: self.ptrs.total_allocations(),
         }
     }
 
-    /// Makes a free segment exist: one more block of the file. False when the
-    /// limits or the filesystem do not allow it.
-    pub(crate) fn grow_one_segment(&mut self) -> Result<bool> {
+    /// A segment for a session that holds no promise and found none free: one
+    /// more block of the file, taken at once (so that no other session gets it
+    /// in between). `None` when the store cannot grow.
+    pub(crate) fn grow_and_take_segment(&self) -> Result<Option<u32>> {
         if self.storage().growable_segments == 0 {
+            return Ok(None);
+        }
+        {
+            let mut p = self.provider();
+            if !self.grow_locked(&mut p)? {
+                return Ok(None);
+            }
+            // one more is free than before: this caller's
+            p.promised += 1;
+        }
+        self.take_segment(true)
+    }
+    /// Makes a free segment exist: one more block of the file. False when the
+    /// filesystem does not allow it (the caller has looked at the limits).
+    fn grow_locked(&self, p: &mut Provider) -> Result<bool> {
+        let rw = self.rw();
+        let n = rw.segs.num_blocks();
+        if !rw.segs.grow(n + 1)? {
             return Ok(false);
         }
-        let n = self.segment_count() as u32;
-        if !self.rw_mut().segs.grow(n + 1)? {
-            return Ok(false);
-        }
-        self.segs = self.rw().segs.region();
-        // a block the file grew by: nothing in it, nobody's
-        self.segment(n).set_alloc_pos(0);
+        // a block the file grew by: nothing in it, nobody's. Its footer and state
+        // are written before the new size is published to readers.
+        let s = Segment::new(self.segs, n);
+        s.set_alloc_pos(0);
         self.meta_enter(n, state::segment_meta::FREE);
         self.meta_freed(n).store(0, Relaxed);
-        self.rw_mut().free.insert(n);
+        self.segs_len.store(rw.segs.file_size(), Release);
+        p.free.insert(n);
         Ok(true)
     }
+    /// Segments that exist, are free and are promised to nobody, after taking
+    /// back what the compactor emptied and no reader holds any more.
     pub(crate) fn free_segment_count(&self) -> u64 {
-        self.rw().free.len() as u64
+        let mut p = self.provider();
+        let _ = self.provider_process_recycled_segments(&mut p);
+        (p.free.len() as u64).saturating_sub(p.promised)
+    }
+    /// `claim_segments(count, role)`: promises a session that holds `held`
+    /// promises `want` segments in all, adding segments to the file until that
+    /// many are free beyond what other sessions were promised. False when the
+    /// store cannot be given them (nothing is promised then). Only segments that
+    /// exist with their storage are promised: the session's later allocations
+    /// cannot find the store full.
+    pub(crate) fn claim_segments(&self, held: u64, want: u64) -> Result<bool> {
+        if want <= held {
+            return Ok(true);
+        }
+        let mut room = self.storage().growable_segments;
+        let mut p = self.provider();
+        self.provider_process_recycled_segments(&mut p)?;
+        let others = p.promised.saturating_sub(held);
+        while (p.free.len() as u64) < others + want {
+            if room == 0 || !self.grow_locked(&mut p)? {
+                return Ok(false);
+            }
+            room -= 1;
+        }
+        p.promised += want - held;
+        Ok(true)
+    }
+    /// `return_claims(count)`.
+    pub(crate) fn return_claims(&self, count: u64) {
+        if count != 0 {
+            let mut p = self.provider();
+            p.promised = p.promised.saturating_sub(count);
+        }
     }
 
     /// `provider_prepare_segment` and `get_new_segment`: takes the free segment of
     /// the lowest number and hands it out empty, sequenced, in the state `active`.
     /// `None` when no segment is free (the session's admission makes them exist).
-    pub(crate) fn take_segment(&mut self) -> Result<Option<u32>> {
-        let Some(seg) = self.rw_mut().free.pop_first() else {
-            return Ok(None);
+    ///
+    /// `promised`: the session holds a promise for the segment (`claim_segments`).
+    /// Without one, a free segment is taken only while more are free than are
+    /// promised to others.
+    pub(crate) fn take_segment(&self, promised: bool) -> Result<Option<u32>> {
+        let seg = {
+            let mut p = self.provider();
+            self.provider_process_recycled_segments(&mut p)?;
+            if !promised && p.free.len() as u64 <= p.promised {
+                return Ok(None);
+            }
+            let Some(seg) = p.free.pop_first() else {
+                return Ok(None);
+            };
+            if promised {
+                p.promised = p.promised.saturating_sub(1);
+            }
+            seg
         };
-        if self.rw().protected {
+        // From here the segment is this caller's alone: it is in no set, and its
+        // state word (free) keeps the compactor away until the session publishes it.
+        if self.rw().protected.load(Relaxed) {
             // disable_segment_write_protection
-            self.rw()
-                .segs
-                .protect(seg as usize * SEGMENT_SIZE as usize, SEGMENT_SIZE as usize, true)?;
+            self.rw().segs.protect(
+                seg as usize * SEGMENT_SIZE as usize,
+                SEGMENT_SIZE as usize,
+                true,
+            )?;
         }
         let now = now_msec();
         let s = self.segment(seg);
@@ -697,7 +1021,8 @@ impl Allocator {
                 .atomic_u32(state::provider::NEXT_ALLOC_SEQ)
                 .fetch_add(1, Relaxed),
         );
-        // allocated_by_session
+        // added_to_provider_queue, allocated_by_session
+        self.meta_enter(seg, state::segment_meta::QUEUED);
         self.meta_enter(seg, state::segment_meta::ACTIVE);
         self.meta_freed(seg).store(0, Relaxed);
         Ok(Some(seg))
@@ -723,18 +1048,21 @@ impl Allocator {
         self.meta_flags(seg).load(Relaxed)
     }
 
-    pub(crate) fn rw_parts(&mut self) -> RwParts<'_> {
-        let Files::ReadWrite(rw) = &mut self.files else {
-            panic!("the store is open read-only");
-        };
-        RwParts {
-            segs: &rw.segs,
-            protected: &mut rw.protected,
-        }
+    /// The segment file, for `mprotect` and `msync` of a session's own pages.
+    pub(crate) fn segs_file(&self) -> &BlockAllocator {
+        &self.rw().segs
+    }
+    /// Notes that segment pages were made read-only: a segment handed out again
+    /// must be made writable first.
+    pub(crate) fn set_protected(&self) {
+        self.rw().protected.store(true, Relaxed);
     }
     pub(crate) fn ops_and_iref(&self) -> (&dyn ObjectTypeOps, &ImplicitRefPool) {
         let rw = self.rw();
         (rw.ops.as_ref(), &rw.iref)
+    }
+    pub(crate) fn ops(&self) -> &dyn ObjectTypeOps {
+        self.rw().ops.as_ref()
     }
     pub(crate) fn config_rw(&self) -> RuntimeConfig {
         self.rw().cfg
@@ -742,24 +1070,43 @@ impl Allocator {
     pub(crate) fn iref(&self) -> &ImplicitRefPool {
         &self.rw().iref
     }
-    pub(crate) fn ptrs_mut(&mut self) -> &mut ControlBlockAlloc {
-        &mut self.ptrs
-    }
     pub(crate) fn segs_region(&self) -> MemRegion {
         self.segs
     }
     pub(crate) fn roots_region(&self) -> MemRegion {
         self.roots
     }
-    pub(crate) fn set_writing(&self, address: PtrAddress) {
-        self.writing.store(address.0, Relaxed);
+    pub(crate) fn header_region(&self) -> MemRegion {
+        self.header
+    }
+    /// `corruption_detected()`: the compactor found an object whose bytes do not
+    /// match its checksum. Writers check it before they start a transaction.
+    pub fn corruption_detected(&self) -> bool {
+        match &self.files {
+            Files::ReadWrite(rw) => rw.corruption_detected.load(Relaxed),
+            Files::ReadOnly { .. } => false,
+        }
+    }
+    /// `signal_corruption()`.
+    pub(crate) fn signal_corruption(&self) {
+        self.rw().corruption_detected.store(true, Relaxed);
+    }
+    /// `_root_object_mutex[ro]`.
+    pub(crate) fn root_lock(&self, ro: u32) -> &RwLock<()> {
+        &self.root_object_mutex[ro as usize]
+    }
+    /// `_write_mutex[ro]`.
+    pub(crate) fn root_write_lock(&self, ro: u32) -> &Mutex<()> {
+        &self.write_mutex[ro as usize]
     }
 
-    /// `alloc_session_num` for the one session this port has at a time.
-    pub(crate) fn begin_session(&mut self) -> Result<u32> {
-        if self.rw().session_active || self.rw().closed {
+    /// `alloc_session_num`: one of the 64 session numbers (a bit of
+    /// `session_data::free_sessions`), and with it a read lock and the session's
+    /// slots in the mapped state.
+    pub(crate) fn begin_session(&self) -> Result<u32> {
+        if self.read_only() || self.rw().closed {
             return Err(Error::InvalidArgument(
-                "this port of the allocator has one session at a time, and none after close".into(),
+                "sessions exist on a store that is open for writing and not closed".into(),
             ));
         }
         let free = self.header.atomic_u64(state::session_data::FREE_SESSIONS);
@@ -776,15 +1123,15 @@ impl Allocator {
                 Err(now) => bits = now,
             }
         };
-        self.rw_mut().session_active = true;
+        self.rw().sessions.fetch_add(1, Relaxed);
         Ok(num)
     }
     /// `release_session_num`.
-    pub(crate) fn end_session(&mut self, num: u32) {
+    pub(crate) fn end_session(&self, num: u32) {
         self.header
             .atomic_u64(state::session_data::FREE_SESSIONS)
             .fetch_or(1u64 << num, Relaxed);
-        self.rw_mut().session_active = false;
+        self.rw().sessions.fetch_sub(1, Relaxed);
     }
     /// `session_data::next_session_segment_seq`.
     pub(crate) fn next_session_segment_seq(&self, session: u32) -> u32 {
@@ -804,6 +1151,13 @@ impl Allocator {
         use state::read_lock_queue as rlq;
         self.header
             .atomic_u64(rlq::SESSION_LOCKS + session as usize * rlq::SESSION_LOCK_STRIDE)
+    }
+    /// Sessions alive.
+    pub fn session_count(&self) -> u32 {
+        match &self.files {
+            Files::ReadWrite(rw) => rw.sessions.load(Relaxed),
+            Files::ReadOnly { .. } => 0,
+        }
     }
 
     /// `allocator::sync(st)`: the commit's flush of what is not per session. The
@@ -837,22 +1191,28 @@ impl Allocator {
         if self.read_only() || self.rw().closed {
             return Ok(());
         }
-        if self.rw().session_active {
+        if self.rw().sessions.load(Relaxed) != 0 {
             return Err(Error::InvalidArgument(
                 "a session outlived its allocator's close".into(),
             ));
         }
+        // No session is alive, so no read lock is held: everything the compactor
+        // queued comes back before the free tail is cut.
+        self.read_lock_queue().reset_all_session_locks();
+        self.recycle_segments()?;
         // truncate_free_tail_stopped
         let mut keep = self.segment_count() as u32;
-        while keep > 0 && self.rw().free.contains(&(keep - 1)) {
-            keep -= 1;
+        {
+            let mut p = self.provider();
+            while keep > 0 && p.free.contains(&(keep - 1)) {
+                keep -= 1;
+            }
+            p.free.retain(|&s| s < keep);
         }
         if (keep as u64) < self.segment_count() {
-            let count = self.segment_count() as u32;
-            self.rw_mut().free.retain(|&s| s < keep);
-            let _ = count;
             self.rw_mut().segs.truncate(keep)?;
-            self.segs = self.rw().segs.region();
+            let len = self.rw().segs.file_size();
+            self.segs_len.store(len, Release);
         }
         // sync_control_state
         let st = SyncType::from_raw(self.rw().cfg.sync_mode).unwrap_or(SyncType::None);
@@ -901,7 +1261,8 @@ impl Allocator {
             update_checksum_on_upsert: h.read::<u8>(at + offset_of!(C, update_checksum_on_upsert)),
             validate_checksum_on_compact: h
                 .read::<u8>(at + offset_of!(C, validate_checksum_on_compact)),
-            update_checksum_on_compact: h.read::<u8>(at + offset_of!(C, update_checksum_on_compact)),
+            update_checksum_on_compact: h
+                .read::<u8>(at + offset_of!(C, update_checksum_on_compact)),
             update_checksum_on_modify: h.read::<u8>(at + offset_of!(C, update_checksum_on_modify)),
             compact_pinned_unused_threshold_mb: h
                 .read::<u8>(at + offset_of!(C, compact_pinned_unused_threshold_mb)),
@@ -952,41 +1313,10 @@ impl Allocator {
         self.ptrs.get(address)
     }
 
-    /// `allocator_session::get_ref`: the object `address` names.
-    ///
-    /// Checked on every call, so that a damaged file gives an error and not a read
-    /// out of bounds: the address has a control block; the block's reference count
-    /// is not zero; the object's header lies inside the segment file; its `size()`
-    /// is a multiple of 128, not zero, and ends inside the object area of its
-    /// segment; and
-    /// the header carries `address` (every object records the address it was
-    /// allocated for). Not checked: the object's checksum.
-    ///
-    /// # Who may hold the bytes
-    ///
-    /// The slice is borrowed from the allocator. In a store open read-only nothing
-    /// writes. In a store open read-write the only writer is the session, which
-    /// holds the allocator mutably: its reads borrow it shared and end before its
-    /// next write, and the one object a write changes in place is refused here
-    /// while it is being changed.
-    #[inline(always)]
-    pub fn resolve(&self, address: PtrAddress) -> Result<Object<'_>> {
-        let Some(cb) = self.ptrs.get(address) else {
-            return Err(self.bad_address(address, "has no control block"));
-        };
-        if cb.ref_count() == 0 {
-            return Err(self.bad_address(address, "names a freed object (reference count 0)"));
-        }
-        if address.0 == self.writing.load(Relaxed) {
-            return Err(self.bad_address(address, "is being modified"));
-        }
-        self.object_at(address, cb.loc().absolute_address())
-    }
-
     /// The object at byte `offset` of the segment file, which must carry `address`.
     #[inline(always)]
     pub(crate) fn object_at(&self, address: PtrAddress, offset: u64) -> Result<Object<'_>> {
-        let len = self.segs.len() as u64;
+        let len = self.segs_len() as u64;
         if offset >= len || len - offset < AllocHeader::SIZE as u64 {
             return Err(self.bad_address(address, "is located beyond the segment file"));
         }
@@ -1004,11 +1334,12 @@ impl Allocator {
             return Err(self.bad_address(address, "is located at another object"));
         }
         Ok(Object {
-            // SAFETY: the range lies inside the mapped segment file (just checked).
-            // No `&mut` to it exists: object bytes are only written by a session's
-            // allocation (bytes no control block points at yet) and modification
-            // (refused above through `writing`), both of which hold the allocator
-            // mutably and so cannot overlap a borrow of this slice from outside.
+            // SAFETY: the range lies inside the mapped segment file (just checked;
+            // the file only shrinks under `&mut self`). That nothing writes these
+            // bytes while the slice is alive is the caller's to ensure: see
+            // `Reader::resolve` for the two rules (the read lock; no in-place
+            // change of what another session can reach), and the session for the
+            // bytes of its own allocations and modifications.
             bytes: unsafe { self.segs.slice(offset, size as usize) },
             header_type: header.header_type(),
         })
@@ -1032,10 +1363,11 @@ impl Drop for Allocator {
     }
 }
 
-/// What a session needs of the allocator's segment file while it holds it.
-pub(crate) struct RwParts<'a> {
-    pub(crate) segs: &'a BlockAllocator,
-    pub(crate) protected: &'a mut bool,
+fn root_locks() -> Box<[RwLock<()>]> {
+    (0..ROOT_COUNT).map(|_| RwLock::new(())).collect()
+}
+fn write_locks() -> Box<[Mutex<()>]> {
+    (0..ROOT_COUNT).map(|_| Mutex::new(())).collect()
 }
 
 pub(crate) fn destroy_context<'a>(

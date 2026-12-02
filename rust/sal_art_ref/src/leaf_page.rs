@@ -25,7 +25,7 @@ use crate::key_val_node::KeyValNode;
 use crate::versioned::{tail_slice, Paged};
 use core::cmp::Ordering;
 use core::mem::{offset_of, size_of};
-use sal::{pod, Allocator, Error, PtrAddress, Result};
+use sal::{pod, Error, PtrAddress, Reader, Result};
 
 /// `sal_art_ref::leaf_page`, the fixed part.
 #[derive(Clone, Copy)]
@@ -262,17 +262,12 @@ impl<'a> LeafPage<'a> {
     }
 
     /// The full key of a `vt_extern` record: the key of its `key_val_node`.
-    fn extern_key(&self, alloc: &'a Allocator, rec: &Record<'a>) -> Result<&'a [u8]> {
+    fn extern_key(&self, alloc: Reader<'a>, rec: &Record<'a>) -> Result<&'a [u8]> {
         Ok(KeyValNode::open(alloc.resolve(self.external_addr(rec)?)?)?.key())
     }
 
     /// Appends entry `i`'s full key to `out`.
-    pub fn append_key(
-        &self,
-        alloc: &'a Allocator,
-        rec: &Record<'a>,
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
+    pub fn append_key(&self, alloc: Reader<'a>, rec: &Record<'a>, out: &mut Vec<u8>) -> Result<()> {
         if rec.value_type == VT_EXTERN {
             out.extend_from_slice(self.extern_key(alloc, rec)?);
         } else {
@@ -324,7 +319,7 @@ impl<'a> LeafPage<'a> {
     /// `find`: the index of `key`, or `None`. The fingerprint column is scanned;
     /// a candidate is screened by the prefix column before its record is read.
     #[inline]
-    pub fn find(&self, alloc: &'a Allocator, key: &[u8]) -> Result<Option<u32>> {
+    pub fn find(&self, alloc: Reader<'a>, key: &[u8]) -> Result<Option<u32>> {
         let cpfx = self.common_prefix();
         let Some(s) = key.get(cpfx.len()..) else {
             return Ok(None);
@@ -356,7 +351,7 @@ impl<'a> LeafPage<'a> {
     /// `cmp_suffix`: entry `i`'s suffix against `s`. A `vt_extern` record's
     /// fragment decides when the two differ within it; when the fragment runs out
     /// the full key decides.
-    fn cmp_suffix(&self, alloc: &'a Allocator, i: u32, s: &[u8]) -> Result<Ordering> {
+    fn cmp_suffix(&self, alloc: Reader<'a>, i: u32, s: &[u8]) -> Result<Ordering> {
         let rec = self.record(i)?;
         let m = rec.suffix.len().min(s.len());
         let c = rec.suffix[..m].cmp(&s[..m]);
@@ -378,7 +373,7 @@ impl<'a> LeafPage<'a> {
 
     /// `lower_bound`: the smallest index whose full key is `>= key`; `num_keys()`
     /// if there is none.
-    pub fn lower_bound(&self, alloc: &'a Allocator, key: &[u8]) -> Result<u32> {
+    pub fn lower_bound(&self, alloc: Reader<'a>, key: &[u8]) -> Result<u32> {
         let cpfx = self.common_prefix();
         let nkeys = self.nkeys as u32;
         if !cpfx.is_empty() {

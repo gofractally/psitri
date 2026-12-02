@@ -485,25 +485,41 @@ pub fn check_tree(what: &str, tree: Tree<'_>, m: &Model, e: &Expected) {
 /// Every root of the database against the expected content; roots the model does
 /// not list must be empty.
 pub fn check_database(what: &str, db: &Database, e: &Expected) {
+    // A database opened for writing is read through a session's snapshots (the
+    // compactor runs beside this); one opened read-only directly.
+    let mut session = db.start_read_session();
     for idx in 0..1024u32 {
-        let tree = db.root(idx).unwrap();
-        match e.roots.get(&idx) {
-            Some(m) => {
-                check_tree(&format!("{what}, root {idx}"), tree, m, e);
-                if let Some(absent) = e.absent.get(&idx) {
-                    for k in absent {
-                        assert!(
-                            tree.get_any(k).unwrap().is_none(),
-                            "{what}, root {idx}: finds the absent key {}",
-                            hex(k)
-                        );
+        let snapshot = if db.allocator().read_only() {
+            None
+        } else {
+            Some(session.snapshot(idx).unwrap())
+        };
+        {
+            let tree = match &snapshot {
+                Some(s) => session.snapshot_tree(s).unwrap(),
+                None => db.root(idx).unwrap(),
+            };
+            match e.roots.get(&idx) {
+                Some(m) => {
+                    check_tree(&format!("{what}, root {idx}"), tree, m, e);
+                    if let Some(absent) = e.absent.get(&idx) {
+                        for k in absent {
+                            assert!(
+                                tree.get_any(k).unwrap().is_none(),
+                                "{what}, root {idx}: finds the absent key {}",
+                                hex(k)
+                            );
+                        }
                     }
                 }
+                None => assert!(
+                    !tree.cursor().seek_begin().unwrap(),
+                    "{what}: root {idx} holds keys and the model does not list it"
+                ),
             }
-            None => assert!(
-                !tree.cursor().seek_begin().unwrap(),
-                "{what}: root {idx} holds keys and the model does not list it"
-            ),
+        }
+        if let Some(s) = snapshot {
+            session.release_snapshot(s).unwrap();
         }
     }
 }

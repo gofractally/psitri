@@ -10,13 +10,16 @@
 //! bitfield of a word occupies its least significant bits; the accessors here decode
 //! the same bits with shifts and masks.
 //!
-//! What is here: steps 1 and 2 of `docs/rust_port_plan.md` for the allocator, and of
-//! step 5 the allocator itself: creating and opening a store for writing
-//! ([`Allocator::open_read_write`]), one [`AllocatorSession`] (segments, objects,
-//! control blocks, reference counts, admission against the store's limits, sync and
-//! commit), a clean close. What is not: more than one session, reader locks that
-//! anything waits on, recovery, the compactor and the other background threads
-//! (see [`allocator`]).
+//! What is here: the layout of the mapped files and a read-only view of a store
+//! that was closed cleanly (steps 1 and 2 of `docs/rust_port_plan.md`); the
+//! allocator opened for writing ([`Allocator::open_read_write`]): sessions on any
+//! number of threads ([`AllocatorSession`]: the read lock, objects, control
+//! blocks, reference counts, roots, admission against the store's limits, sync
+//! and commit), the compactor and the recycling of the segments it empties
+//! ([`compactor`]), recovery of a store that was not closed cleanly
+//! ([`recovery`]), checksums (XXH3, as the C++ computes them), a clean close.
+//! What is not: the C++ segment provider thread, release thread and read-bit
+//! decay (see [`allocator`]), `mlock`, hole punching, the read cache.
 //!
 //! # Safety model of the read-only view
 //!
@@ -31,12 +34,24 @@
 //!
 //! A writer maps the files shared and writable under the exclusive `flock` the C++
 //! writer takes. All `unsafe` that touches the mappings is in [`mapping`]
-//! (`MemRegion`), [`allocator`] and [`allocator_session`], and rests on two rules,
-//! spelled out there: the bookkeeping words of the files are reached only through
-//! atomics and unaligned loads and stores, never through a slice; and the bytes of
-//! an object are handed out as a slice only under the borrow of the one session,
-//! which holds the allocator mutably (shared slices to read, one exclusive slice to
-//! build or change one object).
+//! (`MemRegion`), [`allocator`], [`allocator_session`], [`compactor`] and
+//! [`recovery`], and rests on these rules, spelled out there:
+//!
+//! * The bookkeeping words of the files are reached only through atomics and
+//!   unaligned loads and stores, never through a slice.
+//! * The bytes of an object are handed out as a shared slice only through a
+//!   [`Reader`]: under a session's read lock, which keeps the segment the bytes
+//!   lie in from being reused, and for objects that are immutable because more
+//!   than their one owner can reach them.
+//! * The bytes of an object are handed out as an exclusive slice only to the
+//!   session that is building it (no control block points at it yet) or that
+//!   holds the only reference to it on a path only it holds, and only in a
+//!   segment that session owns, which the compactor does not walk.
+//!
+//! The second and third rest on the reference protocol of the engine (an address
+//! is read from a root one holds or from an object so reached; an object is
+//! changed in place only by its single owner), which the compiler does not
+//! check: see [`Reader::resolve`].
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("the mapped files of sal are little-endian; this crate does not convert");
@@ -47,6 +62,7 @@ pub mod alloc_header;
 pub mod allocator;
 pub mod allocator_session;
 mod block_allocator;
+pub mod compactor;
 pub mod config;
 pub mod control_block;
 pub mod control_block_alloc;
@@ -57,16 +73,32 @@ pub mod mapped_memory;
 pub mod mapping;
 pub mod numbers;
 pub mod pod;
+pub mod recovery;
+mod segment_thread;
 pub mod shutdown_record;
 
 pub use alloc_header::{AllocHeader, HeaderType, PtrAddressSeq, SyncHeader};
 pub use allocator::{
-    Allocator, DestroyContext, Object, ObjectTypeOps, OpenMode, RootObjectRecord, StorageUsage,
+    Allocator, DestroyContext, Object, ObjectTypeOps, OpenMode, Reader, RecoveryContext,
+    RootObjectRecord, StorageUsage,
 };
-pub use allocator_session::AllocatorSession;
+pub use allocator_session::{AllocatorSession, RootWriter};
+pub use compactor::{BackgroundThreads, CompactStats};
 pub use config::{RuntimeConfig, SyncType};
 pub use config::{CACHELINE_SIZE, SEGMENT_SIZE};
 pub use control_block::{ControlBlock, ControlBlockData};
 pub use error::{Error, Result};
 pub use location::Location;
 pub use numbers::{PtrAddress, NULL_PTR_ADDRESS};
+pub use recovery::{RecoveryHooks, RecoveryStats};
+
+// The thread-safety the port claims, checked by the compiler: the allocator is
+// shared by the sessions of many threads; a session may move to another thread
+// but is used by one at a time (it is not `Sync`: see `allocator_session`).
+const _: fn() = || {
+    fn send_and_sync<T: Send + Sync>() {}
+    fn send<T: Send>() {}
+    send_and_sync::<Allocator>();
+    send::<AllocatorSession<'static>>();
+    send_and_sync::<Reader<'static>>();
+};

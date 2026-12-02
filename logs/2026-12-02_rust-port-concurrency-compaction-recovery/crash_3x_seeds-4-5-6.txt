@@ -1,0 +1,133 @@
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.01s
+     Running tests/crash.rs (target/debug/build/sal_art_ref/3bbaefd5df3ca2de/out/crash-3bbaefd5df3ca2de)
+
+running 6 tests
+test child_writer ... ignored, the writer process of the crash tests: started by them
+C++ writer, rust recovery: seed 4 kill 0 (fsync): 4 acknowledged, commit 4 recovered (64 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 4 kill 0 (fsync): 78 acknowledged, commit 78 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 306 was_clean 0
+rust writer, C++ recovery: seed 4 kill 1 (fsync): 10 acknowledged, commit 11 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 27 was_clean 0
+test full_verify_refuses_a_flipped_bit ... ok
+rust writer, C++ recovery: seed 4 kill 2 (none): 745 acknowledged, commit 745 recovered (64 MiB of segments, 0 segment(s) reused): recovered app_crash objects 2230 was_clean 0
+rust writer, rust recovery: seed 4 kill 0 (fsync): 748 acknowledged, commit 748 recovered (64 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 4 kill 1 (fsync): 13 acknowledged, commit 13 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 4 kill 3 (fsync): 139 acknowledged, commit 139 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 149 was_clean 0
+rust writer, C++ recovery: seed 4 kill 4 (fsync): 378 acknowledged, commit 378 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 1177 was_clean 0
+rust writer, rust recovery: seed 4 kill 2 (fsync): 972 acknowledged, commit 972 recovered (64 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 4 kill 1 (fsync): 627 acknowledged, commit 628 recovered (288 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 4 kill 2 (none): 2785 acknowledged, commit 2785 recovered (384 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 4 kill 3 (fsync): 58 acknowledged, commit 58 recovered (192 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 4 kill 4 (fsync): 112 acknowledged, commit 113 recovered (288 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 4 kill 5 (none): 75 acknowledged, commit 75 recovered (96 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 4 kill 6 (fsync): 45 acknowledged, commit 46 recovered (160 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 4 kill 3 (fsync): 6819 acknowledged, commit 6819 recovered (128 MiB of segments, 11 segment(s) reused)
+C++ writer, rust recovery: seed 4 kill 7 (fsync): 52 acknowledged, commit 52 recovered (192 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 4 kill 5 (none): 14642 acknowledged, commit 14642 recovered (128 MiB of segments, 28 segment(s) reused): recovered app_crash objects 3475 was_clean 0
+rust writer, rust recovery: seed 4 kill 4 (none): 484 acknowledged, commit 484 recovered (32 MiB of segments, 0 segment(s) reused)
+power loss: seed 4 kill 0: 3940 acknowledged, commit 3940 recovered (160 MiB of segments, 5 segment(s) reused); 4 KiB of unflushed segment tails overwritten
+rust writer, C++ recovery: seed 4 kill 6 (fsync): 384 acknowledged, commit 384 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 1214 was_clean 0
+rust writer, rust recovery: seed 4 kill 5 (fsync): 338 acknowledged, commit 338 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 4 kill 6 (fsync): 13 acknowledged, commit 13 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 4 kill 7 (fsync): 1663 acknowledged, commit 1663 recovered (128 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 4 kill 8 (fsync): 1448 acknowledged, commit 1448 recovered (128 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 4 kill 7 (fsync): 1383 acknowledged, commit 1383 recovered (96 MiB of segments, 0 segment(s) reused): recovered app_crash objects 982 was_clean 0
+C++ writer, rust recovery: seed 4 kill 8 (none): 15417 acknowledged, commit 15417 recovered (416 MiB of segments, 44 segment(s) reused)
+power loss: seed 4 kill 1: 1471 acknowledged, commit 1471 recovered (128 MiB of segments, 0 segment(s) reused); 48 KiB of unflushed segment tails overwritten
+rust writer, rust recovery: seed 4 kill 9 (none): 4315 acknowledged, commit 4315 recovered (128 MiB of segments, 5 segment(s) reused)
+rust writer, C++ recovery: seed 4 kill 8 (none): 2468 acknowledged, commit 2468 recovered (128 MiB of segments, 2 segment(s) reused): recovered app_crash objects 5902 was_clean 0
+rust writer, rust recovery: seed 4 kill 10 (fsync): 572 acknowledged, commit 573 recovered (64 MiB of segments, 0 segment(s) reused)
+power loss: seed 4 kill 2: 902 acknowledged, commit 902 recovered (64 MiB of segments, 0 segment(s) reused); 30 KiB of unflushed segment tails overwritten
+rust writer, rust recovery: seed 4 kill 11 (fsync): 310 acknowledged, commit 310 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 5 kill 0 (fsync): 2814 acknowledged, commit 2815 recovered (160 MiB of segments, 2 segment(s) reused): recovered app_crash objects 6437 was_clean 0
+C++ writer, rust recovery: seed 5 kill 0 (fsync): 1229 acknowledged, commit 1230 recovered (352 MiB of segments, 0 segment(s) reused)
+power loss: seed 4 kill 3: 433 acknowledged, commit 433 recovered (32 MiB of segments, 0 segment(s) reused); 14 KiB of unflushed segment tails overwritten
+C++ writer, rust recovery: seed 5 kill 1 (fsync): 141 acknowledged, commit 141 recovered (288 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 5 kill 2 (none): 1552 acknowledged, commit 1552 recovered (384 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 5 kill 1 (fsync): 1636 acknowledged, commit 1636 recovered (128 MiB of segments, 0 segment(s) reused): recovered app_crash objects 1138 was_clean 0
+C++ writer, rust recovery: seed 5 kill 3 (fsync): 55 acknowledged, commit 56 recovered (192 MiB of segments, 0 segment(s) reused)
+power loss: seed 4 kill 4: 448 acknowledged, commit 448 recovered (32 MiB of segments, 0 segment(s) reused); 30 KiB of unflushed segment tails overwritten
+power loss: seed 4 kill 5: 396 acknowledged, commit 396 recovered (32 MiB of segments, 0 segment(s) reused); 5 KiB of unflushed segment tails overwritten
+rust writer, rust recovery: seed 4 kill 12 (fsync): 8363 acknowledged, commit 8363 recovered (160 MiB of segments, 19 segment(s) reused)
+rust writer, rust recovery: seed 4 kill 13 (fsync): 1284 acknowledged, commit 1284 recovered (96 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 5 kill 4 (fsync): 1308 acknowledged, commit 1308 recovered (352 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 5 kill 5 (none): 1295 acknowledged, commit 1295 recovered (320 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 5 kill 2 (none): 16977 acknowledged, commit 16977 recovered (160 MiB of segments, 52 segment(s) reused): recovered app_crash objects 15454 was_clean 0
+rust writer, rust recovery: seed 4 kill 14 (none): 4816 acknowledged, commit 4816 recovered (128 MiB of segments, 9 segment(s) reused)
+rust writer, rust recovery: seed 5 kill 0 (fsync): 614 acknowledged, commit 614 recovered (64 MiB of segments, 0 segment(s) reused)
+power loss: seed 5 kill 0: 3213 acknowledged, commit 3214 recovered (160 MiB of segments, 3 segment(s) reused); 2081 KiB of unflushed segment tails overwritten
+rust writer, C++ recovery: seed 5 kill 3 (fsync): 5700 acknowledged, commit 5700 recovered (128 MiB of segments, 8 segment(s) reused): recovered app_crash objects 2259 was_clean 0
+power loss: seed 5 kill 1: 301 acknowledged, commit 302 recovered (32 MiB of segments, 0 segment(s) reused); 2 KiB of unflushed segment tails overwritten
+rust writer, C++ recovery: seed 5 kill 4 (fsync): 16 acknowledged, commit 16 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 50 was_clean 0
+C++ writer, rust recovery: seed 5 kill 6 (fsync): 1270 acknowledged, commit 1270 recovered (352 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 5 kill 5 (none): 110 acknowledged, commit 110 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 129 was_clean 0
+rust writer, rust recovery: seed 5 kill 1 (fsync): 3609 acknowledged, commit 3610 recovered (128 MiB of segments, 4 segment(s) reused)
+rust writer, C++ recovery: seed 5 kill 6 (fsync): 1 acknowledged, commit 1 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 3 was_clean 0
+rust writer, rust recovery: seed 5 kill 2 (fsync): 22 acknowledged, commit 22 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 5 kill 7 (fsync): 41 acknowledged, commit 42 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 73 was_clean 0
+rust writer, C++ recovery: seed 5 kill 8 (none): 1022 acknowledged, commit 1022 recovered (64 MiB of segments, 0 segment(s) reused): recovered app_crash objects 2905 was_clean 0
+power loss: seed 5 kill 2: 478 acknowledged, commit 478 recovered (32 MiB of segments, 0 segment(s) reused); 2 KiB of unflushed segment tails overwritten
+rust writer, C++ recovery: seed 6 kill 0 (fsync): 27 acknowledged, commit 27 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 110 was_clean 0
+rust writer, rust recovery: seed 5 kill 3 (fsync): 868 acknowledged, commit 869 recovered (64 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 6 kill 1 (fsync): 243 acknowledged, commit 243 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 228 was_clean 0
+rust writer, rust recovery: seed 5 kill 4 (none): 564 acknowledged, commit 564 recovered (64 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 6 kill 2 (none): 594 acknowledged, commit 594 recovered (64 MiB of segments, 0 segment(s) reused): recovered app_crash objects 1821 was_clean 0
+C++ writer, rust recovery: seed 5 kill 7 (fsync): 1269 acknowledged, commit 1270 recovered (320 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 6 kill 3 (fsync): 556 acknowledged, commit 556 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 525 was_clean 0
+C++ writer, rust recovery: seed 5 kill 8 (none): 3236 acknowledged, commit 3236 recovered (384 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 5 kill 5 (fsync): 4995 acknowledged, commit 4995 recovered (128 MiB of segments, 7 segment(s) reused)
+rust writer, rust recovery: seed 5 kill 6 (fsync): 468 acknowledged, commit 468 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 5 kill 7 (fsync): 11 acknowledged, commit 12 recovered (32 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 6 kill 0 (fsync): 1262 acknowledged, commit 1262 recovered (352 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 5 kill 8 (fsync): 30 acknowledged, commit 30 recovered (32 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 6 kill 1 (fsync): 9 acknowledged, commit 9 recovered (64 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 6 kill 4 (fsync): 6533 acknowledged, commit 6533 recovered (160 MiB of segments, 12 segment(s) reused): recovered app_crash objects 10480 was_clean 0
+rust writer, C++ recovery: seed 6 kill 5 (none): 985 acknowledged, commit 985 recovered (64 MiB of segments, 0 segment(s) reused): recovered app_crash objects 802 was_clean 0
+power loss: seed 5 kill 3: 10065 acknowledged, commit 10065 recovered (128 MiB of segments, 18 segment(s) reused); 70 KiB of unflushed segment tails overwritten
+rust writer, rust recovery: seed 5 kill 9 (none): 9397 acknowledged, commit 9397 recovered (128 MiB of segments, 16 segment(s) reused)
+rust writer, rust recovery: seed 5 kill 10 (fsync): 11 acknowledged, commit 11 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 5 kill 11 (fsync): 87 acknowledged, commit 88 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 6 kill 6 (fsync): 636 acknowledged, commit 636 recovered (64 MiB of segments, 0 segment(s) reused): recovered app_crash objects 1967 was_clean 0
+rust writer, rust recovery: seed 5 kill 12 (fsync): 124 acknowledged, commit 124 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 5 kill 13 (fsync): 52 acknowledged, commit 52 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, C++ recovery: seed 6 kill 7 (fsync): 332 acknowledged, commit 332 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 335 was_clean 0
+rust writer, C++ recovery: seed 6 kill 8 (none): 88 acknowledged, commit 88 recovered (32 MiB of segments, 0 segment(s) reused): recovered app_crash objects 324 was_clean 0
+test a_killed_rust_writer_is_recovered_by_the_cpp ... ok
+C++ writer, rust recovery: seed 6 kill 2 (none): 16099 acknowledged, commit 16099 recovered (416 MiB of segments, 48 segment(s) reused)
+rust writer, rust recovery: seed 5 kill 14 (none): 605 acknowledged, commit 605 recovered (64 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 6 kill 0 (fsync): 9 acknowledged, commit 9 recovered (32 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 6 kill 3 (fsync): 183 acknowledged, commit 184 recovered (288 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 6 kill 4 (fsync): 73 acknowledged, commit 73 recovered (288 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 6 kill 5 (none): 2863 acknowledged, commit 2863 recovered (384 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 6 kill 1 (fsync): 1229 acknowledged, commit 1229 recovered (64 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 6 kill 6 (fsync): 2 acknowledged, commit 3 recovered (64 MiB of segments, 0 segment(s) reused)
+C++ writer, rust recovery: seed 6 kill 7 (fsync): 61 acknowledged, commit 62 recovered (192 MiB of segments, 0 segment(s) reused)
+power loss: seed 5 kill 4: 2369 acknowledged, commit 2370 recovered (128 MiB of segments, 2 segment(s) reused); 5 KiB of unflushed segment tails overwritten
+power loss: seed 5 kill 5: 5 acknowledged, commit 5 recovered (32 MiB of segments, 0 segment(s) reused); 2 KiB of unflushed segment tails overwritten
+C++ writer, rust recovery: seed 6 kill 8 (none): 1530 acknowledged, commit 1530 recovered (384 MiB of segments, 0 segment(s) reused)
+test a_killed_cpp_writer_is_recovered_by_the_rust ... ok
+power loss: seed 6 kill 0: 43 acknowledged, commit 43 recovered (32 MiB of segments, 0 segment(s) reused); 16 KiB of unflushed segment tails overwritten
+power loss: seed 6 kill 1: 93 acknowledged, commit 93 recovered (32 MiB of segments, 0 segment(s) reused); 31 KiB of unflushed segment tails overwritten
+rust writer, rust recovery: seed 6 kill 2 (fsync): 5043 acknowledged, commit 5043 recovered (160 MiB of segments, 9 segment(s) reused)
+power loss: seed 6 kill 2: 354 acknowledged, commit 354 recovered (32 MiB of segments, 0 segment(s) reused); 30 KiB of unflushed segment tails overwritten
+rust writer, rust recovery: seed 6 kill 3 (fsync): 86 acknowledged, commit 86 recovered (32 MiB of segments, 0 segment(s) reused)
+power loss: seed 6 kill 3: 4 acknowledged, commit 4 recovered (32 MiB of segments, 0 segment(s) reused); 2 KiB of unflushed segment tails overwritten
+rust writer, rust recovery: seed 6 kill 4 (none): 1383 acknowledged, commit 1383 recovered (128 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 6 kill 5 (fsync): 8 acknowledged, commit 8 recovered (32 MiB of segments, 0 segment(s) reused)
+power loss: seed 6 kill 4: 79 acknowledged, commit 79 recovered (32 MiB of segments, 0 segment(s) reused); 15 KiB of unflushed segment tails overwritten
+rust writer, rust recovery: seed 6 kill 6 (fsync): 766 acknowledged, commit 766 recovered (64 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 6 kill 7 (fsync): 623 acknowledged, commit 623 recovered (32 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 6 kill 8 (fsync): 601 acknowledged, commit 601 recovered (64 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 6 kill 9 (none): 2429 acknowledged, commit 2430 recovered (128 MiB of segments, 1 segment(s) reused)
+power loss: seed 6 kill 5: 1707 acknowledged, commit 1707 recovered (128 MiB of segments, 0 segment(s) reused); 5 KiB of unflushed segment tails overwritten
+test a_power_loss_is_recovered_from_what_the_commits_flushed ... ok
+rust writer, rust recovery: seed 6 kill 10 (fsync): 208 acknowledged, commit 208 recovered (32 MiB of segments, 0 segment(s) reused)
+test a_killed_rust_writer_is_recovered_by_the_rust has been running for over 60 seconds
+rust writer, rust recovery: seed 6 kill 11 (fsync): 6971 acknowledged, commit 6971 recovered (128 MiB of segments, 11 segment(s) reused)
+rust writer, rust recovery: seed 6 kill 12 (fsync): 673 acknowledged, commit 673 recovered (64 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 6 kill 13 (fsync): 859 acknowledged, commit 859 recovered (64 MiB of segments, 0 segment(s) reused)
+rust writer, rust recovery: seed 6 kill 14 (none): 23554 acknowledged, commit 23554 recovered (160 MiB of segments, 80 segment(s) reused)
+rust writer, rust recovery: 45 kills; segments reused before a kill, in all: 396
+test a_killed_rust_writer_is_recovered_by_the_rust ... ok
+
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 72.34s
+
+exit 0

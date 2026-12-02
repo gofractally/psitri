@@ -1,24 +1,42 @@
 //! `sal/allocator_session.hpp`, `allocator_session_impl.hpp` and
-//! `src/allocator_session.cpp`: the writer's handle on a store. A session owns
-//! the segment it allocates into, allocates objects and control blocks, counts
-//! references, admits writes against the store's limits, and syncs.
+//! `src/allocator_session.cpp`: a thread's handle on a store. A session has a
+//! number (one of 64), and with it a read lock and its slots in the mapped state.
+//! It reads objects, counts references, and, if it writes, owns the segment it
+//! allocates into, allocates objects and control blocks, admits writes against
+//! the store's limits, and syncs.
 //!
-//! # One session, one thread
+//! # Sessions and threads
 //!
-//! The C++ runs up to 64 sessions on as many threads. This step of the port has
-//! one: the session holds the [`Allocator`] mutably for as long as it lives. That
-//! is what makes handing out object bytes sound without a reader lock:
+//! A session is used by one thread at a time: it is `Send` (it may move to
+//! another thread, as the C++ allows "serialized cross-thread use") and not
+//! `Sync` (its read-lock state is a `Cell`). Any number of sessions share the
+//! [`Allocator`]; see its documentation for what they share.
 //!
-//! * a read ([`AllocatorSession::resolve`]) borrows the session shared, so every
-//!   slice it gave is gone before the next write;
-//! * a write hands its closure the bytes of exactly one object, mutably, and a
-//!   reader (`&Allocator`) for every other object. That reader refuses the
-//!   object being changed.
+//! # The read lock, and who may hold object bytes
 //!
-//! The words other threads and the compactor will later share are atomics all the
-//! same, at the addresses and with the bit layouts of the C++: control blocks,
-//! segment metadata, the footers' `_alloc_pos` and `_first_writable_page`, the
-//! session's read-lock word (taken around a release cascade, as in C++).
+//! Before a session dereferences an address it holds its read lock
+//! ([`crate::mapped_memory`]'s read-lock queue): the compactor does not hand a
+//! segment it emptied back for reuse while a session that could still be reading
+//! the old copies holds its lock. The C++ takes the lock per operation
+//! (`auto lock = ses->lock()`); here the borrow checker carries it:
+//!
+//! * [`AllocatorSession::reader`] (and `resolve`, which is `reader().resolve`)
+//!   takes the lock if it is not held. Every slice read through the reader
+//!   borrows the session shared.
+//! * The lock is given back only by methods that take the session mutably
+//!   ([`AllocatorSession::release_read_lock`],
+//!   [`AllocatorSession::refresh_read_lock`], the end of the session): no slice
+//!   can be alive then.
+//!
+//! So a value or key handed to a caller is valid for as long as the borrow it
+//! came with, during which the lock is held: callers hold the lock, they do not
+//! get copies. A session that sits on its lock keeps the compactor's emptied
+//! segments from being reused (not from being emptied): a long-lived reader
+//! should call `refresh_read_lock` between reads, as the engine does at every
+//! operation.
+//!
+//! A write hands its closure the bytes of exactly one object, mutably, and a
+//! reader for every other object, which refuses the object being changed.
 //!
 //! # What may be modified in place
 //!
@@ -27,19 +45,28 @@
 //! past everything written; so after a commit a unique object is no longer
 //! modifiable where it is, and [`AllocatorSession::modify`] first moves it to the
 //! active segment under the same address (`copy_on_write`).
+//!
+//! In place or moved, only an object nothing else can reach may be modified: the
+//! caller holds its single reference, and reached it from a root only it holds
+//! (the engine's "unique path" rule). That is what lets other sessions hold
+//! slices of every object they can reach.
 
 use crate::alloc_header::{AllocHeader, HeaderType, SyncRootInfo};
 use crate::allocator::{
-    destroy_context, now_msec, now_usec, Allocator, Object, COMPACTOR_RESERVE_SEGMENTS,
+    destroy_context, now_msec, now_usec, Allocator, Object, Reader, COMPACTOR_RESERVE_SEGMENTS,
     METADATA_SLOTS_PER_WRITE, RESERVE_SEGMENTS, ROOT_COUNT,
 };
 use crate::config::{SyncType, CACHELINE_SIZE, SEGMENT_SIZE};
 use crate::control_block::{ControlBlock, ControlBlockData, RefError};
 use crate::error::{Error, Result};
 use crate::location::Location;
+use crate::mapped_memory::read_lock_queue as rlq;
 use crate::mapped_memory::segment::{os_page_size, SEGMENT_END_POS, SEGMENT_FOOTER_SIZE};
 use crate::numbers::{PtrAddress, TreeId, NULL_PTR_ADDRESS};
+use core::cell::Cell;
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::{Relaxed, Release};
+use std::sync::MutexGuard;
 
 const SEG: u32 = SEGMENT_SIZE as u32;
 const GRAIN: u32 = CACHELINE_SIZE;
@@ -64,10 +91,31 @@ fn ref_error(address: PtrAddress, e: RefError) -> Error {
     }
 }
 
+/// The one writer of a root between `start_transaction` and its commit or abort:
+/// the holder of `allocator::_write_mutex[root]`. Dropping it is
+/// `transaction_abort` (the mutex is released; nothing else was changed).
+pub struct RootWriter<'a> {
+    ro: u32,
+    _guard: MutexGuard<'a, ()>,
+}
+impl RootWriter<'_> {
+    /// The root this writer may commit.
+    pub fn root_index(&self) -> u32 {
+        self.ro
+    }
+}
+
 /// `sal::allocator_session`.
 pub struct AllocatorSession<'a> {
-    sega: &'a mut Allocator,
+    sega: &'a Allocator,
     session_num: u32,
+    /// This session's `session_rlock` in the mapped state.
+    rlock: &'a AtomicU64,
+    /// Whether the read lock is held. Taken by the first read after it was given
+    /// back (`&self`), given back only through `&mut self`: see the module
+    /// documentation. The `Cell` also makes the session `!Sync`.
+    locked: Cell<bool>,
+
     /// `_alloc_seg_num`: the segment allocations go into.
     alloc_seg: Option<u32>,
     /// `_dirty_segments`: segments finalized since the last sync.
@@ -80,46 +128,110 @@ pub struct AllocatorSession<'a> {
     reserve_ok: u32,
     /// The release cascade's work list, kept between calls.
     pending: Vec<PtrAddress>,
+    /// Whether the sync headers being written carry a checksum (set per sync).
+    sync_checksum: bool,
+    /// `_seg_promises`: free segments the allocator promised this session.
+    seg_promises: u64,
+    /// The time allocations are aged by (`get_current_time_msec`, which in C++
+    /// is a counter a thread advances once a millisecond): read from the clock
+    /// once in 64 allocations, and at every sync.
+    clock_ms: u64,
+    clock_uses: u32,
     ended: bool,
 }
 
+/// `sync_header::checksum_offset()`.
+const SYNC_CHECKSUM_OFFSET: usize = 60;
+const _: () = assert!(SYNC_CHECKSUM_OFFSET == core::mem::size_of::<crate::SyncHeader>() - 8);
+
 impl<'a> AllocatorSession<'a> {
     /// `allocator::create_session`.
-    pub fn new(sega: &'a mut Allocator) -> Result<Self> {
-        let cfg = sega.config_rw();
-        if cfg.checksum_on_commit != 0 || cfg.update_checksum_on_upsert != 0 {
-            return Err(Error::Unsupported(
-                "checksum_on_commit / update_checksum_on_upsert: this port writes no checksums \
-                 (the default configuration)"
-                    .into(),
-            ));
-        }
+    pub fn new(sega: &'a Allocator) -> Result<Self> {
         let session_num = sega.begin_session()?;
+        let rlock = sega.session_rlock(session_num);
+        // a session number's lock is unlocked between owners; make sure of it
+        rlq::unlock(rlock);
         Ok(AllocatorSession {
             sega,
             session_num,
+            rlock,
+            locked: Cell::new(false),
             alloc_seg: None,
             dirty: Vec::new(),
             segment_of_reserve: false,
             next_of_reserve: false,
             reserve_ok: 0,
             pending: Vec::new(),
+            sync_checksum: false,
+            seg_promises: 0,
+            clock_ms: now_msec(),
+            clock_uses: 0,
             ended: false,
         })
     }
 
-    /// The store, for reading.
+    /// The store (roots, limits, statistics). Objects are read through
+    /// [`AllocatorSession::reader`].
     #[inline(always)]
-    pub fn allocator(&self) -> &Allocator {
+    pub fn allocator(&self) -> &'a Allocator {
         self.sega
     }
     pub fn session_num(&self) -> u32 {
         self.session_num
     }
-    /// `get_ref`: the object `address` names (see [`Allocator::resolve`]).
+    /// The millisecond clock, as fresh as an object's age needs it.
+    #[inline(always)]
+    fn age_now(&mut self) -> u64 {
+        self.clock_uses = self.clock_uses.wrapping_add(1);
+        if self.clock_uses % 64 == 0 {
+            self.clock_ms = now_msec();
+        }
+        self.clock_ms
+    }
+    #[inline(always)]
+    fn ensure_locked(&self) {
+        if !self.locked.get() {
+            rlq::lock(self.rlock);
+            self.locked.set(true);
+        }
+    }
+    /// `lock()`: a reader of the store's objects, with this session's read lock
+    /// held (taken now if it was not). The lock stays until the session is next
+    /// told to give it back, which takes `&mut self`: every slice read through the
+    /// reader has ended by then.
+    #[inline(always)]
+    pub fn reader(&self) -> Reader<'_> {
+        self.ensure_locked();
+        Reader::new(self.sega, NULL_PTR_ADDRESS)
+    }
+    /// `release_read_lock()`: gives the read lock back. Segments the compactor
+    /// emptied while it was held become reusable.
+    pub fn release_read_lock(&mut self) {
+        if self.locked.replace(false) {
+            rlq::unlock(self.rlock);
+        }
+    }
+    /// Moves a held read lock up to the queue's present end (what unlocking and
+    /// locking again does): the session holds no pointer from before this call,
+    /// so nothing queued before it needs to wait for this session. One load when
+    /// the queue has not moved.
+    #[inline]
+    pub fn refresh_read_lock(&mut self) {
+        if self.locked.get() {
+            let word = self.rlock.load(Relaxed);
+            if (word >> 32) as u32 != word as u32 {
+                rlq::lock(self.rlock);
+            }
+        }
+    }
+    /// Whether the read lock is held.
+    pub fn holds_read_lock(&self) -> bool {
+        self.locked.get()
+    }
+    /// `get_ref`: the object `address` names (see [`Reader::resolve`]).
     #[inline(always)]
     pub fn resolve(&self, address: PtrAddress) -> Result<Object<'_>> {
-        self.sega.resolve(address)
+        self.reader().resolve(address)
     }
     fn cb(&self, address: PtrAddress) -> Result<&ControlBlock> {
         self.sega
@@ -140,8 +252,7 @@ impl<'a> AllocatorSession<'a> {
 
     /// `allocator::can_modify(session, loc)`.
     fn can_modify_loc(&self, loc: Location) -> bool {
-        if loc.absolute_address() + AllocHeader::SIZE as u64 > self.sega.segs_region().len() as u64
-        {
+        if loc.absolute_address() + AllocHeader::SIZE as u64 > self.sega.segs_len() as u64 {
             return false;
         }
         let seg = self.sega.segment(loc.segment());
@@ -208,7 +319,7 @@ impl<'a> AllocatorSession<'a> {
     pub fn ensure_write_space(&mut self, bytes: u64) -> Result<()> {
         // control blocks for one write (allocator::grant_metadata)
         if self.sega.control_blocks().free_slots() < METADATA_SLOTS_PER_WRITE
-            && !self.sega.ptrs_mut().try_add_zone()?
+            && !self.sega.control_blocks().try_add_zone()?
             && self.sega.control_blocks().free_slots() < METADATA_SLOTS_PER_WRITE
         {
             return Err(Error::StorageFull {
@@ -227,8 +338,16 @@ impl<'a> AllocatorSession<'a> {
         {
             return Ok(());
         }
+        // The session was promised the segments already (by an earlier write that
+        // did not use them, as an ordinary write or as what this one is): nothing
+        // to ask. (`_seg_promises >= want` in the C++. Without this, every write
+        // made while the active segment has less than the budget left, the last
+        // quarter of each segment, asked the filesystem how full it is.)
+        if self.seg_promises >= want && (!self.next_of_reserve || freeing) {
+            return Ok(());
+        }
         let usage = self.sega.storage();
-        let have = usage.free_segments + usage.growable_segments;
+        let have = usage.free_segments + self.seg_promises + usage.growable_segments;
         let refuse = |role: &str| Error::StorageFull {
             what: format!(
                 "{} cannot give {role} the {want} segment(s) it may need: the segment file is \
@@ -267,38 +386,40 @@ impl<'a> AllocatorSession<'a> {
         self.next_of_reserve = freeing && have < want + RESERVE_SEGMENTS;
         Ok(())
     }
+    /// The promise of `want` segments (`claim_segments`): they exist, and no
+    /// other session takes them.
     fn make_segments_exist(&mut self, want: u64) -> Result<()> {
-        while self.sega.free_segment_count() < want {
-            if !self.sega.grow_one_segment()? {
-                return Err(Error::StorageFull {
-                    what: format!(
-                        "the filesystem refused to grow the segment file of {}",
-                        self.sega.dir().display()
-                    ),
-                });
-            }
+        if !self.sega.claim_segments(self.seg_promises, want)? {
+            return Err(Error::StorageFull {
+                what: format!(
+                    "the filesystem refused to grow the segment file of {}",
+                    self.sega.dir().display()
+                ),
+            });
         }
+        self.seg_promises = self.seg_promises.max(want);
         Ok(())
     }
 
     /// `init_active_segment()`.
     fn init_active_segment(&mut self) -> Result<()> {
-        let seg = match self.sega.take_segment()? {
+        let promised = self.seg_promises != 0;
+        if promised {
+            self.seg_promises -= 1;
+        }
+        let seg = match self.sega.take_segment(promised)? {
             Some(seg) => seg,
-            None => {
-                // not announced (or a write that outgrew what it announced)
-                if !self.sega.grow_one_segment()? {
-                    return Err(Error::StorageFull {
-                        what: format!(
-                            "{} has no free segment and cannot grow",
-                            self.sega.dir().display()
-                        ),
-                    });
-                }
-                self.sega
-                    .take_segment()?
-                    .ok_or_else(|| Error::corrupt("a segment added to the file is not free"))?
-            }
+            // not announced (or a write that outgrew what it announced), and
+            // nothing is free beyond what others were promised
+            None => self
+                .sega
+                .grow_and_take_segment()?
+                .ok_or_else(|| Error::StorageFull {
+                    what: format!(
+                        "{} has no free segment and cannot grow",
+                        self.sega.dir().display()
+                    ),
+                })?,
         };
         let s = self.sega.segment(seg);
         s.set_session_id(self.session_num);
@@ -376,16 +497,18 @@ impl<'a> AllocatorSession<'a> {
         ty: HeaderType,
         size: usize,
         hint: &[PtrAddress],
-        init: impl FnOnce(&mut [u8], &Allocator),
+        init: impl FnOnce(&mut [u8], Reader<'_>),
     ) -> Result<PtrAddress> {
         let size = Self::check_size(size)?;
         // whatever can refuse for lack of room comes first
         let seg = self.reserve_data_space(size)?;
-        let (address, sequence) = self.sega.ptrs_mut().alloc(hint)?;
+        let (address, sequence) = self.sega.control_blocks().alloc(hint)?;
+        self.ensure_locked(); // `init` reads other objects
         let s = self.sega.segment(seg);
         let pos = s.alloc_pos();
         let offset = s.base() + pos as usize;
-        s.age_add(size, now_msec());
+        let now = self.age_now();
+        s.age_add(size, now);
         let segs = self.sega.segs_region();
         // alloc_header(asize, type, {address, sequence}): checksum 0
         segs.write::<u16>(offset, 0);
@@ -396,10 +519,14 @@ impl<'a> AllocatorSession<'a> {
         {
             // SAFETY: `[offset, offset + size)` lies in the active segment between
             // its allocation position and its end (reserve_data_space), inside the
-            // mapped file. No reference to these bytes exists: no control block
-            // points at them yet, and `&mut self` excludes every earlier borrow.
+            // mapped file. No reference to these bytes exists: the segment is this
+            // session's alone until it is finalized and synced (the compactor
+            // walks only read-only segments, and only up to their allocation
+            // position), no control block points at the bytes yet, so no reader of
+            // any session can resolve to them, and `&mut self` excludes every
+            // earlier borrow from this session.
             let bytes = unsafe { segs.slice_mut(offset, size as usize) };
-            init(bytes, self.sega);
+            init(bytes, Reader::new(self.sega, NULL_PTR_ADDRESS));
         }
         s.set_alloc_pos(pos + size);
         let loc = Location::from_absolute_address(offset as u64);
@@ -427,8 +554,10 @@ impl<'a> AllocatorSession<'a> {
     pub fn modify<R>(
         &mut self,
         address: PtrAddress,
-        f: impl FnOnce(&mut [u8], &Allocator) -> R,
+        f: impl FnOnce(&mut [u8], Reader<'_>) -> R,
     ) -> Result<R> {
+        // The old copy is read (to be moved), and `f` reads other objects.
+        self.ensure_locked();
         let word = self.cb(address)?.load();
         if word.ref_count() == 0 || word.is_custom() {
             return Err(Error::corrupt(format!(
@@ -446,11 +575,15 @@ impl<'a> AllocatorSession<'a> {
             let s = self.sega.segment(seg);
             let pos = s.alloc_pos();
             let new_offset = s.base() + pos as usize;
-            s.age_add(size, now_msec());
+            let now = self.age_now();
+            s.age_add(size, now);
             let segs = self.sega.segs_region();
             // SAFETY: source and destination lie inside the mapped file; the
             // destination is unallocated space of the active segment (see `alloc`),
-            // so the two do not overlap; no reference to either exists here.
+            // so the two do not overlap; no `&mut` to the source exists (it is
+            // synced, or another session's: immutable), and the read lock keeps
+            // its segment from being recycled if the compactor moves the object
+            // away meanwhile (the copy is then of the same bytes).
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     segs.ptr().add(offset),
@@ -462,21 +595,39 @@ impl<'a> AllocatorSession<'a> {
             let old = self
                 .cb(address)?
                 .move_to(Location::from_absolute_address(new_offset as u64));
-            self.sega.add_freed_space(old.loc().segment(), size);
+            // The copy that is dead now is the one the control block pointed at a
+            // moment ago: the compactor may have moved the object since `word`
+            // was read, and its copy can be smaller than the one copied here
+            // (`record_freed_space(get(old.loc()))`: the header there has the size).
+            let old_at = old.loc().absolute_address() as usize;
+            let dead = if old_at == offset {
+                size
+            } else {
+                segs.read::<AllocHeader>(old_at).size()
+            };
+            self.sega.add_freed_space(old.loc().segment(), dead);
             offset = new_offset;
         }
         let segs = self.sega.segs_region();
-        self.sega.set_writing(address);
         // SAFETY: the object's bytes, inside the mapped file (object_at checked the
-        // range; a copy has the same size). `&mut self` excludes every earlier
-        // borrow of them, and the reader given to `f` refuses this address until
-        // `set_writing` is undone below.
+        // range; a copy has the same size), in a segment of this session at or
+        // after its first writable page: the compactor does not walk it. `&mut
+        // self` excludes every earlier borrow of them from this session, the
+        // reader given to `f` refuses this address, and no other session can
+        // reach the object (the caller's contract: it holds the only reference,
+        // on a path only it holds; see the module documentation).
         let bytes = unsafe { segs.slice_mut(offset, size as usize) };
-        let r = f(bytes, self.sega);
+        let r = f(bytes, Reader::new(self.sega, address));
         bytes[0] = 0; // clear_checksum: the object changed
         bytes[1] = 0;
-        self.sega.set_writing(NULL_PTR_ADDRESS);
         Ok(r)
+    }
+
+    /// `control_block::set_type`: the 6 bits of a control block SAL does not
+    /// interpret (the engine's dispatch hint for the object at `address`).
+    pub fn set_cb_type(&self, address: PtrAddress, t: u8) -> Result<()> {
+        self.cb(address)?.set_type(t);
+        Ok(())
     }
 
     /// `retain(adr)`: one more reference.
@@ -497,36 +648,38 @@ impl<'a> AllocatorSession<'a> {
         self.sega.iref().used()
     }
 
-    fn rlock(&self, lock: bool) {
-        // session_rlock::lock: low half := high half (the queue's end);
-        // unlock: low half := all ones
-        let word = self.sega.session_rlock(self.session_num);
-        let mut cur = word.load(Relaxed);
-        loop {
-            let low = if lock { cur >> 32 } else { u32::MAX as u64 };
-            match word.compare_exchange_weak(cur, (cur & !0xFFFF_FFFF) | low, Release, Relaxed) {
-                Ok(_) => return,
-                Err(now) => cur = now,
-            }
-        }
-    }
-
     /// `release(adr)`: gives up one reference. The last one destroys the object:
     /// the engine's [`crate::ObjectTypeOps::destroy`] gives up what the object
     /// owned (which may destroy more), its bytes are counted as freed in its
     /// segment, and its control block is returned.
     ///
+    /// The last reference is dropped only with the read lock held (as in C++):
+    /// the compactor treats a count of zero as already freed and leaves the
+    /// object behind when it empties the segment, after which the segment may be
+    /// reused while the destroy still reads the object from it.
+    ///
     /// The C++ unwinds the cascade by recursion with a budget and hands what is
     /// over the budget to its release thread; here it is a loop over a work list,
-    /// finished before this returns.
+    /// finished before this returns, on the thread that released.
     pub fn release(&mut self, address: PtrAddress) -> Result<()> {
+        // Others still own it: one decrement and done.
+        if self
+            .cb(address)?
+            .release_if_shared()
+            .map_err(|e| ref_error(address, e))?
+        {
+            return Ok(());
+        }
+        let was_locked = self.locked.get();
+        self.ensure_locked();
         let mut pending = core::mem::take(&mut self.pending);
         pending.clear();
         pending.push(address);
-        self.rlock(true);
         let r = self.release_cascade(&mut pending);
-        self.rlock(false);
         self.pending = pending;
+        if !was_locked {
+            self.release_read_lock();
+        }
         r
     }
     fn release_cascade(&mut self, pending: &mut Vec<PtrAddress>) -> Result<()> {
@@ -561,6 +714,9 @@ impl<'a> AllocatorSession<'a> {
         pending: &mut Vec<PtrAddress>,
     ) -> Result<()> {
         let sega: &Allocator = self.sega;
+        // The count is zero and the read lock is held: the compactor does not
+        // move the object again, its segment is not recycled, and nothing else
+        // can reach its bytes.
         let obj = sega.object_at(address, loc.absolute_address())?;
         let (ops, iref) = sega.ops_and_iref();
         let mut ctx = destroy_context(pending, iref);
@@ -569,8 +725,23 @@ impl<'a> AllocatorSession<'a> {
 
     /// `get_root(ro)`: the address of root `ro`'s tree with a reference taken for
     /// the caller (to be given back with [`AllocatorSession::release`]); null for
-    /// an empty root.
+    /// an empty root. The snapshot of a reader.
+    ///
+    /// The load and the retain are made under the root's lock, shared
+    /// (`allocator::get`): a commit exchanges the record under the same lock,
+    /// exclusive, so it cannot come between the two and have the old root
+    /// released before this retains it.
     pub fn get_root(&self, ro: u32) -> Result<PtrAddress> {
+        if ro >= ROOT_COUNT {
+            return Err(Error::InvalidArgument(format!(
+                "root index {ro} out of range"
+            )));
+        }
+        let _shared = self
+            .sega
+            .root_lock(ro)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let root = self.sega.get_root(ro)?;
         if !root.is_null() {
             if root.is_reserved() {
@@ -580,27 +751,81 @@ impl<'a> AllocatorSession<'a> {
         }
         Ok(root)
     }
-
-    /// `transaction_commit(ro, desired, st)`: publishes `desired` (whose reference
-    /// the caller gives) as root `ro`: syncs what this session wrote, with the
-    /// commit's `sync_root_info` in the sync header, then exchanges the root
-    /// record (version, check word, tree, in that order) and flushes it as `st`
-    /// says. Returns the root it replaced, whose reference is now the caller's
-    /// to release.
-    pub fn transaction_commit(
-        &mut self,
-        ro: u32,
-        desired: PtrAddress,
-        st: SyncType,
-    ) -> Result<PtrAddress> {
+    /// As [`AllocatorSession::get_root`], and the number of the commit that
+    /// published the root, read under the same lock (so that the two belong
+    /// together).
+    pub fn get_root_versioned(&self, ro: u32) -> Result<(PtrAddress, u64)> {
         if ro >= ROOT_COUNT {
             return Err(Error::InvalidArgument(format!(
                 "root index {ro} out of range"
             )));
         }
+        let _shared = self
+            .sega
+            .root_lock(ro)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let record = self.sega.root_record(ro)?;
+        let root = TreeId::unpack(record.tree).root;
+        if !root.is_null() {
+            if root.is_reserved() {
+                return Err(Error::corrupt("a root record holds a reserved address"));
+            }
+            self.retain(root)?;
+        }
+        Ok((root, record.version))
+    }
+
+    /// `allocator::start_transaction(ro)`: becomes the one writer of root `ro`
+    /// (its `_write_mutex`) and takes the root as [`AllocatorSession::get_root`]
+    /// does. Refuses when the allocator has seen corruption (`check_corruption`).
+    ///
+    /// The C++ waits for the root's writer to finish. This does not wait: a root
+    /// that has a writer is refused with [`Error::InvalidArgument`], so that a
+    /// thread that starts a second transaction on a root it is already writing
+    /// gets an error instead of waiting for itself.
+    pub fn start_transaction(&self, ro: u32) -> Result<(PtrAddress, RootWriter<'a>)> {
+        if ro >= ROOT_COUNT {
+            return Err(Error::InvalidArgument(format!(
+                "root index {ro} out of range"
+            )));
+        }
+        if self.sega.corruption_detected() {
+            return Err(Error::corrupt(
+                "database corruption detected, writes halted",
+            ));
+        }
+        let sega: &'a Allocator = self.sega;
+        let guard = match sega.root_write_lock(ro).try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(Error::InvalidArgument(format!(
+                    "root {ro} is being written by another transaction"
+                )))
+            }
+        };
+        let root = self.get_root(ro)?;
+        Ok((root, RootWriter { ro, _guard: guard }))
+    }
+
+    /// `transaction_commit(ro, desired, st)`: publishes `desired` (whose reference
+    /// the caller gives) as the writer's root: syncs what this session wrote, with
+    /// the commit's `sync_root_info` in the sync header, then exchanges the root
+    /// record (version, check word, tree, in that order) under the root's lock,
+    /// exclusive, and flushes it as `st` says. Returns the root it replaced, whose
+    /// reference is now the caller's to release, and the commit's number.
+    pub fn transaction_commit(
+        &mut self,
+        writer: RootWriter<'a>,
+        desired: PtrAddress,
+        st: SyncType,
+    ) -> Result<(PtrAddress, u64)> {
+        let ro = writer.ro;
         let roots = self.sega.roots_region();
         let at = ro as usize * 24;
-        // make_sync_root_info: one more than the number in the root's record
+        // make_sync_root_info: one more than the number in the root's record (this
+        // session is the root's one writer: nothing else changes it meanwhile)
         let root_version = roots.atomic_u64(at + 8).load(Relaxed).wrapping_add(1);
         let info = SyncRootInfo {
             root_index: ro,
@@ -614,16 +839,25 @@ impl<'a> AllocatorSession<'a> {
         user[8..12].copy_from_slice(&info.version_address.to_le_bytes());
         user[16..24].copy_from_slice(&info.root_version.to_le_bytes());
         self.sync(st, &user)?;
-        // root_object_record::exchange
-        let packed = TreeId { root: desired }.pack();
-        roots.atomic_u64(at + 8).store(root_version, Relaxed);
-        roots.atomic_u64(at + 16).store(
-            crate::allocator::root_object_check(packed, root_version),
-            Relaxed,
-        );
-        let old = roots.atomic_u64(at).swap(packed, Release);
-        self.sega.sync_roots_and_data(st)?;
-        Ok(TreeId::unpack(old).root)
+        let old = {
+            let _exclusive = self
+                .sega
+                .root_lock(ro)
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            // root_object_record::exchange
+            let packed = TreeId { root: desired }.pack();
+            roots.atomic_u64(at + 8).store(root_version, Relaxed);
+            roots.atomic_u64(at + 16).store(
+                crate::allocator::root_object_check(packed, root_version),
+                Relaxed,
+            );
+            roots.atomic_u64(at).swap(packed, Release)
+        };
+        let synced = self.sega.sync_roots_and_data(st);
+        drop(writer); // _write_mutex[ro].unlock()
+        synced?;
+        Ok((TreeId::unpack(old).root, root_version))
     }
 
     /// `sync(st, cfg, user_data)`: everything this session allocated or modified
@@ -632,6 +866,19 @@ impl<'a> AllocatorSession<'a> {
     /// `user_data`, a commit's root information); every segment finalized since
     /// the last sync gets its terminal header and is handed to the compactor.
     pub fn sync(&mut self, st: SyncType, user_data: &[u8]) -> Result<()> {
+        let checksum = self.sega.config_rw().checksum_on_commit != 0;
+        self.sync_with(st, user_data, checksum)
+    }
+    /// [`AllocatorSession::sync`] with the choice of whether the sync headers
+    /// carry the checksum of what they close (`checksum_on_commit` for a
+    /// writer's sync, `checksum_on_compact` for the compactor's).
+    pub(crate) fn sync_with(
+        &mut self,
+        st: SyncType,
+        user_data: &[u8],
+        checksum: bool,
+    ) -> Result<()> {
+        self.sync_checksum = checksum;
         if let Some(seg) = self.alloc_seg {
             let s = self.sega.segment(seg);
             if !s.is_finalized()
@@ -714,7 +961,19 @@ impl<'a> AllocatorSession<'a> {
         segs.write::<u32>(at + 28, start_checksum_pos);
         segs.copy_in(at + 32, user_data);
         segs.write::<u8>(at + 59, user_data.len() as u8);
-        // _sync_checksum stays 0: checksum_on_commit is off (refused at session start)
+        if self.sync_checksum {
+            // XXH3 of everything from the previous sync header's end up to this
+            // header's checksum field (`checksum_offset()`: its last 8 bytes)
+            let from = s.base() + start_checksum_pos as usize;
+            let to = at + SYNC_CHECKSUM_OFFSET;
+            // SAFETY: `[from, to)` lies in this session's own segment below its
+            // allocation position plus the header just written; nothing else
+            // writes there (objects before `pos` are complete, and those other
+            // sessions can reach are immutable), and no `&mut` to it is alive
+            // (`&self` here is reached from `&mut self` callers only).
+            let bytes = unsafe { segs.slice(from, to - from) };
+            segs.write::<u64>(to, crate::alloc_header::xxh3_64(bytes));
+        }
         s.set_last_aheader_pos(pos);
     }
 
@@ -723,11 +982,11 @@ impl<'a> AllocatorSession<'a> {
             return Ok(());
         }
         let offset = seg as usize * SEGMENT_SIZE as usize + from as usize;
-        let parts = self.sega.rw_parts();
-        parts.segs.protect(offset, len as usize, false)?;
-        *parts.protected = true;
+        let segs = self.sega.segs_file();
+        segs.protect(offset, len as usize, false)?;
+        self.sega.set_protected();
         if st >= SyncType::MsyncAsync {
-            parts.segs.msync(offset, len as usize)?;
+            segs.msync(offset, len as usize)?;
         }
         Ok(())
     }
@@ -749,8 +1008,7 @@ impl<'a> AllocatorSession<'a> {
                 s.set_alloc_pos(alloc_pos + GRAIN);
                 if st >= SyncType::MsyncAsync {
                     let page_pos = alloc_pos & !(page - 1);
-                    let parts = self.sega.rw_parts();
-                    parts.segs.msync(
+                    self.sega.segs_file().msync(
                         seg as usize * SEGMENT_SIZE as usize + page_pos as usize,
                         page as usize,
                     )?;
@@ -804,8 +1062,76 @@ impl<'a> AllocatorSession<'a> {
         self.finalize_active_segment();
         let st = SyncType::from_raw(self.sega.config_rw().sync_mode).unwrap_or(SyncType::None);
         let r = self.drain_dirty_segments(st, &[]);
+        self.release_read_lock();
+        self.sega
+            .return_claims(core::mem::take(&mut self.seg_promises));
         self.sega.end_session(self.session_num);
         r
+    }
+
+    // ── what the compactor's session does (allocator.cpp, compact_segment) ──────
+
+    /// `try_ensure_background_space(bytes)`: whether the session can allocate
+    /// `bytes` now, taking even the last segments of a store that cannot grow
+    /// (the compactor's reserve). Never refuses a writer anything it had: the
+    /// compactor gives back more than it takes.
+    pub(crate) fn try_ensure_background_space(&mut self, bytes: u64) -> Result<bool> {
+        if self.alloc_seg.is_some() && self.current_allocation_capacity() as u64 >= bytes {
+            return Ok(true);
+        }
+        let want = Self::segments_for(bytes);
+        if !self.sega.claim_segments(self.seg_promises, want)? {
+            return Ok(false);
+        }
+        self.seg_promises = self.seg_promises.max(want);
+        Ok(true)
+    }
+    /// `alloc_data_vage(size, vage, type, address_seq)`: `size` bytes of the active
+    /// segment with an `alloc_header` for an object that exists (the compactor's
+    /// copy of it: the same address and sequence). Returns the offset of the
+    /// bytes in the segment file. No control block points at them.
+    pub(crate) fn alloc_data_vage(
+        &mut self,
+        size: u32,
+        vage: u64,
+        ty: HeaderType,
+        address: PtrAddress,
+        sequence: u64,
+    ) -> Result<usize> {
+        debug_assert!(size % GRAIN == 0);
+        let seg = self.reserve_data_space(size)?;
+        let s = self.sega.segment(seg);
+        let pos = s.alloc_pos();
+        let offset = s.base() + pos as usize;
+        s.age_add(size, vage);
+        let segs = self.sega.segs_region();
+        segs.write::<u16>(offset, 0);
+        segs.write::<u32>(offset + 2, address.0);
+        segs.write::<u32>(offset + 6, sequence as u32);
+        segs.write::<u16>(offset + 10, (sequence >> 32) as u16);
+        segs.write::<u32>(offset + 12, AllocHeader::pack_size_type(size, ty.0));
+        s.set_alloc_pos(pos + size);
+        Ok(offset)
+    }
+    /// `unalloc(size)`: gives back the last allocation of the active segment
+    /// (a copy the compactor made and could not publish). False when the session
+    /// has no active segment or the allocation is not its last.
+    pub(crate) fn unalloc(&mut self, offset: usize, size: u32) -> bool {
+        let Some(seg) = self.alloc_seg else {
+            return false;
+        };
+        let s = self.sega.segment(seg);
+        let pos = s.alloc_pos();
+        if pos < size || s.base() + (pos - size) as usize != offset || s.is_finalized() {
+            return false;
+        }
+        s.set_alloc_pos(pos - size);
+        true
+    }
+    /// `record_freed_space(obj)`.
+    pub(crate) fn record_freed_space(&self, offset: usize, size: u32) {
+        self.sega
+            .add_freed_space((offset as u64 / SEGMENT_SIZE) as u32, size);
     }
 }
 

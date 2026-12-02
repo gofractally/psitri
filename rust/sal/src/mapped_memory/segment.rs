@@ -90,6 +90,13 @@ impl Segment {
     pub(crate) fn alloc_pos(&self) -> u32 {
         self.segs.atomic_u32(self.base + O_ALLOC_POS).load(Relaxed)
     }
+    /// `get_alloc_pos_acquire()`: for a thread that is not the segment's owner
+    /// (the compactor): pairs with the release store of `set_alloc_pos`.
+    pub(crate) fn alloc_pos_acquire(&self) -> u32 {
+        self.segs
+            .atomic_u32(self.base + O_ALLOC_POS)
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
     /// `set_alloc_pos()`.
     pub(crate) fn set_alloc_pos(&self, pos: u32) {
         debug_assert!(pos as u64 <= SEGMENT_END_POS);
@@ -136,6 +143,9 @@ impl Segment {
     /// `is_read_only()`: the whole segment is.
     pub(crate) fn is_read_only(&self) -> bool {
         self.first_writable_page() as usize == SEG / os_page_size()
+    }
+    pub(crate) fn provider_sequence(&self) -> u32 {
+        self.segs.read::<u32>(self.base + O_PROVIDER_SEQUENCE)
     }
     pub(crate) fn set_provider_sequence(&self, seq: u32) {
         self.segs.write::<u32>(self.base + O_PROVIDER_SEQUENCE, seq);

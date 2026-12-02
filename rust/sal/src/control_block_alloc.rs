@@ -12,8 +12,9 @@ use crate::numbers::PtrAddress;
 use crate::pod;
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize};
 use std::path::Path;
+use std::sync::Mutex;
 
 /// `detail::ptrs_per_zone`.
 pub const PTRS_PER_ZONE: u32 = 1 << 22;
@@ -59,11 +60,15 @@ pub(crate) struct ZoneFiles {
     slot_bytes: usize,
     /// What a new zone's slots are filled with (0xFF for control blocks, 0 for counters).
     zone_fill: u8,
-    /// Where the next search for a free slot starts (a word of the free map).
-    cursor: usize,
+    /// Where the next search for a free slot starts (a word of the free map). A
+    /// hint shared by the allocating threads; any value is correct.
+    cursor: AtomicUsize,
     /// The filesystem refused the last attempt to add a zone.
-    growth_refused: bool,
-    /// The three mappings (the latter two taken again whenever the files grow).
+    growth_refused: AtomicBool,
+    /// Serializes `ensure_capacity` (growing the two files and publishing the zone).
+    growth: Mutex<()>,
+    /// The header's mapping, and the reservations of the other two files (their
+    /// starts never move; what is mapped of them is published by `allocated_zones`).
     h: MemRegion,
     zone_r: MemRegion,
     free_r: MemRegion,
@@ -97,18 +102,20 @@ impl ZoneFiles {
             ZONE_FREE_LIST_BYTES,
             MAX_ALLOCATED_ZONES,
         )?;
-        let mut this = ZoneFiles {
+        let this = ZoneFiles {
             header,
             zones,
             free,
             slot_bytes,
             zone_fill,
-            cursor: 0,
-            growth_refused: false,
+            cursor: AtomicUsize::new(0),
+            growth_refused: AtomicBool::new(false),
+            growth: Mutex::new(()),
             h: MemRegion::EMPTY,
             zone_r: MemRegion::EMPTY,
             free_r: MemRegion::EMPTY,
         };
+        let mut this = this;
         this.h = this.header.region();
         this.zone_r = this.zones.region();
         this.free_r = this.free.region();
@@ -148,7 +155,9 @@ impl ZoneFiles {
     }
     /// `num_allocated_zones()`.
     pub(crate) fn allocated_zones(&self) -> u32 {
-        self.h32(H_ALLOCATED_ZONES).load(Relaxed)
+        // Acquire: pairs with the Release store in `ensure_capacity`, which is made
+        // after the zone's pages are mapped and filled.
+        self.h32(H_ALLOCATED_ZONES).load(Acquire)
     }
     /// Slots the files hold, allocated or free (`current_max_address_count`).
     pub(crate) fn capacity(&self) -> u32 {
@@ -181,7 +190,8 @@ impl ZoneFiles {
 
     /// `ensure_capacity`: at least `zones` zones. False when the filesystem has no
     /// room for another (the zones there are stay usable).
-    pub(crate) fn ensure_capacity(&mut self, zones: u32) -> Result<bool> {
+    pub(crate) fn ensure_capacity(&self, zones: u32) -> Result<bool> {
+        let _growing = self.growth.lock().unwrap_or_else(|e| e.into_inner());
         let have = self.allocated_zones();
         if zones <= have && self.zones.num_blocks() >= have && self.free.num_blocks() >= have {
             return Ok(true);
@@ -191,29 +201,31 @@ impl ZoneFiles {
         }
         let zones = zones.max(have);
         if !self.zones.grow(zones)? || !self.free.grow(zones)? {
-            self.growth_refused = true;
+            self.growth_refused.store(true, Relaxed);
             return Ok(false);
         }
-        self.growth_refused = false;
-        self.zone_r = self.zones.region();
-        self.free_r = self.free.region();
+        self.growth_refused.store(false, Relaxed);
         for z in have..zones {
             let zb = PTRS_PER_ZONE as usize * self.slot_bytes;
             self.zone_r.fill(z as usize * zb, zb, self.zone_fill);
-            self.free_r
-                .fill(z as usize * ZONE_FREE_LIST_BYTES, ZONE_FREE_LIST_BYTES, 0xFF);
+            self.free_r.fill(
+                z as usize * ZONE_FREE_LIST_BYTES,
+                ZONE_FREE_LIST_BYTES,
+                0xFF,
+            );
         }
         if zones > have {
             self.h32(H_ALLOCATED_ZONES).store(zones, Release);
             self.min_alloc_zone().store((zones - 1) as u16, Relaxed);
-            self.cursor = (zones - 1) as usize * WORDS_PER_ZONE;
+            self.cursor
+                .store((zones - 1) as usize * WORDS_PER_ZONE, Relaxed);
         }
         Ok(true)
     }
     /// `try_add_zone`.
-    pub(crate) fn try_add_zone(&mut self) -> Result<bool> {
+    pub(crate) fn try_add_zone(&self) -> Result<bool> {
         let before = self.allocated_zones();
-        Ok(before < MAX_ALLOCATED_ZONES && self.ensure_capacity(before + 1)? )
+        Ok(before < MAX_ALLOCATED_ZONES && self.ensure_capacity(before + 1)?)
     }
 
     /// `ptr_alloc_header::update_min_zone`.
@@ -288,7 +300,7 @@ impl ZoneFiles {
     /// Where "any" is differs from the C++ (which picks a random cacheline of the
     /// emptiest zone, so that threads do not collide): this takes the next free
     /// slot after the last one it gave, in the emptiest zone.
-    pub(crate) fn alloc(&mut self, hint: &[PtrAddress]) -> Result<(PtrAddress, u32)> {
+    pub(crate) fn alloc(&self, hint: &[PtrAddress]) -> Result<(PtrAddress, u32)> {
         for &h in hint.iter().take(32) {
             if let Some(a) = self.try_alloc_near(h) {
                 return Ok((PtrAddress(a), self.inc_alloc_count(a)));
@@ -296,15 +308,20 @@ impl ZoneFiles {
         }
         // "if average allocations is > 50% then we need to add a new zone"
         let zones = self.allocated_zones().max(1);
-        if self.used() / zones as u64 > PTRS_PER_ZONE as u64 / 2 && !self.growth_refused {
+        if self.used() / zones as u64 > PTRS_PER_ZONE as u64 / 2
+            && !self.growth_refused.load(Relaxed)
+        {
             self.try_add_zone()?;
         }
         for _attempt in 0..2 {
             let zones = self.allocated_zones() as usize;
             // the cursor's zone first, then the emptiest, then every zone
-            let mut order = vec![self.cursor / WORDS_PER_ZONE, self.min_alloc_zone().load(Relaxed) as usize];
-            order.extend(0..zones);
-            for zone in order {
+            let cursor = self.cursor.load(Relaxed);
+            let first = [
+                cursor / WORDS_PER_ZONE,
+                self.min_alloc_zone().load(Relaxed) as usize,
+            ];
+            for zone in first.into_iter().chain(0..zones) {
                 if zone >= zones {
                     continue;
                 }
@@ -312,15 +329,15 @@ impl ZoneFiles {
                     continue;
                 }
                 let base = zone * WORDS_PER_ZONE;
-                let start = if self.cursor / WORDS_PER_ZONE == zone {
-                    self.cursor - base
+                let start = if cursor / WORDS_PER_ZONE == zone {
+                    cursor - base
                 } else {
                     0
                 };
                 for i in 0..WORDS_PER_ZONE {
                     let word = base + (start + i) % WORDS_PER_ZONE;
                     if let Some(a) = self.claim_in_word(word, !0) {
-                        self.cursor = word;
+                        self.cursor.store(word, Relaxed);
                         return Ok((PtrAddress(a), self.inc_alloc_count(a)));
                     }
                 }
@@ -338,12 +355,20 @@ impl ZoneFiles {
     /// store (the C++ aborts: "freed twice").
     pub(crate) fn free(&self, address: PtrAddress) -> Result<()> {
         if address.0 >= self.capacity() {
-            return Err(Error::corrupt(format!("address {} freed beyond the zones", address.0)));
+            return Err(Error::corrupt(format!(
+                "address {} freed beyond the zones",
+                address.0
+            )));
         }
         let bit = 1u64 << (address.0 % 64);
-        let prior = self.free_word((address.0 / 64) as usize).fetch_or(bit, Release);
+        let prior = self
+            .free_word((address.0 / 64) as usize)
+            .fetch_or(bit, Release);
         if prior & bit != 0 {
-            return Err(Error::corrupt(format!("address {} was freed twice", address.0)));
+            return Err(Error::corrupt(format!(
+                "address {} was freed twice",
+                address.0
+            )));
         }
         // dec_alloc_count
         let zone = address.0 / PTRS_PER_ZONE;
@@ -354,6 +379,84 @@ impl ZoneFiles {
         }
         self.total().fetch_sub(1, Relaxed);
         Ok(())
+    }
+
+    // ── recovery (`@group recovery_api`): no session is alive ──────────────────
+
+    /// `clear_all()`: every slot zero and free, every count zero.
+    pub(crate) fn clear_all(&self) {
+        let zones = self.allocated_zones() as usize;
+        let zb = PTRS_PER_ZONE as usize * self.slot_bytes;
+        self.zone_r.fill(0, zones * zb, 0);
+        self.free_r.fill(0, zones * ZONE_FREE_LIST_BYTES, 0xFF);
+        for z in 0..zones {
+            self.zone_count(z as u32).store(0, Relaxed);
+        }
+        self.total().store(0, Relaxed);
+        self.min_alloc_zone().store(0, Relaxed);
+        self.h32(H_ALLOC_SEQ).store(0, Relaxed);
+    }
+    /// `claim_address`: takes the free bit of `address`. False when it is taken.
+    fn claim_address(&self, address: PtrAddress) -> bool {
+        self.claim_in_word((address.0 / 64) as usize, 1u64 << (address.0 % 64))
+            .is_some()
+    }
+    /// `get_or_alloc` (control blocks: the counts are made afresh by
+    /// `release_unreachable`): makes `address` an allocated slot, adding zones
+    /// as needed. False when the files cannot hold it.
+    pub(crate) fn get_or_alloc(&self, address: PtrAddress) -> Result<bool> {
+        if address.is_reserved() {
+            return Ok(false);
+        }
+        if address.0 >= self.capacity() && !self.ensure_capacity(address.0 / PTRS_PER_ZONE + 1)? {
+            return Ok(false);
+        }
+        self.claim_address(address);
+        Ok(true)
+    }
+    /// `get_or_claim` and `retally` of the share counters: one more owner of
+    /// `address` reached by the recovery walk. True for the first.
+    pub(crate) fn recovery_retain(&self, address: PtrAddress) -> Result<bool> {
+        if address.is_reserved()
+            || (address.0 >= self.capacity()
+                && !self.ensure_capacity(address.0 / PTRS_PER_ZONE + 1)?)
+        {
+            return Err(Error::corrupt(format!(
+                "share counter {} lies beyond what the files can hold",
+                address.0
+            )));
+        }
+        if self.claim_address(address) {
+            self.inc_alloc_count(address.0);
+        }
+        let slot = self.slot_u8(address);
+        let previous = slot.fetch_add(1, Relaxed);
+        if previous == u8::MAX {
+            slot.fetch_sub(1, Relaxed);
+            return Err(Error::corrupt(
+                "implicit_ref_pool: share count overflow during recovery",
+            ));
+        }
+        Ok(previous == 0)
+    }
+    /// `set_next_alloc_sequence`.
+    pub(crate) fn set_next_alloc_sequence(&self, next: u32) {
+        self.h32(H_ALLOC_SEQ).store(next, Relaxed);
+    }
+    /// The free map's word `word` (64 slots), for the recovery passes over every
+    /// allocated control block.
+    pub(crate) fn free_word_at(&self, word: usize) -> &AtomicU64 {
+        self.free_word(word)
+    }
+    /// Makes the counts of the header what `per_zone` says (`release_unreachable`).
+    pub(crate) fn set_counts(&self, per_zone: &[u32]) {
+        let mut total = 0u64;
+        for (z, &n) in per_zone.iter().enumerate() {
+            self.zone_count(z as u32).store(n, Relaxed);
+            total += n as u64;
+        }
+        self.total().store(total, Relaxed);
+        self.update_min_zone();
     }
 
     /// `sync`: zones, free map and header.
@@ -378,8 +481,11 @@ pub struct ControlBlockAlloc {
     zones: MemRegion,
     free_list: MemRegion,
     /// Control blocks that exist: zones the header says are allocated, no more than
-    /// the files hold.
-    capacity: u32,
+    /// the files hold. Grows while other threads resolve addresses: it is stored
+    /// (Release) after a new zone is mapped and filled, and loaded (Acquire) to
+    /// bound every access to `zones` and `free_list`, whose regions are the files'
+    /// whole reservations when the store is open for writing.
+    capacity: AtomicU32,
     backing: Backing,
 }
 
@@ -412,7 +518,7 @@ impl ControlBlockAlloc {
         Ok(ControlBlockAlloc {
             zones: zones.region(),
             free_list: free_list.region(),
-            capacity,
+            capacity: AtomicU32::new(capacity),
             backing: Backing::ReadOnly {
                 _zones: zones,
                 _free_list: free_list,
@@ -424,33 +530,26 @@ impl ControlBlockAlloc {
     /// Opens (creating them if absent) the control-block files for writing.
     pub(crate) fn open_read_write(dir: &Path) -> Result<Self> {
         let files = ZoneFiles::open(dir, 8, 0xFF)?;
-        let mut this = ControlBlockAlloc {
-            zones: MemRegion::EMPTY,
-            free_list: MemRegion::EMPTY,
-            capacity: 0,
+        let this = ControlBlockAlloc {
+            zones: files.zone_region(),
+            free_list: files.free_region(),
+            capacity: AtomicU32::new(files.capacity()),
             backing: Backing::ReadWrite(files),
         };
-        this.refresh();
         Ok(this)
     }
-    /// Takes the regions and the capacity again after the files grew.
-    fn refresh(&mut self) {
+    /// Publishes the capacity again after the files grew (it only grows).
+    fn refresh(&self) {
         if let Backing::ReadWrite(f) = &self.backing {
-            self.zones = f.zone_region();
-            self.free_list = f.free_region();
-            self.capacity = f.capacity();
+            self.capacity.fetch_max(f.capacity(), Release);
         }
     }
     fn files(&self) -> &ZoneFiles {
         match &self.backing {
             Backing::ReadWrite(f) => f,
-            Backing::ReadOnly { .. } => panic!("a read-only store has no allocator of control blocks"),
-        }
-    }
-    fn files_mut(&mut self) -> &mut ZoneFiles {
-        match &mut self.backing {
-            Backing::ReadWrite(f) => f,
-            Backing::ReadOnly { .. } => panic!("a read-only store has no allocator of control blocks"),
+            Backing::ReadOnly { .. } => {
+                panic!("a read-only store has no allocator of control blocks")
+            }
         }
     }
 
@@ -464,7 +563,7 @@ impl ControlBlockAlloc {
     /// process that maps the store), or `None` if the files hold none.
     #[inline(always)]
     pub fn control_block(&self, address: PtrAddress) -> Option<&ControlBlock> {
-        if address.0 >= self.capacity {
+        if address.0 >= self.capacity.load(Acquire) {
             return None;
         }
         let word = self.zones.atomic_u64(address.0 as usize * 8);
@@ -475,7 +574,7 @@ impl ControlBlockAlloc {
     /// `control_block_alloc::is_free`: the free bit of `address` (true also for an
     /// address beyond the files).
     pub fn is_free(&self, address: PtrAddress) -> bool {
-        if address.0 >= self.capacity {
+        if address.0 >= self.capacity.load(Acquire) {
             return true;
         }
         self.free_list
@@ -487,7 +586,7 @@ impl ControlBlockAlloc {
 
     /// Number of control blocks the files hold (allocated or free).
     pub fn capacity(&self) -> u32 {
-        self.capacity
+        self.capacity.load(Acquire)
     }
     /// `ptr_alloc_header::total_allocations`: control blocks in use.
     pub fn total_allocations(&self) -> u64 {
@@ -502,11 +601,12 @@ impl ControlBlockAlloc {
     /// `alloc(hint)`: a control block, its word still as the free slot left it; the
     /// caller stores the location and the first reference. Returns its address and
     /// the sequence number of the allocation.
-    pub(crate) fn alloc(&mut self, hint: &[PtrAddress]) -> Result<(PtrAddress, u32)> {
-        let zones_before = self.files().allocated_zones();
-        let r = self.files_mut().alloc(hint);
-        if self.files().allocated_zones() != zones_before {
-            self.refresh();
+    pub(crate) fn alloc(&self, hint: &[PtrAddress]) -> Result<(PtrAddress, u32)> {
+        let r = self.files().alloc(hint);
+        if let Ok((a, _)) = &r {
+            if a.0 >= self.capacity.load(Acquire) {
+                self.refresh();
+            }
         }
         r
     }
@@ -519,17 +619,101 @@ impl ControlBlockAlloc {
         self.files().free_slots()
     }
     /// `try_add_zone`.
-    pub(crate) fn try_add_zone(&mut self) -> Result<bool> {
-        let r = self.files_mut().try_add_zone();
+    pub(crate) fn try_add_zone(&self) -> Result<bool> {
+        let r = self.files().try_add_zone();
         self.refresh();
         r
     }
     pub(crate) fn sync(&self, full: bool) -> Result<()> {
         self.files().sync(full)
     }
+    // ── recovery: no session is alive (the caller holds the allocator mutably) ──
+
+    /// `clear_all()`.
+    pub(crate) fn recovery_clear_all(&self) {
+        self.files().clear_all();
+    }
+    /// `get_or_alloc(address)`: `address` is an allocated control block from here
+    /// on. False for an address the files cannot hold (a reserved one).
+    pub(crate) fn recovery_get_or_alloc(&self, address: PtrAddress) -> Result<bool> {
+        let ok = self.files().get_or_alloc(address)?;
+        self.refresh();
+        Ok(ok)
+    }
+    /// `set_next_alloc_sequence`.
+    pub(crate) fn recovery_set_next_alloc_sequence(&self, next: u32) {
+        self.files().set_next_alloc_sequence(next);
+    }
+    /// `reset_all_refs()`: every allocated control block with more than one
+    /// reference gets one; zero stays zero.
+    pub(crate) fn recovery_reset_all_refs(&self) {
+        self.for_each_allocated_block(|_, cb| {
+            let word = cb.load();
+            if word.ref_count() > 1 {
+                cb.store(ControlBlockData(
+                    (word.0 & !((1u64 << ControlBlockData::REF_BITS) - 1)) | 1,
+                ));
+            }
+        });
+    }
+    /// `release_unreachable()`: after the walk every allocated control block
+    /// holds one reference more than the walk counted. One with no more than
+    /// that one is unreachable: it is reset and freed. The others give the one
+    /// back. The counts of the header are made afresh. Returns how many were
+    /// freed.
+    pub(crate) fn recovery_release_unreachable(&self) -> u64 {
+        let files = self.files();
+        let zones = files.allocated_zones() as usize;
+        let mut per_zone = vec![0u32; zones];
+        let mut freed = 0u64;
+        for word in 0..zones * WORDS_PER_ZONE {
+            let flb = files.free_word_at(word);
+            let free_bits = flb.load(Relaxed);
+            if free_bits == !0 {
+                continue;
+            }
+            let mut new_free = free_bits;
+            let mut used = !free_bits;
+            while used != 0 {
+                let bit = used.trailing_zeros();
+                used &= used - 1;
+                let address = PtrAddress(word as u32 * 64 + bit);
+                let Some(cb) = self.control_block(address) else {
+                    continue;
+                };
+                if cb.load().ref_count() <= 1 {
+                    cb.store(ControlBlockData(0)); // reset()
+                    new_free |= 1u64 << bit;
+                    freed += 1;
+                } else {
+                    let _ = cb.release();
+                    per_zone[word / WORDS_PER_ZONE] += 1;
+                }
+            }
+            if new_free != free_bits {
+                flb.store(new_free, Relaxed);
+            }
+        }
+        files.set_counts(&per_zone);
+        freed
+    }
+    fn for_each_allocated_block(&self, mut f: impl FnMut(PtrAddress, &ControlBlock)) {
+        for word in 0..(self.capacity() / 64) as usize {
+            let mut used = !self.free_list.atomic_u64(word * 8).load(Relaxed);
+            while used != 0 {
+                let bit = used.trailing_zeros();
+                used &= used - 1;
+                let a = PtrAddress(word as u32 * 64 + bit);
+                if let Some(cb) = self.control_block(a) {
+                    f(a, cb);
+                }
+            }
+        }
+    }
+
     /// Every allocated control block: its address and word.
     pub fn for_each_allocated(&self, mut f: impl FnMut(PtrAddress, ControlBlockData)) {
-        for word in 0..(self.capacity / 64) as usize {
+        for word in 0..(self.capacity() / 64) as usize {
             let free = self.free_list.atomic_u64(word * 8).load(Relaxed);
             let mut used = !free;
             while used != 0 {

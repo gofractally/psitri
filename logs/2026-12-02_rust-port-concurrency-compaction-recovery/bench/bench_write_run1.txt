@@ -1,0 +1,36 @@
+rep1 before: rust write: 1000000 inserts in 2.369 s (422164/s), 1000000 gets in 0.490 s (2041532/s), found 1000000
+rep1 before: segs 167772160
+rep1 after:  rust write: 1000000 inserts in 1.552 s (644281/s), 1000000 gets in 0.416 s (2406555/s), found 1000000
+rep1 after:  segs 167772160
+rep1 cpp:    cpp write: 1000000 inserts in 0.901 s (1110375/s), 1000000 gets in 0.514 s (1945581/s), found 1000000
+rep1 cpp:    segs 335544320
+rep1 before: rust write: 5000000 inserts in 9.991 s (500433/s), 5000000 gets in 3.128 s (1598648/s), found 5000000
+rep1 before: segs 436207616
+rep1 after:  rust write: 5000000 inserts in 7.921 s (631210/s), 5000000 gets in 2.883 s (1734154/s), found 5000000
+rep1 after:  segs 402653184
+rep1 cpp:    cpp write: 5000000 inserts in 5.374 s (930352/s), 5000000 gets in 3.451 s (1448720/s), found 5000000
+rep1 cpp:    segs 570425344
+rep2 before: rust write: 1000000 inserts in 1.319 s (758224/s), 1000000 gets in 0.272 s (3682838/s), found 1000000
+rep2 before: segs 167772160
+rep2 after:  rust write: 1000000 inserts in 1.040 s (961528/s), 1000000 gets in 0.268 s (3726784/s), found 1000000
+rep2 after:  segs 201326592
+rep2 cpp:    cpp write: 1000000 inserts in 0.647 s (1545224/s), 1000000 gets in 0.446 s (2243388/s), found 1000000
+rep2 cpp:    segs 335544320
+rep2 before: rust write: 5000000 inserts in 18.080 s (276553/s), 5000000 gets in 3.021 s (1655108/s), found 5000000
+rep2 before: segs 402653184
+rep2 after:  rust write: 5000000 inserts in 8.020 s (623415/s), 5000000 gets in 2.752 s (1816886/s), found 5000000
+rep2 after:  segs 436207616
+rep2 cpp:    cpp write: 5000000 inserts in 5.489 s (910886/s), 5000000 gets in 3.705 s (1349529/s), found 5000000
+rep2 cpp:    segs 570425344
+rep3 before: rust write: 1000000 inserts in 1.297 s (770809/s), 1000000 gets in 0.330 s (3026996/s), found 1000000
+rep3 before: segs 167772160
+rep3 after:  rust write: 1000000 inserts in 1.056 s (947277/s), 1000000 gets in 0.371 s (2696088/s), found 1000000
+rep3 after:  segs 134217728
+rep3 cpp:    cpp write: 1000000 inserts in 0.718 s (1393653/s), 1000000 gets in 0.465 s (2152695/s), found 1000000
+rep3 cpp:    segs 369098752
+rep3 before: rust write: 5000000 inserts in 12.820 s (390007/s), 5000000 gets in 3.120 s (1602738/s), found 5000000
+rep3 before: segs 402653184
+rep3 after:  rust write: 5000000 inserts in 10.151 s (492560/s), 5000000 gets in 11.838 s (422353/s), found 5000000
+rep3 after:  segs 369098752
+rep3 cpp:    cpp write: 5000000 inserts in 15.988 s (312729/s), 5000000 gets in 6.472 s (772534/s), found 5000000
+rep3 cpp:    segs 503316480

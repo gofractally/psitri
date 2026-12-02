@@ -1,0 +1,262 @@
+warning: unused import: `Acquire`
+  --> sal/src/allocator_session.rs:68:36
+   |
+68 | use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+   |                                    ^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> sal/src/block_allocator.rs:87:13
+   |
+87 |         let mut this = BlockAllocator {
+   |             ----^^^^
+   |             |
+   |             help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `grow_one_segment` is never used
+   --> sal/src/allocator.rs:900:19
+    |
+418 | impl Allocator {
+    | -------------- method in this implementation
+...
+900 |     pub(crate) fn grow_one_segment(&self) -> Result<bool> {
+    |                   ^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `available_to_push` is never used
+  --> sal/src/mapped_memory/read_lock_queue.rs:88:19
+   |
+70 | impl ReadLockQueue {
+   | ------------------ method in this implementation
+...
+88 |     pub(crate) fn available_to_push(&self) -> u64 {
+   |                   ^^^^^^^^^^^^^^^^^
+
+warning: `sal` (lib) generated 4 warnings (run `cargo fix --lib -p sal` to apply 2 suggestions)
+warning: `sal` (lib test) generated 3 warnings (3 duplicates)
+   Compiling sal_art_ref v0.1.0 (/Users/dlarimer/psitri-rust/rust/sal_art_ref)
+warning: variable does not need to be mutable
+  --> sal_art_ref/examples/bench_write.rs:41:9
+   |
+41 |     let mut db = Database::open(&dir, OpenMode::CreateNew)?;
+   |         ----^^
+   |         |
+   |         help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> sal_art_ref/tests/writer_smoke.rs:39:13
+   |
+39 |         let mut db = Database::open(dir.join("db"), OpenMode::CreateNew).unwrap();
+   |             ----^^
+   |             |
+   |             help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> sal_art_ref/tests/writer_smoke.rs:112:17
+    |
+112 |             let mut db = Database::open_with(dir.join("db"), OpenMode::CreateOrOpen, cfg).unwrap();
+    |                 ----^^
+    |                 |
+    |                 help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> sal_art_ref/tests/writer_limits.rs:139:9
+    |
+139 |     let mut db = Database::open_with(dir.join("db"), OpenMode::CreateNew, cfg).unwrap();
+    |         ----^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> sal_art_ref/tests/writer_limits.rs:290:13
+    |
+290 |         let mut db = Database::open_with(dir.join("db"), OpenMode::OpenExisting, cfg).unwrap();
+    |             ----^^
+    |             |
+    |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> sal_art_ref/tests/writer_limits.rs:314:9
+    |
+314 |     let mut db = Database::open_with(dir.join("db"), OpenMode::OpenExisting, cfg).unwrap();
+    |         ----^^
+    |         |
+    |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> sal_art_ref/tests/writer_model.rs:310:13
+    |
+310 |         let mut db = Database::open(&dir, OpenMode::CreateOrOpen).unwrap();
+    |             ----^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `sal_art_ref` (example "bench_write") generated 1 warning (run `cargo fix --example "bench_write" -p sal_art_ref` to apply 1 suggestion)
+warning: `sal_art_ref` (test "writer_smoke") generated 2 warnings (run `cargo fix --test "writer_smoke" -p sal_art_ref` to apply 2 suggestions)
+warning: `sal_art_ref` (test "writer_limits") generated 3 warnings (run `cargo fix --test "writer_limits" -p sal_art_ref` to apply 3 suggestions)
+warning: `sal_art_ref` (test "writer_model") generated 1 warning (run `cargo fix --test "writer_model" -p sal_art_ref` to apply 1 suggestion)
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.34s
+     Running unittests src/lib.rs (target/debug/build/sal/f023de12ed1d271e/out/sal-f023de12ed1d271e)
+
+running 12 tests
+test alloc_header::tests::size_and_type_share_a_word ... ok
+test allocator::tests::empty_root_record_checks ... ok
+test control_block::tests::bitfields_round_trip ... ok
+test allocator::tests::stamps ... ok
+test mapped_memory::read_lock_queue::tests::a_locked_session_holds_back_what_was_pushed_after_it_locked ... ok
+test mapped_memory::read_lock_queue::tests::a_position_behind_the_queue_hands_out_nothing ... ok
+test mapped_memory::read_lock_queue::tests::halves_are_written_by_adding_the_difference ... ok
+test pod::tests::reads_are_bounded ... ok
+test shutdown_record::tests::field_parsing ... ok
+test mapped_memory::read_lock_queue::tests::the_queue_wraps_and_fills ... ok
+test recovery::tests::the_newest_copy_of_an_address_wins ... ok
+test mapped_memory::read_lock_queue::tests::both_halves_from_two_threads ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/build/sal_art_ref/d16d17c55f4f136a/out/sal_art_ref-d16d17c55f4f136a)
+
+running 11 tests
+test bitset::tests::rank_next_prev ... ok
+test leaf_page::tests::a_short_or_inconsistent_page_is_refused ... ok
+test leaf_page::tests::fingerprint_matches_the_cpp_function ... ok
+test radix_nodes::tests::bitset_and_full ... ok
+test radix_nodes::tests::c1_window ... ok
+test radix_nodes::tests::setlist_layout ... ok
+test leaf_page_mut::tests::a_split_gives_two_valid_halves ... ok
+test leaf_page_mut::tests::a_compacted_page_is_smaller_and_holds_the_same ... ok
+test leaf_page_mut::tests::in_place_inserts_updates_and_removes_keep_the_invariants ... ok
+test radix_nodes_mut::tests::every_tier_round_trips_and_grows_by_the_rules ... ok
+test leaf_page::tests::find_byte_agrees_with_a_plain_search ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/compaction.rs (target/debug/build/sal_art_ref/783a5882509aab99/out/compaction-783a5882509aab99)
+
+running 3 tests
+test without_the_compactor_the_store_only_grows ... ok
+test a_store_written_here_is_about_as_large_as_the_cpp_leaves_it ... ok
+test a_store_the_cpp_wrote_is_compacted_and_still_verifies ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 59.55s
+
+     Running tests/concurrent.rs (target/debug/build/sal_art_ref/1a3eb897dfbe98e3/out/concurrent-1a3eb897dfbe98e3)
+
+running 3 tests
+test two_writers_on_two_roots ... ok
+test readers_beside_a_writer_and_the_compactor ... ok
+test readers_beside_a_writer has been running for over 60 seconds
+test readers_beside_a_writer ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 98.44s
+
+     Running tests/interop.rs (target/debug/build/sal_art_ref/0735492a418cfda0/out/interop-0735492a418cfda0)
+
+running 12 tests
+test interop_commits ... ok
+test interop_churn ... ok
+test interop_dense ... ok
+test a_damaged_store_gives_errors_not_panics has been running for over 60 seconds
+test interop_empty has been running for over 60 seconds
+test interop_large has been running for over 60 seconds
+test interop_multiroot has been running for over 60 seconds
+test interop_one has been running for over 60 seconds
+test interop_prefix has been running for over 60 seconds
+test interop_random100k has been running for over 60 seconds
+test interop_subtree_typed has been running for over 60 seconds
+test refuses_stores_it_must_not_read has been running for over 60 seconds
+test interop_empty ... ok
+test interop_multiroot ... ok
+test interop_one ... ok
+test interop_large ... ok
+test interop_random100k ... ok
+test interop_subtree_typed ... ok
+test interop_prefix ... ok
+test a_damaged_store_gives_errors_not_panics ... ok
+test refuses_stores_it_must_not_read ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.05s
+
+     Running tests/writer_interop.rs (target/debug/build/sal_art_ref/a2cabcfe092234f1/out/writer_interop-a2cabcfe092234f1)
+
+running 20 tests
+test cpp_written_store::churn has been running for over 60 seconds
+test cpp_written_store::commits has been running for over 60 seconds
+test cpp_written_store::dense has been running for over 60 seconds
+test cpp_written_store::empty has been running for over 60 seconds
+test cpp_written_store::large has been running for over 60 seconds
+test cpp_written_store::multiroot has been running for over 60 seconds
+test cpp_written_store::one has been running for over 60 seconds
+test cpp_written_store::prefix has been running for over 60 seconds
+test cpp_written_store::random100k has been running for over 60 seconds
+test cpp_written_store::subtree_typed has been running for over 60 seconds
+test rust_written_store::churn has been running for over 60 seconds
+test rust_written_store::commits has been running for over 60 seconds
+test rust_written_store::dense has been running for over 60 seconds
+test rust_written_store::empty has been running for over 60 seconds
+test rust_written_store::large has been running for over 60 seconds
+test rust_written_store::multiroot has been running for over 60 seconds
+test rust_written_store::one has been running for over 60 seconds
+test rust_written_store::prefix has been running for over 60 seconds
+test cpp_written_store::commits ... ok
+test cpp_written_store::empty ... ok
+test cpp_written_store::churn ... ok
+test rust_written_store::random100k has been running for over 60 seconds
+test rust_written_store::subtree_typed has been running for over 60 seconds
+test cpp_written_store::dense ... ok
+test cpp_written_store::large ... ok
+test cpp_written_store::multiroot ... ok
+test cpp_written_store::one ... ok
+test cpp_written_store::prefix ... ok
+test cpp_written_store::random100k ... ok
+test cpp_written_store::subtree_typed ... ok
+test rust_written_store::commits ... ok
+test rust_written_store::churn ... ok
+test rust_written_store::empty ... ok
+test rust_written_store::large ... ok
+test rust_written_store::dense ... ok
+test rust_written_store::multiroot ... ok
+test rust_written_store::one ... ok
+test rust_written_store::prefix ... ok
+test rust_written_store::random100k ... ok
+test rust_written_store::subtree_typed ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 664.57s
+
+     Running tests/writer_limits.rs (target/debug/build/sal_art_ref/465ac199cf6a471c/out/writer_limits-465ac199cf6a471c)
+
+running 2 tests
+test a_full_store_refuses_writes_and_nothing_else ... FAILED
+test nothing_is_left_when_everything_is_removed ... ok
+
+failures:
+
+---- a_full_store_refuses_writes_and_nothing_else stdout ----
+refused after 119 MiB in 124 values: /var/folders/x0/js1_f1mn4hx_5j9pmxhmgv340000gn/T/psitri-rust-writer-15295-full/db cannot give a write the 1 segment(s) it may need: the segment file is 128 MiB of at most 256 MiB, 0 segment(s) are free and 4 can be added
+
+thread 'a_full_store_refuses_writes_and_nothing_else' (21642413) panicked at sal_art_ref/tests/writer_limits.rs:294:9:
+assertion failed: matches!(tx.upsert(b"more", &vec![0u8; 20_000_000]),
+    Err(Error::StorageFull { .. }))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+kept /var/folders/x0/js1_f1mn4hx_5j9pmxhmgv340000gn/T/psitri-rust-writer-15295-full
+
+
+failures:
+    a_full_store_refuses_writes_and_nothing_else
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+
+error: test failed, to rerun pass `-p sal_art_ref --test writer_limits`
+exit 101

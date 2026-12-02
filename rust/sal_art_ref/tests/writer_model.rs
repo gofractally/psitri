@@ -307,10 +307,12 @@ fn run_seed(seed: u64, total_ops: u64) -> std::collections::BTreeSet<u8> {
     let mut sessions = 0;
     let mut stats = (0u64, 0u64, 0u64, 0u64); // commits, aborts, snapshots, reopens
     while ops < total_ops {
-        let mut db = Database::open(&dir, OpenMode::CreateOrOpen).unwrap();
+        let db = Database::open(&dir, OpenMode::CreateOrOpen).unwrap();
         {
             // at every reopen: the whole tree, and what it is made of
-            let tree = db.root(root).unwrap();
+            let mut rs = db.start_read_session();
+            let snap = rs.snapshot(root).unwrap();
+            let tree = rs.snapshot_tree(&snap).unwrap();
             check_map(&format!("seed {seed}, reopen at {ops} ops"), tree, &m);
             let st = tree.stats().unwrap();
             if std::env::var_os("PSITRI_MODEL_TRACE").is_some() {
@@ -431,7 +433,7 @@ fn run_seed(seed: u64, total_ops: u64) -> std::collections::BTreeSet<u8> {
                 let (snap, then, at) = snaps.swap_remove(r.below(snaps.len() as u64) as usize);
                 check_map(
                     &format!("seed {seed}: snapshot of {at} ops, read at {ops}"),
-                    ws.snapshot_tree(&snap),
+                    ws.snapshot_tree(&snap).unwrap(),
                     &then,
                 );
                 ws.release_snapshot(snap).unwrap();
@@ -440,7 +442,7 @@ fn run_seed(seed: u64, total_ops: u64) -> std::collections::BTreeSet<u8> {
         for (snap, then, at) in snaps {
             check_map(
                 &format!("seed {seed}: snapshot of {at} ops, read at session end"),
-                ws.snapshot_tree(&snap),
+                ws.snapshot_tree(&snap).unwrap(),
                 &then,
             );
             ws.release_snapshot(snap).unwrap();

@@ -12,6 +12,9 @@ rust-version = "1.82"
 
 [workspace.dependencies]
 libc = "0.2"
+# XXH3-64: the checksum of objects and of sync ranges (C++: XXH_INLINE_ALL xxhash.h).
+# Pinned: the hash is part of the on-disk format.
+xxhash-rust = { version = "=0.8.21", default-features = false, features = ["xxh3"] }
 
 [profile.release]
 debug = 1

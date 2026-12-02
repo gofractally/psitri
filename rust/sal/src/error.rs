@@ -37,6 +37,10 @@ pub enum Error {
     /// before the write has changed anything: the tree is as it was, reads go on,
     /// and removes may still succeed (they may use the reserve).
     StorageFull { what: String },
+    /// `sal::recovery_error`: recovery found that the store cannot be trusted (a
+    /// reference reachable from a root has no object behind it, or a reachable
+    /// object does not match its checksum). Nothing was freed or reclaimed.
+    Recovery(String),
     /// `sal::reference_limit_error`: an object cannot have more than 262,080 references.
     ReferenceLimit,
     /// An argument outside the contract (a key longer than 1,024 bytes, a root index
@@ -85,6 +89,7 @@ impl fmt::Display for Error {
                 write!(f, "sal_art_ref: value is type {stored}, read as type 0")
             }
             Error::StorageFull { what } => write!(f, "sal: store full: {what}"),
+            Error::Recovery(what) => write!(f, "sal: recovery: {what}"),
             Error::ReferenceLimit => {
                 write!(f, "sal: an object cannot have more than 262,080 references")
             }

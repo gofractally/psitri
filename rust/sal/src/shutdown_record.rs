@@ -40,6 +40,46 @@ pub fn read(dir: &Path) -> ShutdownState {
     }
 }
 
+/// `sal::shutdown_state`, in full: what the record says about how the store's
+/// last read-write owner left it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PriorShutdown {
+    /// `state=clean`.
+    Clean,
+    /// `state=open`, written during this boot of the machine: the process
+    /// stopped, the operating system went on (and with it the page cache: what
+    /// the process had written to its mappings is what the files hold).
+    ProcessStopped,
+    /// `state=open` from another boot, or no usable record: the machine stopped.
+    /// Only what was flushed can be trusted.
+    SystemStopped,
+}
+
+/// `shutdown_record::read`, telling the two unclean cases apart.
+pub fn read_state(dir: &Path) -> PriorShutdown {
+    let Ok(bytes) = fs::read(dir.join(FILENAME)) else {
+        return PriorShutdown::SystemStopped;
+    };
+    if bytes.len() < RECORD_SIZE {
+        return PriorShutdown::SystemStopped;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes[..RECORD_SIZE]) else {
+        return PriorShutdown::SystemStopped;
+    };
+    if !text.starts_with(MAGIC) {
+        return PriorShutdown::SystemStopped;
+    }
+    let state = field(text, "state=");
+    if state == Some("clean") {
+        return PriorShutdown::Clean;
+    }
+    let boot = boot_session();
+    if state == Some("open") && !boot.is_empty() && field(text, "boot=") == Some(boot.as_str()) {
+        return PriorShutdown::ProcessStopped;
+    }
+    PriorShutdown::SystemStopped
+}
+
 /// `shutdown_record::boot_session`: what tells one boot of the machine from the
 /// next (a record that says "open" from this boot is a process that stopped; from
 /// another boot, the system stopped).
@@ -126,8 +166,13 @@ pub fn mark_open(dir: &Path, sync: crate::config::SyncType) -> crate::Result<()>
 /// closed every file.
 pub fn mark_clean(dir: &Path, sync: crate::config::SyncType) -> crate::Result<()> {
     use crate::config::SyncType;
-    write(dir, "clean", sync >= SyncType::Fsync, sync == SyncType::Full)
-        .map_err(|e| crate::Error::io(&dir.join(FILENAME), e))
+    write(
+        dir,
+        "clean",
+        sync >= SyncType::Fsync,
+        sync == SyncType::Full,
+    )
+    .map_err(|e| crate::Error::io(&dir.join(FILENAME), e))
 }
 
 fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {

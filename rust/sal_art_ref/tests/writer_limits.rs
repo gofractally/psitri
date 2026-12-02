@@ -11,7 +11,7 @@
 mod common;
 use common::shapes::{be32, continue_store, Store};
 use common::*;
-use sal_art_ref::{default_config, Database, Error, OpenMode, ABOVE_EVERY_KEY};
+use sal_art_ref::{default_config, Database, Error, OpenMode, OpenOptions, ABOVE_EVERY_KEY};
 
 #[test]
 fn nothing_is_left_when_everything_is_removed() {
@@ -93,7 +93,7 @@ fn nothing_is_left_when_everything_is_removed() {
             assert!(ws.tree(*root).unwrap().is_null());
             check_tree(
                 &format!("snapshot of root {root} after everything was removed"),
-                ws.snapshot_tree(snap),
+                ws.snapshot_tree(snap).unwrap(),
                 &filled.roots[root],
                 &filled,
             );
@@ -136,7 +136,14 @@ fn a_full_store_refuses_writes_and_nothing_else() {
         ..Default::default()
     };
     let m = e.roots.entry(0).or_default();
-    let mut db = Database::open_with(dir.join("db"), OpenMode::CreateNew, cfg).unwrap();
+    // Without the compactor, so that the store's size at each step is exact: what
+    // the compactor gives back is shown at the end.
+    let no_compactor = OpenOptions {
+        compactor: false,
+        ..Default::default()
+    };
+    let db = Database::open_with_options(dir.join("db"), OpenMode::CreateNew, cfg, no_compactor)
+        .unwrap();
     {
         let mut ws = db.start_write_session().unwrap();
         // fill it: megabyte values, a commit every few; when one is refused,
@@ -272,9 +279,8 @@ fn a_full_store_refuses_writes_and_nothing_else() {
             m,
             &Expected::default(),
         );
-        // Without a compactor the space the removes freed stays where it is (see
-        // the notes): the store did not grow past its limit, and writes are
-        // still refused in this open.
+        // Without the compactor the space the removes freed stays where it is:
+        // the store did not grow past its limit, and writes are still refused.
         assert!(ws.allocator().storage().size_bytes <= 8 * SEGMENT as u64);
         let mut tx = ws.start_transaction(0).unwrap();
         assert!(matches!(
@@ -287,7 +293,9 @@ fn a_full_store_refuses_writes_and_nothing_else() {
     db.close().unwrap();
     // reopened with the same limit: reads go on, writes are still refused
     {
-        let mut db = Database::open_with(dir.join("db"), OpenMode::OpenExisting, cfg).unwrap();
+        let db =
+            Database::open_with_options(dir.join("db"), OpenMode::OpenExisting, cfg, no_compactor)
+                .unwrap();
         check_database("full store, reopened", &db, &e);
         let mut ws = db.start_write_session().unwrap();
         let mut tx = ws.start_transaction(0).unwrap();
@@ -298,6 +306,38 @@ fn a_full_store_refuses_writes_and_nothing_else() {
         tx.abort().unwrap();
         ws.finish().unwrap();
         db.close().unwrap();
+    }
+    // With the compactor the space the removes freed comes back: the same store,
+    // under the same limit, takes the write it refused. (The compactor thread
+    // does this by itself on a store that cannot grow; here it is called, so
+    // that the test does not depend on when the thread gets to it.)
+    {
+        let db =
+            Database::open_with_options(dir.join("db"), OpenMode::OpenExisting, cfg, no_compactor)
+                .unwrap();
+        let before = db.allocator().storage();
+        let stats = db.compact_now(64 * 1024).unwrap();
+        let after = db.allocator().storage();
+        eprintln!(
+            "full store compacted: {stats:?}; free segments {} -> {}",
+            before.free_segments, after.free_segments
+        );
+        assert!(
+            after.free_segments > before.free_segments + 1,
+            "{before:?} {after:?}"
+        );
+        check_database("full store, compacted", &db, &e);
+        let mut ws = db.start_write_session().unwrap();
+        let mut tx = ws.start_transaction(0).unwrap();
+        tx.upsert(b"reclaimed", &vec![3u8; 20_000_000]).unwrap();
+        tx.commit().unwrap();
+        ws.finish().unwrap();
+        assert!(db.allocator().storage().size_bytes <= 8 * SEGMENT as u64);
+        db.close().unwrap();
+        e.roots
+            .get_mut(&0)
+            .unwrap()
+            .insert(b"reclaimed".to_vec(), Val::Bytes(vec![3u8; 20_000_000]));
     }
     // the store is one the C++ accepts
     let mut r2 = Rng::new(6);
@@ -311,7 +351,7 @@ fn a_full_store_refuses_writes_and_nothing_else() {
     // and with the limit raised the Rust writes again
     let mut cfg = default_config();
     cfg.min_free_disk_space = 0;
-    let mut db = Database::open_with(dir.join("db"), OpenMode::OpenExisting, cfg).unwrap();
+    let db = Database::open_with(dir.join("db"), OpenMode::OpenExisting, cfg).unwrap();
     {
         let mut ws = db.start_write_session().unwrap();
         let mut tx = ws.start_transaction(0).unwrap();

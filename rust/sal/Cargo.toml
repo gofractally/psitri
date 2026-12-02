@@ -3,7 +3,8 @@ name = "sal"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "psitri's segment allocator (libraries/sal): the layout of its mapped files, a read-only view of a store, and a single-session writer"
+description = "psitri's segment allocator (libraries/sal): the layout of its mapped files, a read-only view of a store, sessions for readers and writers on many threads, the compactor and recovery"
 
 [dependencies]
 libc.workspace = true
+xxhash-rust.workspace = true

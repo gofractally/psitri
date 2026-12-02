@@ -36,7 +36,7 @@ fn an_empty_store_and_a_small_one_are_accepted_by_the_cpp() {
     let mut r = Rng::new(7);
     e.shape = "rust-small".into();
     {
-        let mut db = Database::open(dir.join("db"), OpenMode::CreateNew).unwrap();
+        let db = Database::open(dir.join("db"), OpenMode::CreateNew).unwrap();
         let mut ws = db.start_write_session().unwrap();
         let m = e.roots.entry(0).or_default();
         for round in 0..3 {
@@ -109,7 +109,7 @@ fn a_durable_store_survives_the_cpp_power_loss_recovery() {
             ..Default::default()
         };
         for session in 0..3 {
-            let mut db = Database::open_with(dir.join("db"), OpenMode::CreateOrOpen, cfg).unwrap();
+            let db = Database::open_with(dir.join("db"), OpenMode::CreateOrOpen, cfg).unwrap();
             let mut ws = db.start_write_session().unwrap();
             for commit in 0..12 {
                 let root = [0u32, 3, 900][commit % 3];

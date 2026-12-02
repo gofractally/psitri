@@ -9,6 +9,8 @@
 
 use crate::error::{Error, Result};
 use crate::mapping::{flock_exclusive, fsync_file, MemRegion};
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::Ordering::{Acquire, Release};
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -19,10 +21,14 @@ pub(crate) struct BlockAllocator {
     base: *mut u8,
     reserved: usize,
     block_size: usize,
-    file_size: usize,
+    /// Bytes of the file that are mapped. Grows while other threads read (they load
+    /// it to bound what they touch); shrinks only under `&mut self`.
+    file_size: AtomicUsize,
 }
 // SAFETY: the raw pointer is the start of a mapping this value owns; see MemRegion
-// for what governs access through it.
+// for what governs access through it. `grow` takes `&self` and must be serialized
+// by its caller (the allocator's provider mutex, the zone files' growth mutex):
+// it only maps pages behind the ones in use and then publishes the new size.
 unsafe impl Send for BlockAllocator {}
 unsafe impl Sync for BlockAllocator {}
 
@@ -78,13 +84,13 @@ impl BlockAllocator {
             }
             want = (want / 2 / block_size) * block_size;
         };
-        let mut this = BlockAllocator {
+        let this = BlockAllocator {
             file,
             path: path.to_path_buf(),
             base,
             reserved: want,
             block_size,
-            file_size: 0,
+            file_size: AtomicUsize::new(0),
         };
         if file_size > this.reserved {
             return Err(Error::corrupt(format!(
@@ -94,7 +100,7 @@ impl BlockAllocator {
         }
         if file_size != 0 {
             this.map_range(0, file_size)?;
-            this.file_size = file_size;
+            this.file_size.store(file_size, Release);
         }
         Ok(this)
     }
@@ -121,34 +127,42 @@ impl BlockAllocator {
     }
 
     pub(crate) fn num_blocks(&self) -> u32 {
-        (self.file_size / self.block_size) as u32
+        (self.file_size() / self.block_size) as u32
     }
     pub(crate) fn max_blocks(&self) -> u32 {
         (self.reserved / self.block_size) as u32
     }
     pub(crate) fn file_size(&self) -> usize {
-        self.file_size
+        self.file_size.load(Acquire)
     }
-    /// The mapped blocks. Stays valid (and its start unchanged) while the file grows.
+    /// The whole reservation as a region: its start never moves. Only
+    /// `[0, file_size())` of it is mapped to the file (the rest is `PROT_NONE`):
+    /// whoever reads through the region bounds what it touches by `file_size()`
+    /// (or by a count that is published after the file has grown: the control
+    /// blocks' `capacity`).
     pub(crate) fn region(&self) -> MemRegion {
-        // SAFETY: `[base, base + file_size)` is mapped read-write until the file is
-        // truncated or this value dropped; callers re-fetch the region after either.
-        unsafe { MemRegion::new(self.base, self.file_size) }
+        // SAFETY: `[base, base + reserved)` is this value's reservation until it is
+        // dropped; the part beyond the file faults instead of reading foreign memory.
+        unsafe { MemRegion::new(self.base, self.reserved) }
     }
 
     /// `reserve` + `resize`: grows the file to `blocks` blocks. The blocks are asked
     /// of the filesystem now (`reserve_blocks_on_growth`), so that "no space" is
     /// reported here and not at the first write to a page. Returns false when the
     /// filesystem has no room (and leaves the file as it was).
-    pub(crate) fn grow(&mut self, blocks: u32) -> Result<bool> {
+    ///
+    /// Takes `&self`: readers on other threads go on using the blocks there are.
+    /// Two calls must not run at once (the caller holds the mutex that serializes
+    /// growth of this file).
+    pub(crate) fn grow(&self, blocks: u32) -> Result<bool> {
         let new_size = blocks as usize * self.block_size;
-        if new_size <= self.file_size {
+        let old = self.file_size();
+        if new_size <= old {
             return Ok(true);
         }
         if new_size > self.reserved {
             return Ok(false);
         }
-        let old = self.file_size;
         if let Err(e) = self.extend_file(old, new_size) {
             let _ = self.file.set_len(old as u64);
             return if is_full_errno(&e) {
@@ -158,7 +172,7 @@ impl BlockAllocator {
             };
         }
         self.map_range(old, new_size - old)?;
-        self.file_size = new_size;
+        self.file_size.store(new_size, Release);
         Ok(true)
     }
 
@@ -213,7 +227,8 @@ impl BlockAllocator {
     /// to the reservation.
     pub(crate) fn truncate(&mut self, blocks: u32) -> Result<()> {
         let new_size = blocks as usize * self.block_size;
-        if new_size >= self.file_size {
+        let file_size = self.file_size();
+        if new_size >= file_size {
             return Ok(());
         }
         // SAFETY: MAP_FIXED over the tail of this value's own mapping; the caller
@@ -221,7 +236,7 @@ impl BlockAllocator {
         let p = unsafe {
             libc::mmap(
                 self.base.add(new_size) as *mut _,
-                self.file_size - new_size,
+                file_size - new_size,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
                 -1,
@@ -234,13 +249,13 @@ impl BlockAllocator {
         self.file
             .set_len(new_size as u64)
             .map_err(|e| Error::io(&self.path, e))?;
-        self.file_size = new_size;
+        self.file_size.store(new_size, Release);
         Ok(())
     }
 
     /// `mprotect` over `[offset, offset + len)` of the mapping.
     pub(crate) fn protect(&self, offset: usize, len: usize, writable: bool) -> Result<()> {
-        assert!(offset + len <= self.file_size);
+        assert!(offset + len <= self.file_size());
         let prot = if writable {
             libc::PROT_READ | libc::PROT_WRITE
         } else {
@@ -256,7 +271,7 @@ impl BlockAllocator {
     }
     /// `msync(MS_SYNC)` over `[offset, offset + len)`.
     pub(crate) fn msync(&self, offset: usize, len: usize) -> Result<()> {
-        assert!(offset + len <= self.file_size);
+        assert!(offset + len <= self.file_size());
         // SAFETY: msync inside this value's own mapping.
         if unsafe { libc::msync(self.base.add(offset) as *mut _, len, libc::MS_SYNC) } != 0 {
             return Err(Error::io(&self.path, std::io::Error::last_os_error()));
@@ -269,16 +284,18 @@ impl BlockAllocator {
     }
     /// `block_allocator::sync`: the whole mapping, then the file.
     pub(crate) fn sync(&self, full: bool) -> Result<()> {
-        if self.file_size != 0 {
-            self.msync(0, self.file_size)?;
+        let size = self.file_size();
+        if size != 0 {
+            self.msync(0, size)?;
         }
         self.fsync(full)
     }
     /// `MADV_RANDOM` over the mapping (advice; failure ignored).
     pub(crate) fn advise_random(&self) {
-        if self.file_size != 0 {
+        let size = self.file_size();
+        if size != 0 {
             // SAFETY: advice on this value's own mapping.
-            unsafe { libc::madvise(self.base as *mut _, self.file_size, libc::MADV_RANDOM) };
+            unsafe { libc::madvise(self.base as *mut _, size, libc::MADV_RANDOM) };
         }
     }
 }

@@ -45,19 +45,21 @@ use crate::key_val_node::{KeyValNode, MAX_KEY_LEN};
 use crate::large_value::{CHUNK_CAPACITY, MAX_VALUE_SIZE, MINIMUM_TAIL, SPLIT_THRESHOLD};
 use crate::leaf_page::LeafPage;
 use crate::leaf_page_mut::{self as lp, InsertOp, KeyResolver, UpdateOp, PAGE_BYTES};
-use crate::radix_engine::{open_router, Cursor, Database, Tree};
-use crate::radix_nodes::RouterOps;
+use crate::radix_engine::{open_router, Cursor, Database, Snapshot, Snapshots, Tree};
 use crate::radix_node::{range_of, RANGE_COUNT};
+use crate::radix_nodes::RouterOps;
 use crate::radix_nodes_mut::{self as rn, RouterImage, DIVIDER_PREFIX_CAP};
 use crate::radix_type_ids::{self, kind_of, RadixKind};
 use sal::allocator_session::FRESH_ALLOCATION_CAPACITY;
 use sal::{
     Allocator, AllocatorSession, DestroyContext, Error, Object, ObjectTypeOps, OpenMode,
-    PtrAddress, Result, RuntimeConfig, SyncType, NULL_PTR_ADDRESS,
+    PtrAddress, Reader, RecoveryContext, Result, RootWriter, RuntimeConfig, SyncType,
+    NULL_PTR_ADDRESS,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::path::Path;
+use std::sync::Arc;
 
 /// `radix_tree::write_path_budget`: what one write may allocate besides its
 /// value. A bound, not an estimate (see the C++ for the arithmetic).
@@ -149,9 +151,143 @@ impl ObjectTypeOps for LargeEngineOps {
             }
         }
     }
+
+    /// `leaf_page::compact_size`: a page is rebuilt without its dead bytes and
+    /// with room for exactly its entries. Every other kind is copied as it is
+    /// (the routers of the page model have fixed sizes; a `key_val_node` and a
+    /// `value_chunk` are written at their size).
+    ///
+    /// A page whose rebuild fails (its bytes are not what a writer leaves: the
+    /// page code stops by panicking, as the C++ aborts) is copied as it is: the
+    /// compactor moves bytes, it does not judge them.
+    fn compact_size(&self, obj: Object<'_>) -> u32 {
+        if obj.header_type() == radix_type_ids::LEAF_PAGE {
+            let bytes = obj.bytes();
+            if let Ok(Some(size)) = std::panic::catch_unwind(|| lp::compact_size(bytes)) {
+                return size;
+            }
+        }
+        obj.size() as u32
+    }
+    /// `leaf_page::compact_to`, else a copy.
+    fn compact_to(&self, obj: Object<'_>, dst: &mut [u8]) -> bool {
+        let src = obj.bytes();
+        if dst.len() == src.len() {
+            dst[16..].copy_from_slice(&src[16..]);
+            return true;
+        }
+        if obj.header_type() != radix_type_ids::LEAF_PAGE || dst.len() > src.len() {
+            return false;
+        }
+        let mut scratch = std::panic::AssertUnwindSafe(dst);
+        std::panic::catch_unwind(move || lp::compact_to(src, &mut scratch)).unwrap_or(false)
+    }
+
+    /// The recovery walk: every reference the object owns, once. A dense node
+    /// of the C++ whose ranges have share counters holds its term directly and
+    /// each range's branches once per counter (`recovery_walk_dense`): the
+    /// counter is tallied per node and the branches followed on first sight.
+    fn recovery_walk(&self, obj: Object<'_>, ctx: &mut RecoveryContext<'_>) -> Result<()> {
+        let bytes = obj.bytes();
+        let Some(kind) = kind_of(obj.header_type()) else {
+            return Err(corrupt(
+                "an object of a type the engine does not know is reachable",
+            ));
+        };
+        match kind {
+            RadixKind::Page => {
+                LeafPage::new(bytes)?;
+                lp::for_each_child(bytes, |c| ctx.retain(c));
+                Ok(())
+            }
+            RadixKind::KeyVal => {
+                let kv = KeyValNode::open(obj)?;
+                if kv.is_subtree() {
+                    if let Some(root) = kv.subtree_root().filter(|r| !r.is_null()) {
+                        ctx.retain(root);
+                    }
+                }
+                for i in 0..kv.continuation_count() {
+                    if let Some(entry) = kv.chunk(i) {
+                        let child = entry.child;
+                        if !child.is_null() {
+                            ctx.retain(child);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            RadixKind::ValueChunk => Ok(()),
+            _ => {
+                let image = rn::decode(kind, bytes)?;
+                match image.counters {
+                    Some(counters) => {
+                        if !image.term.is_null() {
+                            ctx.retain(image.term);
+                        }
+                        for (r, &counter) in counters.iter().enumerate() {
+                            if ctx.rr_retain(counter)? {
+                                rn::for_each_in_range(&image, r, |c| ctx.retain(c));
+                            }
+                        }
+                    }
+                    None => rn::for_each_child(&image, |c| ctx.retain(c)),
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 // ── the database, opened for writing ───────────────────────────────────────────
+
+/// `sal::recovery_mode`: what an open does about a store its last owner did not
+/// close.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RecoveryMode {
+    /// Decide from the store's `shutdown` record: nothing after a clean close;
+    /// after an unclean one [`RecoveryMode::PowerLoss`] when the machine stopped
+    /// and the store syncs its commits (`sync_mode` fsync or stronger), else
+    /// [`RecoveryMode::AppCrash`].
+    #[default]
+    None,
+    /// Leave the reference counts as they are: stale counts only over-count (a
+    /// leak, never a dangling reference). Nothing is walked.
+    DeferredCleanup,
+    /// The operating system was fine, the process died: the control blocks are
+    /// what the process left in the page cache. Reference counts are reset and
+    /// counted again from the roots; what no root reaches is freed.
+    AppCrash,
+    /// The machine stopped: only what a commit flushed is trusted. Sync headers
+    /// are validated, unflushed tails cut, roots taken from the newest commit
+    /// known, control blocks rebuilt from the segments.
+    PowerLoss,
+    /// Control blocks rebuilt from the segments, and every reachable object that
+    /// carries a checksum checked against it; a mismatch fails the open before
+    /// anything is freed.
+    FullVerify,
+}
+
+/// How a database is opened for writing, beyond its [`RuntimeConfig`].
+#[derive(Clone, Copy, Debug)]
+pub struct OpenOptions {
+    /// What to do about an unclean shutdown ([`RecoveryMode::None`]: decide from
+    /// the `shutdown` record).
+    pub recovery: RecoveryMode,
+    /// Whether the compactor thread runs. Without it the store only grows
+    /// (dead space is counted and left where it is), as it did before the
+    /// compactor was ported; a tool that wants to compact at a chosen moment
+    /// calls [`Database::compact_now`].
+    pub compactor: bool,
+}
+impl Default for OpenOptions {
+    fn default() -> Self {
+        OpenOptions {
+            recovery: RecoveryMode::None,
+            compactor: true,
+        }
+    }
+}
 
 impl Database {
     /// Opens the database in `dir` for writing (C++ `database::open` with
@@ -161,83 +297,165 @@ impl Database {
         Self::open_with(dir, mode, default_config())
     }
     /// As [`Database::open`], with a configuration (`sync_mode`,
-    /// `max_database_size`, `min_free_disk_space`).
-    ///
-    /// A store that its last read-write owner did not close is refused
-    /// ([`Error::NotCleanlyClosed`]): recovery is not ported; open it once with
-    /// the C++.
+    /// `max_database_size`, `min_free_disk_space`, the checksum switches).
     pub fn open_with(
         dir: impl AsRef<Path>,
         mode: OpenMode,
         cfg: RuntimeConfig,
     ) -> Result<Database> {
+        Self::open_with_options(dir, mode, cfg, OpenOptions::default())
+    }
+    /// As [`Database::open_with`], with the choice of recovery and of whether
+    /// the compactor runs.
+    ///
+    /// A store that its last read-write owner did not close is recovered before
+    /// it is used (C++ `recover_before_use`); [`Database::recovery_performed`]
+    /// says how.
+    pub fn open_with_options(
+        dir: impl AsRef<Path>,
+        mode: OpenMode,
+        cfg: RuntimeConfig,
+        options: OpenOptions,
+    ) -> Result<Database> {
         let dir = dir.as_ref();
         let sync = SyncType::from_raw(cfg.sync_mode)
             .ok_or_else(|| Error::InvalidArgument("unknown sync_mode".into()))?;
         // prior_shutdown: a store that does not exist yet has no history
-        if dir.join("roots").is_file()
-            && sal::shutdown_record::read(dir) != sal::shutdown_record::ShutdownState::Clean
-        {
-            return Err(Error::NotCleanlyClosed {
-                path: dir.to_path_buf(),
-            });
-        }
-        let alloc = Allocator::open_read_write(dir, cfg, mode, Box::new(LargeEngineOps))?;
+        let prior = if dir.join("roots").is_file() {
+            sal::shutdown_record::read_state(dir)
+        } else {
+            sal::shutdown_record::PriorShutdown::Clean
+        };
+        let mut alloc = Allocator::open_read_write(dir, cfg, mode, Box::new(LargeEngineOps))?;
+        let recovered = recover_before_use(&mut alloc, dir, sync, prior, options.recovery)?;
         // Durable before the first mutation: from here on, a stop without the
         // matching clean record is detected by the next open.
         sal::shutdown_record::mark_open(dir, sync)?;
-        Ok(Database::from_writer(alloc, sync))
+        let alloc = Arc::new(alloc);
+        let threads = if options.compactor {
+            Some(Allocator::start_background_threads(&alloc)?)
+        } else {
+            None
+        };
+        Ok(Database::from_writer(alloc, threads, sync, recovered))
+    }
+    /// The recovery this open ran ([`RecoveryMode::None`] when it ran none).
+    pub fn recovery_performed(&self) -> RecoveryMode {
+        self.recovered
     }
 
-    /// C++ `start_write_session`. One at a time: the session borrows the
-    /// database mutably.
-    pub fn start_write_session(&mut self) -> Result<WriteSession<'_>> {
+    /// C++ `start_write_session`. Any number of sessions may exist, one per
+    /// thread that writes; each root has one writer at a time
+    /// ([`WriteSession::start_transaction`]).
+    pub fn start_write_session(&self) -> Result<WriteSession<'_>> {
         let sync = self
             .writer_sync()
             .ok_or_else(|| Error::InvalidArgument("the database is open read-only".into()))?;
         Ok(WriteSession {
-            ses: AllocatorSession::new(self.allocator_mut())?,
+            ses: AllocatorSession::new(&self.alloc)?,
             sync,
-            snapshots: Vec::new(),
+            snapshots: Snapshots::default(),
+            scratch: None,
         })
     }
 
-    /// Closes the database: the allocator flushes and closes its files, then the
-    /// clean `shutdown` record is written (C++ `clean_close`). Dropping the
-    /// database does the same and cannot report an error.
+    /// Compacts, on the calling thread, every segment that holds at least
+    /// `min_freed` bytes of dead space (0: every segment no session is writing),
+    /// and makes the emptied segments reusable. The compactor thread does this
+    /// by itself by the configured thresholds; this is for tools and tests.
+    pub fn compact_now(&self, min_freed: u32) -> Result<sal::CompactStats> {
+        if self.writer_sync().is_none() {
+            return Err(Error::InvalidArgument(
+                "the database is not open for writing".into(),
+            ));
+        }
+        self.alloc.compact_now(min_freed)
+    }
+
+    /// Closes the database: the compactor is stopped, the allocator flushes and
+    /// closes its files, then the clean `shutdown` record is written (C++
+    /// `clean_close`). Dropping the database does the same and cannot report an
+    /// error.
     pub fn close(mut self) -> Result<()> {
         self.close_writer()
     }
 }
 
+/// C++ `recover_before_use`: decides from the `shutdown` record and the
+/// configuration which recovery to run, and runs it. Nothing else has touched
+/// the store yet (no session, no thread).
+fn recover_before_use(
+    alloc: &mut Allocator,
+    dir: &Path,
+    sync: SyncType,
+    prior: sal::shutdown_record::PriorShutdown,
+    requested: RecoveryMode,
+) -> Result<RecoveryMode> {
+    use sal::shutdown_record::PriorShutdown;
+    let durable = sync >= SyncType::Fsync;
+    let mut mode = requested;
+    if mode == RecoveryMode::None {
+        mode = match prior {
+            PriorShutdown::Clean => RecoveryMode::None,
+            PriorShutdown::SystemStopped if durable => RecoveryMode::PowerLoss,
+            _ => RecoveryMode::AppCrash,
+        };
+    }
+    let hooks = sal::RecoveryHooks {
+        rebuild_segment_metadata: true,
+        fail_on_unresolved: true,
+        truncate_unsynced_tails: durable,
+    };
+    if !matches!(mode, RecoveryMode::None | RecoveryMode::DeferredCleanup) {
+        // A recovery rewrites the control blocks. One that fails, or is
+        // interrupted, must not leave them half rebuilt behind a record that
+        // says "clean" (a full verification asked for on a store that was closed
+        // cleanly): the store is marked open before the recovery starts. (The
+        // C++ writes the record after the recovery.)
+        sal::shutdown_record::mark_open(dir, sync)?;
+    }
+    match mode {
+        RecoveryMode::None | RecoveryMode::DeferredCleanup => {}
+        RecoveryMode::AppCrash => {
+            if let Err(e) = alloc.reset_reference_counts(&hooks) {
+                // The control blocks do not describe the roots, so the page cache
+                // was not intact after all. Rebuild from what was flushed instead.
+                if requested != RecoveryMode::None || !matches!(e, Error::Recovery(_)) {
+                    return Err(e);
+                }
+                mode = RecoveryMode::PowerLoss;
+                alloc.recover_from_power_loss(&hooks)?;
+            }
+        }
+        RecoveryMode::PowerLoss => {
+            alloc.recover_from_power_loss(&hooks)?;
+        }
+        RecoveryMode::FullVerify => {
+            alloc.recover(&hooks)?;
+        }
+    }
+    Ok(mode)
+}
+
 // ── sessions, snapshots, transactions ──────────────────────────────────────────
 
-/// A root as it was when it was taken ([`WriteSession::get_root`]): the tree
-/// stays as it is while the writer goes on, because the snapshot holds a
-/// reference to its root. Give it back with [`WriteSession::release_snapshot`]
-/// (the session releases what is left when it ends).
-#[derive(Debug)]
-pub struct Snapshot {
-    slot: usize,
-    root: PtrAddress,
-}
-impl Snapshot {
-    /// The address of the snapshot's root node; null for an empty tree.
-    pub fn root_address(&self) -> PtrAddress {
-        self.root
-    }
-}
-
-/// C++ `write_session`: where transactions come from.
+/// C++ `write_session`: where transactions come from. One per writing thread
+/// (`Send`, not `Sync`).
+///
+/// What is read through the session (trees, cursors, keys and values) is
+/// borrowed from it: it is valid while the session's read lock is held, which
+/// the session gives back only in calls that take it mutably.
 pub struct WriteSession<'db> {
     ses: AllocatorSession<'db>,
     sync: SyncType,
     /// Roots the live snapshots hold a reference to.
-    snapshots: Vec<Option<PtrAddress>>,
+    snapshots: Snapshots,
+    /// The root [`WriteSession::tree`] last showed, held until the next call.
+    scratch: Option<PtrAddress>,
 }
 
 impl<'db> WriteSession<'db> {
-    /// The store, for reading.
+    /// The store (limits, statistics).
     pub fn allocator(&self) -> &Allocator {
         self.ses.allocator()
     }
@@ -247,13 +465,16 @@ impl<'db> WriteSession<'db> {
     }
 
     /// C++ `start_transaction(root)`: a transaction on root `index`, working on
-    /// the tree as committed.
+    /// the tree as committed. A root has one transaction at a time: a second
+    /// one, from this session or another, is refused (the C++ waits).
     pub fn start_transaction(&mut self, index: u32) -> Result<Transaction<'_, 'db>> {
-        let root = self.ses.get_root(index)?;
+        self.ses.refresh_read_lock();
+        let (root, writer) = self.ses.start_transaction(index)?;
         Ok(Transaction {
             ws: self,
             index,
             root,
+            writer: Some(writer),
             failed_inside: false,
             done: false,
         })
@@ -263,44 +484,35 @@ impl<'db> WriteSession<'db> {
     /// the same whatever is written and committed afterwards.
     pub fn get_root(&mut self, index: u32) -> Result<Snapshot> {
         let root = self.ses.get_root(index)?;
-        Ok(self.register(root))
-    }
-    fn register(&mut self, root: PtrAddress) -> Snapshot {
-        let slot = match self.snapshots.iter().position(Option::is_none) {
-            Some(slot) => slot,
-            None => {
-                self.snapshots.push(None);
-                self.snapshots.len() - 1
-            }
-        };
-        self.snapshots[slot] = Some(root);
-        Snapshot { slot, root }
+        Ok(self.snapshots.register(root))
     }
     /// The tree of a snapshot, for reading (borrowed from the session: readers
     /// end before the next write begins).
-    pub fn snapshot_tree(&self, snapshot: &Snapshot) -> Tree<'_> {
-        Tree::new(self.ses.allocator(), snapshot.root)
-    }
-    /// Gives a snapshot back. When it held the last reference to its tree, the
-    /// tree's objects that nothing else reaches are destroyed.
-    pub fn release_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
-        if self.snapshots.get(snapshot.slot).copied().flatten() != Some(snapshot.root) {
+    pub fn snapshot_tree(&self, snapshot: &Snapshot) -> Result<Tree<'_>> {
+        if !self.snapshots.holds(snapshot) {
             return Err(Error::InvalidArgument(
                 "the snapshot is not one of this session's".into(),
             ));
         }
-        self.snapshots[snapshot.slot] = None;
-        if !snapshot.root.is_null() {
-            self.ses.release(snapshot.root)?;
-        }
-        Ok(())
+        Ok(Tree::new(self.ses.reader(), snapshot.root_address()))
     }
-    /// The committed tree of root `index`, for reading.
-    pub fn tree(&self, index: u32) -> Result<Tree<'_>> {
-        Ok(Tree::new(
-            self.ses.allocator(),
-            self.ses.allocator().get_root(index)?,
-        ))
+    /// Gives a snapshot back. When it held the last reference to its tree, the
+    /// tree's objects that nothing else reaches are destroyed.
+    pub fn release_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+        self.ses.refresh_read_lock();
+        self.snapshots.release(&mut self.ses, snapshot)
+    }
+    /// The committed tree of root `index`, for reading. It is held (like a
+    /// snapshot) until the next call of this function or the end of the session.
+    pub fn tree(&mut self, index: u32) -> Result<Tree<'_>> {
+        if let Some(old) = self.scratch.take() {
+            if !old.is_null() {
+                self.ses.release(old)?;
+            }
+        }
+        let root = self.ses.get_root(index)?;
+        self.scratch = Some(root);
+        Ok(Tree::new(self.ses.reader(), root))
     }
     /// Control blocks in use (`get_total_allocated_objects`).
     pub fn total_allocated_objects(&self) -> u64 {
@@ -314,18 +526,11 @@ impl<'db> WriteSession<'db> {
         self.ses.finish_in_place()
     }
     fn release_all_snapshots(&mut self) -> Result<()> {
-        let mut first = Ok(());
-        for slot in 0..self.snapshots.len() {
-            if let Some(root) = self.snapshots[slot].take() {
-                if !root.is_null() {
-                    let r = self.ses.release(root);
-                    if first.is_ok() {
-                        first = r;
-                    }
-                }
-            }
-        }
-        first
+        let scratch = match self.scratch.take() {
+            Some(root) if !root.is_null() => self.ses.release(root),
+            _ => Ok(()),
+        };
+        scratch.and(self.snapshots.release_all(&mut self.ses))
     }
 }
 impl Drop for WriteSession<'_> {
@@ -343,6 +548,8 @@ pub struct Transaction<'s, 'db> {
     index: u32,
     /// The working root: this transaction owns one reference to it.
     root: PtrAddress,
+    /// The root's write mutex (`_write_mutex`), until commit or abort.
+    writer: Option<RootWriter<'db>>,
     failed_inside: bool,
     done: bool,
 }
@@ -354,7 +561,7 @@ impl<'s, 'db> Transaction<'s, 'db> {
     }
     /// The working tree, for reading (borrowed: readers end before the next write).
     pub fn tree(&self) -> Tree<'_> {
-        Tree::new(self.ws.ses.allocator(), self.root)
+        Tree::new(self.ws.ses.reader(), self.root)
     }
     /// A cursor over the working tree.
     pub fn cursor(&self) -> Cursor<'_> {
@@ -374,7 +581,7 @@ impl<'s, 'db> Transaction<'s, 'db> {
         if !self.root.is_null() {
             self.ws.ses.retain(self.root)?;
         }
-        Ok(self.ws.register(self.root))
+        Ok(self.ws.snapshots.register(self.root))
     }
 
     /// Runs `op` on the working root under the root-transition discipline
@@ -392,6 +599,9 @@ impl<'s, 'db> Transaction<'s, 'db> {
             ));
         }
         let pre = self.root;
+        // Nothing read before this call is still borrowed (`&mut self`): move
+        // the read lock up, so that what the compactor emptied can be reused.
+        self.ws.ses.refresh_read_lock();
         let mut w = Writer {
             ses: &mut self.ws.ses,
             descending: false,
@@ -486,7 +696,7 @@ impl<'s, 'db> Transaction<'s, 'db> {
             let mut cur = pre;
             let result = loop {
                 let victim = {
-                    let mut c = Tree::new(w.ses.allocator(), cur).cursor();
+                    let mut c = Tree::new(w.ses.reader(), cur).cursor();
                     let found = if lower.is_empty() {
                         c.seek_begin()
                     } else {
@@ -540,22 +750,34 @@ impl<'s, 'db> Transaction<'s, 'db> {
     /// C++ `commit()`: publishes the working tree as the root. What the session
     /// wrote is synced as the database's `sync_mode` says, then the root record is
     /// exchanged.
-    pub fn commit(mut self) -> Result<()> {
+    pub fn commit(self) -> Result<()> {
+        self.commit_versioned().map(|_| ())
+    }
+    /// [`Transaction::commit`], returning the number of the commit: what
+    /// [`crate::ReadSession::snapshot_versioned`] reports for a snapshot of the
+    /// root this commit published.
+    pub fn commit_versioned(mut self) -> Result<u64> {
         if self.failed_inside {
             return Err(Error::InvalidArgument(
                 "a write of this transaction failed after it had begun; it can only be aborted"
                     .into(),
             ));
         }
+        let Some(writer) = self.writer.take() else {
+            return Err(Error::InvalidArgument("the transaction has ended".into()));
+        };
         self.done = true;
-        let old = self
+        let (old, version) = self
             .ws
             .ses
-            .transaction_commit(self.index, self.root, self.ws.sync)?;
-        if !old.is_null() {
-            self.ws.ses.release(old)?;
-        }
-        Ok(())
+            .transaction_commit(writer, self.root, self.ws.sync)?;
+        let released = if old.is_null() {
+            Ok(())
+        } else {
+            self.ws.ses.release(old)
+        };
+        self.ws.ses.release_read_lock();
+        released.map(|()| version)
     }
     /// C++ `abort()`: gives the working tree up; the root is as it was.
     pub fn abort(mut self) -> Result<()> {
@@ -566,10 +788,14 @@ impl<'s, 'db> Transaction<'s, 'db> {
             return Ok(());
         }
         self.done = true;
-        if !self.root.is_null() {
-            self.ws.ses.release(self.root)?;
-        }
-        Ok(())
+        let released = if self.root.is_null() {
+            Ok(())
+        } else {
+            self.ws.ses.release(self.root)
+        };
+        self.writer = None; // transaction_abort: the root's write mutex
+        self.ws.ses.release_read_lock();
+        released
     }
 }
 impl Drop for Transaction<'_, '_> {
@@ -604,11 +830,11 @@ impl SubtreeWriter<'_, '_, '_> {
 /// The full key of a `key_val_node`, for page compares (C++ `kvres`). A node that
 /// cannot be read makes the compare see an empty key and is reported afterwards.
 struct KvRes<'a> {
-    alloc: &'a Allocator,
+    alloc: Reader<'a>,
     failed: Cell<bool>,
 }
 impl<'a> KvRes<'a> {
-    fn new(alloc: &'a Allocator) -> Self {
+    fn new(alloc: Reader<'a>) -> Self {
         KvRes {
             alloc,
             failed: Cell::new(false),
@@ -634,7 +860,7 @@ impl KeyResolver for KvRes<'_> {
     }
 }
 
-fn page_bytes(alloc: &Allocator, addr: PtrAddress) -> Result<&[u8]> {
+fn page_bytes<'r>(alloc: Reader<'r>, addr: PtrAddress) -> Result<&'r [u8]> {
     let obj = alloc.resolve(addr)?;
     if obj.header_type() != radix_type_ids::LEAF_PAGE {
         return Err(corrupt("a page was expected where another object is"));
@@ -650,7 +876,7 @@ fn page_bytes(alloc: &Allocator, addr: PtrAddress) -> Result<&[u8]> {
     }
     Ok(obj.bytes())
 }
-fn router_image(alloc: &Allocator, addr: PtrAddress) -> Result<RouterImage> {
+fn router_image(alloc: Reader<'_>, addr: PtrAddress) -> Result<RouterImage> {
     let obj = alloc.resolve(addr)?;
     let kind = kind_of(obj.header_type())
         .ok_or_else(|| corrupt("an object in the tree is not a node the engine can route"))?;
@@ -658,7 +884,7 @@ fn router_image(alloc: &Allocator, addr: PtrAddress) -> Result<RouterImage> {
 }
 
 /// `rr_count`, for a caller that holds the allocator borrowed from the session.
-fn alloc_rr_count(_: &Allocator, ses: &AllocatorSession<'_>, counter: PtrAddress) -> Result<u8> {
+fn alloc_rr_count(_: Reader<'_>, ses: &AllocatorSession<'_>, counter: PtrAddress) -> Result<u8> {
     ses.rr_count(counter)
 }
 
@@ -691,19 +917,39 @@ impl<'a, 'db> Writer<'a, 'db> {
         Ok(self.ses.resolve(addr)?.header_type() == radix_type_ids::LEAF_PAGE)
     }
     fn alloc_router(&mut self, image: &RouterImage, hint: &[PtrAddress]) -> Result<PtrAddress> {
-        self.ses.alloc(
+        let addr = self.ses.alloc(
             image.tier.header_type(),
             image.tier.alloc_size(),
             hint,
             |bytes, _| rn::encode(image, bytes),
-        )
+        )?;
+        self.stamp(addr, image)?;
+        Ok(addr)
+    }
+    /// `stamp<N>(a)`: the node's dispatch shape goes into the control block's
+    /// user bits (`radix_base::stamp_shape`: how the branch bytes are divided
+    /// across cachelines, so that a reader can route without the header line;
+    /// a node with a prefix is `r1`, "read the header"). The C++ page model's
+    /// lookup does not read the hint; its byte-radix lookup does.
+    fn stamp(&mut self, addr: PtrAddress, image: &RouterImage) -> Result<()> {
+        let shape = if !image.prefix.is_empty() {
+            0 // dispatch_shape::r1
+        } else {
+            match image.tier {
+                rn::Tier::Setlist | rn::Tier::C1(_) => 0,
+                rn::Tier::R2 => 1,
+                rn::Tier::R4 => 2,
+                rn::Tier::Full => 3,
+            }
+        };
+        self.ses.set_cb_type(addr, shape)
     }
     /// A new page built by `build`. The page is an empty page before `build`
     /// runs, so that one `build` gives up on (an error, or a compare that could
     /// not read an external key) is still a page, and is released.
     fn alloc_page(
         &mut self,
-        build: impl FnOnce(&mut [u8], &Allocator) -> Result<()>,
+        build: impl FnOnce(&mut [u8], Reader<'_>) -> Result<()>,
     ) -> Result<PtrAddress> {
         let mut built = Ok(());
         let page = self
@@ -871,7 +1117,7 @@ impl<'a, 'db> Writer<'a, 'db> {
     fn retain_page_children(&mut self, page: PtrAddress, skip: Option<usize>) -> Result<()> {
         let mut children = Vec::new();
         {
-            let p = page_bytes(self.ses.allocator(), page)?;
+            let p = page_bytes(self.ses.reader(), page)?;
             for i in 0..lp::num_keys(p) {
                 if Some(i) == skip {
                     continue;
@@ -918,7 +1164,7 @@ impl<'a, 'db> Writer<'a, 'db> {
         };
         let (idx, nkeys, outside_prefix, needs_record, value_only);
         {
-            let alloc = self.ses.allocator();
+            let alloc = self.ses.reader();
             let p = page_bytes(alloc, page)?;
             let res = KvRes::new(alloc);
             let cp = lp::common_prefix(p);
@@ -1017,7 +1263,7 @@ impl<'a, 'db> Writer<'a, 'db> {
                     ext: ins.ext,
                 };
                 let (how, old_child) = {
-                    let p = page_bytes(self.ses.allocator(), page)?;
+                    let p = page_bytes(self.ses.reader(), page)?;
                     let old = lp::record(p, i);
                     let old_child = if external_value(old.value_type) {
                         lp::decode_extern(p, &old)
@@ -1068,7 +1314,7 @@ impl<'a, 'db> Writer<'a, 'db> {
             }
             None => {
                 let how = {
-                    let p = page_bytes(self.ses.allocator(), page)?;
+                    let p = page_bytes(self.ses.reader(), page)?;
                     if lp::can_apply_insert(p, ins, false) {
                         How::InPlace
                     } else if lp::rebuilt_fits_insert(p, ins) {
@@ -1129,7 +1375,7 @@ impl<'a, 'db> Writer<'a, 'db> {
         force_empty: bool,
     ) -> Result<PageRemove> {
         let (idx, old_child, emptied) = {
-            let alloc = self.ses.allocator();
+            let alloc = self.ses.reader();
             let p = page_bytes(alloc, page)?;
             let res = KvRes::new(alloc);
             let idx = lp::find(p, key, &res);
@@ -1228,6 +1474,7 @@ impl<'a, 'db> Writer<'a, 'db> {
             && self.ses.ref_count(addr) == 1;
         if in_place {
             self.ses.modify(addr, |bytes, _| rn::encode(new, bytes))?;
+            self.stamp(addr, new)?; // (the prefix may have changed)
             if !keep_removed {
                 for c in removed {
                     self.ses.release(c)?;
@@ -1319,7 +1566,7 @@ impl<'a, 'db> Writer<'a, 'db> {
         // the slot the path leaves this router by, the child there, and whether a
         // share counter of the C++ covers the slot's range (and is above 1)
         let (kind, slot, child, countered, range_shared) = {
-            let alloc = self.ses.allocator();
+            let alloc = self.ses.reader();
             let (kind, r) = open_router(alloc, addr)?.ok_or_else(|| {
                 corrupt("an object in the tree is not a node the engine can route")
             })?;
@@ -1340,9 +1587,7 @@ impl<'a, 'db> Writer<'a, 'db> {
                 // the divider's page is this node's term
                 let term = r.term();
                 if !term.is_pointer() {
-                    return Err(corrupt(
-                        "a divider's path ends at a router without a term",
-                    ));
+                    return Err(corrupt("a divider's path ends at a router without a term"));
                 }
                 (kind, None, term.as_pointer(), counters.is_some(), false)
             } else {
@@ -1391,7 +1636,7 @@ impl<'a, 'db> Writer<'a, 'db> {
                     }
                 })
         } else {
-            router_image(self.ses.allocator(), addr)
+            router_image(self.ses.reader(), addr)
                 .and_then(|image| self.router_repoint(addr, true, &image, slot, new_child))
         };
         if repointed.is_err() {
@@ -1436,7 +1681,7 @@ impl<'a, 'db> Writer<'a, 'db> {
         page: PtrAddress,
     ) -> Result<PtrAddress> {
         let shared = parent_shared || self.ses.ref_count(addr) > 1;
-        let old = router_image(self.ses.allocator(), addr)?;
+        let old = router_image(self.ses.reader(), addr)?;
         let pfx = old.prefix.clone();
         let maxp = pfx.len().min(d.len() - depth);
         let p = d[depth..depth + maxp]
@@ -1471,7 +1716,7 @@ impl<'a, 'db> Writer<'a, 'db> {
             // shares [path][b] with it and leaves it further on: a router np for
             // the bytes both share, P under the byte where its divider goes on
             // (or as np's term if it ends there), the new page likewise.
-            let pdv = lp::divider(page_bytes(self.ses.allocator(), child)?).to_vec();
+            let pdv = lp::divider(page_bytes(self.ses.reader(), child)?).to_vec();
             let ptail = pdv.get(depth + 1..).unwrap_or(&[]);
             let ntail = &d[depth + 1..];
             let cpl = ptail.iter().zip(ntail).take_while(|(a, b)| a == b).count();
@@ -1621,7 +1866,7 @@ impl<'a, 'db> Writer<'a, 'db> {
         parent_shared: bool,
     ) -> Result<(PtrAddress, bool)> {
         let shared = parent_shared || self.ses.ref_count(addr) > 1;
-        let old = router_image(self.ses.allocator(), addr)?;
+        let old = router_image(self.ses.reader(), addr)?;
         if d.len() < depth + old.prefix.len() {
             return Err(corrupt(
                 "a divider's path does not match its router's prefix",
@@ -1670,7 +1915,7 @@ impl<'a, 'db> Writer<'a, 'db> {
     /// (`route_to_page`'s captured divider): node prefixes and branch bytes, as
     /// far as the routers spell them.
     fn route_path(&self, root: PtrAddress, key: &[u8]) -> Result<Vec<u8>> {
-        crate::radix_engine::route_divider(self.ses.allocator(), root, key)
+        crate::radix_engine::route_divider(self.ses.reader(), root, key)
     }
 
     /// `page_split_and_attach`: the page `p` (reached by path `d` under `cur`)
@@ -1684,7 +1929,7 @@ impl<'a, 'db> Writer<'a, 'db> {
     ) -> Result<PtrAddress> {
         // where to cut, each half known to fit before either is built
         let (index, nkeys, left_cp, left_w, right_cp, right_w, divider, own_divider) = {
-            let alloc = self.ses.allocator();
+            let alloc = self.ses.reader();
             let pg = page_bytes(alloc, p)?;
             let n = lp::num_keys(pg);
             if n < 2 {
@@ -1780,7 +2025,7 @@ impl<'a, 'db> Writer<'a, 'db> {
             Below,
         }
         let (side, sp_divider, own_divider) = {
-            let alloc = self.ses.allocator();
+            let alloc = self.ses.reader();
             let pg = page_bytes(alloc, p)?;
             let own = lp::divider(pg).to_vec();
             if lp::num_keys(pg) == 0 {
@@ -1994,7 +2239,7 @@ impl<'a, 'db> Writer<'a, 'db> {
         if cur.is_null() || self.is_page(cur)? {
             return Ok(cur);
         }
-        let image = router_image(self.ses.allocator(), cur)?;
+        let image = router_image(self.ses.reader(), cur)?;
         if image.term.is_null() || !image.branches.is_empty() {
             return Ok(cur);
         }
@@ -2003,7 +2248,7 @@ impl<'a, 'db> Writer<'a, 'db> {
         if cur != borrowed {
             self.ses.release(cur)?;
         }
-        if lp::num_keys(page_bytes(self.ses.allocator(), page)?) == 0 {
+        if lp::num_keys(page_bytes(self.ses.reader(), page)?) == 0 {
             self.ses.release(page)?;
             return Ok(NULL_PTR_ADDRESS);
         }

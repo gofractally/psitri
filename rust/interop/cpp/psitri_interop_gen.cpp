@@ -30,6 +30,12 @@
 //                                               <dir>/expected.txt, close, rewrite the file
 //   psitri_interop_gen --bench-write <dir> <n>  time n inserts and n reads in a new store
 //   psitri_interop_gen --fresh-header           the non-zero bytes of a new `header` file
+//   psitri_interop_gen --crash-writer <dir> <seed> <fsync|msync|none> <commits>
+//                                               the crash workload, until killed: each commit
+//                                               acknowledged in <dir>/acked.log (fsynced)
+//   psitri_interop_gen --recover <db> <expected> <auto|app_crash|power_loss|full_verify>
+//                                <fsync|none>   open read-write with that recovery, check the
+//                                               content, close cleanly
 //
 // After writing, the database is closed, reopened read-only with the C++ reader and
 // every root is scanned and compared with the model the expected file was written
@@ -48,6 +54,9 @@
 //
 // Build: see rust/interop/cpp/build.sh.
 #include <psitri/api.hpp>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -1153,6 +1162,149 @@ namespace
       return 0;
    }
 
+   // ── crash and recovery (rust/sal_art_ref/tests/crash.rs) ──────────────────────
+   //
+   // The crash workload is one deterministic stream of transactions on root 0, a function
+   // of the seed alone, written the same way in the Rust test (`CrashWorkload`): the test
+   // replays it to know what the store must hold after any number of commits.
+   //
+   //   per transaction:  n = 1 + below(30) operations, then abort if below(10) == 0
+   //   per operation:    kind = below(100)
+   //                     kind < 72: upsert(key, bytes(below(big) == 0 ? 2000 + below(4000)
+   //                                                                  : below(100)))
+   //                                with big = 4 for an even seed (megabytes a second:
+   //                                segments fill, the compactor works), else 50
+   //                     else:      remove(key)
+   //   key:              below(8) < 7 ? be32(below(20000))
+   //                                  : 'L' x (150 + below(200)) + be32(below(300))
+   struct crash_workload
+   {
+      rng      r;
+      uint64_t big;
+      explicit crash_workload(uint64_t seed) : r(seed), big(seed % 2 == 0 ? 4 : 50) {}
+      static std::string be32(uint32_t v)
+      {
+         std::string k(4, '\0');
+         for (int i = 0; i < 4; ++i)
+            k[i] = char(v >> (8 * (3 - i)));
+         return k;
+      }
+      std::string key()
+      {
+         if (r.below(8) < 7)
+            return be32(uint32_t(r.below(20000)));
+         std::string k(150 + r.below(200), 'L');
+         return k + be32(uint32_t(r.below(300)));
+      }
+      // One transaction: its operations are applied through `put` and `del`. Returns
+      // whether it commits.
+      template <typename Put, typename Del>
+      bool transaction(Put&& put, Del&& del)
+      {
+         const uint64_t n = 1 + r.below(30);
+         for (uint64_t i = 0; i < n; ++i)
+         {
+            if (r.below(100) < 72)
+            {
+               std::string       k    = key();
+               const uint64_t    vlen = r.below(big) == 0 ? 2000 + r.below(4000) : r.below(100);
+               const std::string v    = r.bytes(vlen);
+               put(k, v);
+            }
+            else
+               del(key());
+         }
+         return r.below(10) != 0;
+      }
+   };
+
+   // `--crash-writer <dir> <seed> <sync> <commits>`: creates <dir>/db and runs the crash
+   // workload until it is killed (or <commits> commits were made: it then closes
+   // cleanly). After each commit returns, its number is appended to <dir>/acked.log and
+   // the log is fsynced: a number in the log is a commit the writer was told is done.
+   int crash_writer(const fs::path& dir, uint64_t seed, const std::string& sync, uint64_t commits)
+   {
+      fs::create_directories(dir);
+      engine::config cfg;
+      cfg.sync_mode = sync == "fsync"  ? sal::sync_type::fsync
+                      : sync == "msync" ? sal::sync_type::msync_sync
+                                        : sal::sync_type::none;
+      const int log = ::open((dir / "acked.log").c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+      if (log < 0)
+         throw std::runtime_error("cannot open acked.log");
+      auto           db = database::open(dir / "db", psitri::open_mode::create_or_open, cfg);
+      auto           ws = db->start_write_session();
+      crash_workload w(seed);
+      // a store that is being continued: the stream is replayed up to its last commit
+      // (not needed by the tests, which start from nothing)
+      uint64_t done = 0;
+      while (done < commits)
+      {
+         auto tx = ws->start_transaction(0);
+         const bool commit = w.transaction(
+             [&](const std::string& k, const std::string& v) { tx.upsert(k, v); },
+             [&](const std::string& k) { (void)tx.remove(k); });
+         if (!commit)
+         {
+            tx.abort();
+            continue;
+         }
+         tx.commit();
+         ++done;
+         char       line[32];
+         const int  n = std::snprintf(line, sizeof(line), "%llu\n", (unsigned long long)done);
+         if (::write(log, line, size_t(n)) != n || ::fsync(log) != 0)
+            throw std::runtime_error("cannot write acked.log");
+      }
+      ::close(log);
+      ws.reset();
+      db.reset();
+      return 0;
+   }
+
+   // `--recover <db> <expected file> <mode>`: opens a store read-write, running the
+   // recovery <mode> names ("auto": what the shutdown record and the configuration say;
+   // "app_crash", "power_loss", "full_verify"), checks every root against the expected
+   // file, and closes cleanly. Prints "recovered <mode> objects <allocated>". <sync>
+   // is the store's sync mode ("fsync" makes a power-loss recovery keep only what a
+   // commit flushed).
+   int recover_foreign(const fs::path& dir, const fs::path& expected_file,
+                       const std::string& mode, const std::string& sync)
+   {
+      const loaded   l = read_expected(expected_file);
+      engine::config cfg;
+      cfg.sync_mode = sync == "fsync" ? sal::sync_type::fsync : sal::sync_type::none;
+      const auto requested = mode == "app_crash"     ? sal::recovery_mode::app_crash
+                             : mode == "power_loss"  ? sal::recovery_mode::power_loss
+                             : mode == "full_verify" ? sal::recovery_mode::full_verify
+                                                     : sal::recovery_mode::none;
+      const bool was_clean = database::closed_cleanly(dir);
+      uint64_t   objects   = 0;
+      const char* ran      = "none";
+      {
+         auto db = database::open(dir, psitri::open_mode::open_existing, cfg, requested);
+         switch (db->recovery_performed())
+         {
+            case sal::recovery_mode::none:             ran = "none"; break;
+            case sal::recovery_mode::deferred_cleanup: ran = "deferred_cleanup"; break;
+            case sal::recovery_mode::app_crash:        ran = "app_crash"; break;
+            case sal::recovery_mode::power_loss:       ran = "power_loss"; break;
+            case sal::recovery_mode::full_verify:      ran = "full_verify"; break;
+         }
+         {
+            auto rs = db->start_read_session();
+            check_store(rs, l, std::string("after recovery (") + ran + ")");
+         }
+         db->wait_for_compactor();
+         objects = db->underlying_allocator().total_allocated_objects();
+      }
+      std::printf("recovered %s objects %llu was_clean %d\n", ran, (unsigned long long)objects,
+                  int(was_clean));
+      if (!database::closed_cleanly(dir))
+         throw std::runtime_error("the store was not closed cleanly after recovery");
+      return 0;
+   }
+
    // What `new (zeroed memory) allocator_state()` leaves that is not zero: the initial
    // content of a `header` file, as runs of "<offset> <hex bytes>". The Rust allocator
    // builds the same bytes when it creates a store (rust/sal/src/mapped_memory).
@@ -1243,6 +1395,10 @@ int main(int argc, char** argv)
          return continue_store(argv[2], std::stoull(argv[3]));
       if (argc == 4 && std::string(argv[1]) == "--bench-write")
          return bench_write(argv[2], std::stoull(argv[3]));
+      if (argc == 6 && std::string(argv[1]) == "--crash-writer")
+         return crash_writer(argv[2], std::stoull(argv[3]), argv[4], std::stoull(argv[5]));
+      if (argc == 6 && std::string(argv[1]) == "--recover")
+         return recover_foreign(argv[2], argv[3], argv[4], argv[5]);
       if (argc != 4)
       {
          std::fprintf(stderr,

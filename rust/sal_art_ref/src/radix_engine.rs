@@ -21,11 +21,18 @@
 //!
 //! # What a reader relies on
 //!
-//! The store is closed and nothing writes it (see `sal`'s crate documentation), so
-//! every object a root reaches stays where it is: values and keys are borrowed
-//! from the mapping for as long as the [`Database`]. No reference count is taken
-//! and no reader lock is held; both are needed only beside a writer (step 4 of the
-//! plan).
+//! Everything here reads through a [`sal::Reader`], and what it hands out
+//! (pages, keys, values) is borrowed for the reader's lifetime:
+//!
+//! * In a store opened read-only nothing writes (see `sal`'s crate
+//!   documentation): the reader lives as long as the [`Database`], no reference
+//!   count is taken and no read lock is held.
+//! * In a store opened for writing the reader comes from a session
+//!   ([`ReadSession`], [`crate::WriteSession`]), which holds its read lock for as
+//!   long as anything read through it is borrowed, and which reads only trees it
+//!   holds a reference to (a snapshot, or a transaction's working tree). Keys
+//!   and values are not copied (except a value stored in several allocations):
+//!   **the caller holds the lock by holding the borrow.**
 
 use crate::inline_value::{
     split_typed, Record, VT_BYTES, VT_EXTERN, VT_EXTERN_VAL, VT_SUBTREE, VT_TYPED,
@@ -37,11 +44,12 @@ use crate::radix_nodes::{BitsetC1, BitsetR2, BitsetR4, FullRadix, Router, Router
 use crate::radix_type_ids::{self, kind_of, RadixKind, RADIX_KIND_COUNT};
 use crate::smart_address::SmartAddress;
 use crate::with_router;
-use sal::{Allocator, Error, PtrAddress, Result, NULL_PTR_ADDRESS};
+use sal::{Allocator, AllocatorSession, Error, PtrAddress, Reader, Result, NULL_PTR_ADDRESS};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 /// A bound on the routers between a root and a page. Every router on the path of
 /// a divider consumes at least one of its bytes and a divider is at most one byte
@@ -64,7 +72,7 @@ enum Node<'a> {
 /// Resolves `addr` and classifies the object by its SAL header type (the C++
 /// `dispatch_hdr`).
 #[inline(always)]
-fn open_node<'a>(alloc: &'a Allocator, addr: PtrAddress) -> Result<Node<'a>> {
+fn open_node<'a>(alloc: Reader<'a>, addr: PtrAddress) -> Result<Node<'a>> {
     let obj = alloc.resolve(addr)?;
     let bytes = obj.bytes();
     let router = match kind_of(obj.header_type()) {
@@ -101,7 +109,7 @@ fn open_node<'a>(alloc: &'a Allocator, addr: PtrAddress) -> Result<Node<'a>> {
 /// that walk the radix themselves (the reader's own walks are [`Tree::stats`] and
 /// the cursor).
 pub fn open_router<'a>(
-    alloc: &'a Allocator,
+    alloc: Reader<'a>,
     addr: PtrAddress,
 ) -> Result<Option<(RadixKind, Router<'a>)>> {
     let kind = kind_of(alloc.resolve(addr)?.header_type());
@@ -126,7 +134,7 @@ fn child(sa: SmartAddress) -> Result<PtrAddress> {
 }
 
 /// The page a `term_value` leads to.
-fn page_at<'a>(alloc: &'a Allocator, sa: SmartAddress) -> Result<LeafPage<'a>> {
+fn page_at<'a>(alloc: Reader<'a>, sa: SmartAddress) -> Result<LeafPage<'a>> {
     match open_node(alloc, child(sa)?)? {
         Node::Page(pg) => Ok(pg),
         Node::Router(_) => Err(corrupt("a router's term value does not lead to a page")),
@@ -134,7 +142,7 @@ fn page_at<'a>(alloc: &'a Allocator, sa: SmartAddress) -> Result<LeafPage<'a>> {
 }
 
 /// C++ `max_page`: the last page under `addr`.
-fn max_page<'a>(alloc: &'a Allocator, mut addr: PtrAddress) -> Result<LeafPage<'a>> {
+fn max_page<'a>(alloc: Reader<'a>, mut addr: PtrAddress) -> Result<LeafPage<'a>> {
     for _ in 0..MAX_DEPTH {
         match open_node(alloc, addr)? {
             Node::Page(pg) => return Ok(pg),
@@ -234,7 +242,7 @@ fn route_step<'a, R: RouterOps<'a>>(r: &R, key: &[u8], depth: usize) -> Step {
 /// page under the nearest lesser branch of the deepest node on the exact path
 /// that has one; it is remembered as (node, position) and resolved only if needed.
 #[inline]
-fn route_to_page<'a>(alloc: &'a Allocator, root: PtrAddress, key: &[u8]) -> Result<LeafPage<'a>> {
+fn route_to_page<'a>(alloc: Reader<'a>, root: PtrAddress, key: &[u8]) -> Result<LeafPage<'a>> {
     let mut addr = root;
     let mut depth = 0usize;
     let mut fallback: Option<(Router<'a>, i32)> = None;
@@ -279,8 +287,8 @@ fn route_to_page<'a>(alloc: &'a Allocator, root: PtrAddress, key: &[u8]) -> Resu
 /// owns `key` under the router `root`, as the routers spell it (node prefixes and
 /// branch bytes; what a directly attached page carries beyond its branch byte is
 /// not part of it). The currency of the mutating descents.
-pub(crate) fn route_divider(alloc: &Allocator, root: PtrAddress, key: &[u8]) -> Result<Vec<u8>> {
-    fn max_path(alloc: &Allocator, mut addr: PtrAddress, mut div: Vec<u8>) -> Result<Vec<u8>> {
+pub(crate) fn route_divider(alloc: Reader<'_>, root: PtrAddress, key: &[u8]) -> Result<Vec<u8>> {
+    fn max_path(alloc: Reader<'_>, mut addr: PtrAddress, mut div: Vec<u8>) -> Result<Vec<u8>> {
         for _ in 0..MAX_DEPTH {
             match open_node(alloc, addr)? {
                 Node::Page(_) => return Ok(div),
@@ -364,7 +372,7 @@ pub(crate) fn route_divider(alloc: &Allocator, root: PtrAddress, key: &[u8]) -> 
 
 #[cold]
 fn take_fallback<'a>(
-    alloc: &'a Allocator,
+    alloc: Reader<'a>,
     fallback: Option<(Router<'a>, i32)>,
 ) -> Result<LeafPage<'a>> {
     let Some((r, li)) = fallback else {
@@ -393,11 +401,7 @@ pub enum Value<'a> {
 }
 
 /// C++ `page_value` / `value_detail::from_external`: the value of a record.
-fn stored_value<'a>(
-    alloc: &'a Allocator,
-    pg: &LeafPage<'a>,
-    rec: &Record<'a>,
-) -> Result<Value<'a>> {
+fn stored_value<'a>(alloc: Reader<'a>, pg: &LeafPage<'a>, rec: &Record<'a>) -> Result<Value<'a>> {
     let typed = |stored: &'a [u8]| {
         let (typenum, token) = split_typed(stored);
         Value::Typed { typenum, token }
@@ -442,11 +446,13 @@ fn bytes_only(v: Value<'_>) -> Result<Option<Cow<'_, [u8]>>> {
 }
 
 /// A tree: a root of the database or a subtree stored as a value. The C++ `tree`
-/// / `read_handle`, without the reference it holds there (see the module
-/// documentation). Copyable; valid for as long as the [`Database`].
+/// / `read_handle`, without the reference it holds there: the reference is the
+/// snapshot's, the transaction's, or (in a store opened read-only) not needed.
+/// Copyable; valid for as long as the borrow it was made with (see the module
+/// documentation).
 #[derive(Clone, Copy)]
 pub struct Tree<'a> {
-    alloc: &'a Allocator,
+    alloc: Reader<'a>,
     root: PtrAddress,
 }
 
@@ -458,7 +464,7 @@ impl std::fmt::Debug for Tree<'_> {
 
 impl<'a> Tree<'a> {
     /// The tree whose root node is at `root` (null: the empty tree).
-    pub(crate) fn new(alloc: &'a Allocator, root: PtrAddress) -> Self {
+    pub(crate) fn new(alloc: Reader<'a>, root: PtrAddress) -> Self {
         Tree { alloc, root }
     }
     /// The address of the root node; null for the empty tree.
@@ -638,7 +644,7 @@ enum Position {
 ///
 /// [`key`]: Cursor::key
 pub struct Cursor<'a> {
-    alloc: &'a Allocator,
+    alloc: Reader<'a>,
     root: PtrAddress,
     /// The routers from the root to the current page.
     stack: Vec<Frame<'a>>,
@@ -650,7 +656,7 @@ pub struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    fn new(alloc: &'a Allocator, root: PtrAddress) -> Self {
+    fn new(alloc: Reader<'a>, root: PtrAddress) -> Self {
         Cursor {
             alloc,
             root,
@@ -1016,18 +1022,32 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// A Large Engine database opened read-only (C++ `sal_art_ref::radix::database`
-/// opened with `open_mode::read_only`).
+/// A Large Engine database (C++ `sal_art_ref::radix::database`): opened
+/// read-only ([`Database::open_read_only`]) or for writing
+/// ([`Database::open`], in [`crate::radix_engine_mut`]).
+///
+/// # Threads
+///
+/// A database opened for writing is shared by reference between threads
+/// (`&Database` is `Send`: the database is `Sync`). Each thread has its own
+/// session: [`Database::start_write_session`] for a writer,
+/// [`Database::start_read_session`] for a reader that takes snapshots of roots
+/// while writers commit. The compactor runs on a thread of its own, started at
+/// open and joined at [`Database::close`] and on drop.
 pub struct Database {
-    alloc: Allocator,
+    pub(crate) alloc: Arc<Allocator>,
+    /// The compactor thread of a database opened for writing.
+    pub(crate) threads: Option<sal::BackgroundThreads>,
     /// The sync mode of a database opened for writing (see
     /// [`crate::radix_engine_mut`]); `None` when it is open read-only.
     writer: Option<sal::SyncType>,
+    /// What the open found and did about it.
+    pub(crate) recovered: crate::radix_engine_mut::RecoveryMode,
     closed: bool,
 }
 
 impl Database {
-    /// Opens the database in `dir`, which a C++ writer created and closed. Nothing
+    /// Opens the database in `dir`, which a writer created and closed. Nothing
     /// in the directory is modified. Errors: see [`Allocator::open_read_only`];
     /// and [`Error::Unsupported`] when the store's `types.bin` names an object
     /// type that is not the Large Engine's.
@@ -1043,26 +1063,32 @@ impl Database {
             }
         }
         Ok(Database {
-            alloc,
+            alloc: Arc::new(alloc),
+            threads: None,
             writer: None,
+            recovered: crate::radix_engine_mut::RecoveryMode::None,
             closed: false,
         })
     }
-    pub(crate) fn from_writer(alloc: Allocator, sync: sal::SyncType) -> Database {
+    pub(crate) fn from_writer(
+        alloc: Arc<Allocator>,
+        threads: Option<sal::BackgroundThreads>,
+        sync: sal::SyncType,
+        recovered: crate::radix_engine_mut::RecoveryMode,
+    ) -> Database {
         Database {
             alloc,
+            threads,
             writer: Some(sync),
+            recovered,
             closed: false,
         }
     }
     pub(crate) fn writer_sync(&self) -> Option<sal::SyncType> {
         self.writer.filter(|_| !self.closed)
     }
-    pub(crate) fn allocator_mut(&mut self) -> &mut Allocator {
-        &mut self.alloc
-    }
-    /// C++ `clean_close`: the allocator flushes and closes, then the clean
-    /// `shutdown` record is written.
+    /// C++ `clean_close`: the background threads are stopped, the allocator
+    /// flushes and closes, then the clean `shutdown` record is written.
     pub(crate) fn close_writer(&mut self) -> Result<()> {
         let Some(sync) = self.writer else {
             return Ok(());
@@ -1070,28 +1096,66 @@ impl Database {
         if self.closed {
             return Ok(());
         }
-        self.alloc.close_in_place()?;
+        // stop_background_threads: joined before anything is closed
+        let threads_ok = match self.threads.take() {
+            Some(mut threads) => threads.stop(),
+            None => true,
+        };
+        // Every session borrows the database, and this has it mutably: the
+        // threads' handles were the only other owners of the allocator.
+        let Some(alloc) = Arc::get_mut(&mut self.alloc) else {
+            return Err(Error::InvalidArgument(
+                "the allocator is still shared at close".into(),
+            ));
+        };
+        alloc.close_in_place()?;
         self.closed = true;
+        if !threads_ok {
+            // A compactor that panicked may have left a segment half walked: the
+            // store stays marked open, and the next open recovers it.
+            return Err(Error::corrupt(
+                "the compactor thread ended by a panic; the store was not marked clean",
+            ));
+        }
         sal::shutdown_record::mark_clean(self.alloc.dir(), sync)
     }
-    /// The store's files.
+    /// The store's files (limits, statistics, root records). Objects are read
+    /// through a session.
     pub fn allocator(&self) -> &Allocator {
         &self.alloc
     }
     /// C++ `start_read_session`.
+    ///
+    /// On a database opened read-only the session reads the roots directly
+    /// ([`ReadSession::get_root`], [`ReadSession::create_cursor`]). On a database
+    /// opened for writing it takes snapshots of roots
+    /// ([`ReadSession::snapshot`]) that stay as they were while writers commit;
+    /// the session then is one of the allocator's 64 (it is taken at the first
+    /// snapshot, which is where running out of them is reported).
     pub fn start_read_session(&self) -> ReadSession<'_> {
-        ReadSession { db: self }
+        ReadSession {
+            db: self,
+            ses: None,
+            snapshots: Snapshots::default(),
+        }
     }
-    /// Root `index` (0..=1023) as committed.
+    /// Root `index` (0..=1023) as committed, of a database opened read-only.
+    ///
+    /// A database opened for writing is read through a session
+    /// ([`Database::start_read_session`], or the write session): its objects
+    /// move and its segments are reused while it is open, and only a session
+    /// holds what keeps a reader safe from that.
     pub fn root(&self, index: u32) -> Result<Tree<'_>> {
+        let Some(alloc) = self.alloc.read_only_reader() else {
+            return Err(Error::InvalidArgument(
+                "a database opened for writing is read through a session".into(),
+            ));
+        };
         let root = self.alloc.get_root(index)?;
         if !root.is_null() && root.is_reserved() {
             return Err(corrupt("a root record holds a reserved address"));
         }
-        Ok(Tree {
-            alloc: &self.alloc,
-            root,
-        })
+        Ok(Tree { alloc, root })
     }
 }
 
@@ -1100,28 +1164,219 @@ impl Drop for Database {
         // A writer that is dropped closes cleanly, as the C++ destructors do;
         // unless the thread is unwinding from a panic, which may have left a write
         // half done: the store then stays marked open and the next read-write
-        // owner (a C++ one: recovery is not ported) recovers it.
+        // owner recovers it. The background threads are stopped and joined
+        // either way.
         if !std::thread::panicking() {
             let _ = self.close_writer();
+        } else if let Some(mut threads) = self.threads.take() {
+            threads.stop();
         }
     }
 }
 
-/// C++ `read_session`: where cursors come from. With the store closed it holds no
-/// state; it exists so that code reads as it does against the C++.
-#[derive(Clone, Copy)]
+/// A root as it was when it was taken ([`ReadSession::snapshot`],
+/// [`crate::WriteSession::get_root`]): the tree stays as it is while writers go
+/// on, because the snapshot holds a reference to its root. Give it back to the
+/// session it came from (`release_snapshot`); the session releases what is left
+/// when it ends.
+#[derive(Debug)]
+pub struct Snapshot {
+    slot: usize,
+    root: PtrAddress,
+}
+impl Snapshot {
+    /// The address of the snapshot's root node; null for an empty tree.
+    pub fn root_address(&self) -> PtrAddress {
+        self.root
+    }
+}
+
+/// The snapshots a session holds: each owns one reference to its root.
+#[derive(Default)]
+pub(crate) struct Snapshots {
+    roots: Vec<Option<PtrAddress>>,
+}
+impl Snapshots {
+    /// Takes over the caller's reference to `root`.
+    pub(crate) fn register(&mut self, root: PtrAddress) -> Snapshot {
+        let slot = match self.roots.iter().position(Option::is_none) {
+            Some(slot) => slot,
+            None => {
+                self.roots.push(None);
+                self.roots.len() - 1
+            }
+        };
+        self.roots[slot] = Some(root);
+        Snapshot { slot, root }
+    }
+    /// The root of `snapshot` if it is one of this set's.
+    pub(crate) fn holds(&self, snapshot: &Snapshot) -> bool {
+        self.roots.get(snapshot.slot).copied().flatten() == Some(snapshot.root)
+    }
+    pub(crate) fn release(
+        &mut self,
+        ses: &mut AllocatorSession<'_>,
+        snapshot: Snapshot,
+    ) -> Result<()> {
+        if !self.holds(&snapshot) {
+            return Err(Error::InvalidArgument(
+                "the snapshot is not one of this session's".into(),
+            ));
+        }
+        self.roots[snapshot.slot] = None;
+        if !snapshot.root.is_null() {
+            ses.release(snapshot.root)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn release_all(&mut self, ses: &mut AllocatorSession<'_>) -> Result<()> {
+        let mut first = Ok(());
+        for slot in 0..self.roots.len() {
+            if let Some(root) = self.roots[slot].take() {
+                if !root.is_null() {
+                    let r = ses.release(root);
+                    if first.is_ok() {
+                        first = r;
+                    }
+                }
+            }
+        }
+        first
+    }
+}
+
+/// C++ `read_session`: a reader's handle on the database.
+///
+/// # On a database opened for writing
+///
+/// The session takes snapshots ([`ReadSession::snapshot`]): a root with a
+/// reference held, which reads the same whatever writers commit afterwards and
+/// whatever the compactor moves. A snapshot is read through
+/// [`ReadSession::snapshot_tree`]; the tree, its cursors and the keys and values
+/// they give are **borrowed from the session**: they are valid while the
+/// session's read lock is held, and the lock is given back only by the calls
+/// that take the session mutably (`snapshot`, `release_snapshot`, `refresh`).
+/// Nothing is copied except a value stored in several allocations.
+///
+/// Releasing a snapshot from a reader thread is safe while writers run: the
+/// reference count is an atomic, and when the snapshot held the last reference
+/// to something (the writer has moved on), that is destroyed here, on the
+/// reader's thread.
+///
+/// A session is used by one thread at a time (it is `Send`, not `Sync`).
 pub struct ReadSession<'a> {
     db: &'a Database,
+    /// The allocator session of a reader of a database opened for writing,
+    /// taken at the first snapshot.
+    ses: Option<AllocatorSession<'a>>,
+    snapshots: Snapshots,
 }
 impl<'a> ReadSession<'a> {
-    /// A cursor over root `index`.
+    /// A cursor over root `index` of a database opened read-only.
     pub fn create_cursor(&self, index: u32) -> Result<Cursor<'a>> {
         Ok(self.db.root(index)?.cursor())
     }
-    /// Root `index` as a tree.
+    /// Root `index` as a tree, of a database opened read-only.
     pub fn get_root(&self, index: u32) -> Result<Tree<'a>> {
         self.db.root(index)
+    }
+
+    fn session(&mut self) -> Result<&mut AllocatorSession<'a>> {
+        if self.ses.is_none() {
+            if self.db.alloc.read_only() {
+                return Err(Error::InvalidArgument(
+                    "a database opened read-only has no snapshots: read its roots \
+                     (ReadSession::get_root)"
+                        .into(),
+                ));
+            }
+            let alloc: &'a Allocator = &self.db.alloc;
+            self.ses = Some(AllocatorSession::new(alloc)?);
+        }
+        Ok(self.ses.as_mut().expect("just made"))
+    }
+    /// C++ `get_root(index)`: root `index` as committed now, held: it reads the
+    /// same from here on.
+    pub fn snapshot(&mut self, index: u32) -> Result<Snapshot> {
+        Ok(self.snapshot_versioned(index)?.0)
+    }
+    /// As [`ReadSession::snapshot`], with the number of the commit that
+    /// published the root (0 for a root never committed). The two are read
+    /// together: the snapshot is the tree that commit published.
+    pub fn snapshot_versioned(&mut self, index: u32) -> Result<(Snapshot, u64)> {
+        let ses = self.session()?;
+        // nothing read before this call is still borrowed: let go of what the
+        // compactor emptied meanwhile
+        ses.refresh_read_lock();
+        let (root, version) = ses.get_root_versioned(index)?;
+        Ok((self.snapshots.register(root), version))
+    }
+    /// The tree of a snapshot, for reading. Borrowed from the session: see the
+    /// type's documentation for how long what is read stays valid.
+    pub fn snapshot_tree(&self, snapshot: &Snapshot) -> Result<Tree<'_>> {
+        let Some(ses) = self.ses.as_ref().filter(|_| self.snapshots.holds(snapshot)) else {
+            return Err(Error::InvalidArgument(
+                "the snapshot is not one of this session's".into(),
+            ));
+        };
+        Ok(Tree::new(ses.reader(), snapshot.root))
+    }
+    /// Gives a snapshot back. When it held the last reference to its tree, the
+    /// tree's objects that nothing else reaches are destroyed (on this thread).
+    /// The session's read lock is given back.
+    pub fn release_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+        let Some(ses) = self.ses.as_mut() else {
+            return Err(Error::InvalidArgument(
+                "the snapshot is not one of this session's".into(),
+            ));
+        };
+        let r = self.snapshots.release(ses, snapshot);
+        ses.release_read_lock();
+        r
+    }
+    /// Gives the session's read lock back (it is taken again by the next read).
+    /// A reader that keeps a snapshot for long calls this between reads, so that
+    /// segments the compactor has emptied can be reused.
+    pub fn refresh(&mut self) {
+        if let Some(ses) = self.ses.as_mut() {
+            ses.release_read_lock();
+        }
+    }
+    /// Ends the session: releases the snapshots still held. Dropping the session
+    /// does the same and cannot report an error.
+    pub fn finish(mut self) -> Result<()> {
+        self.finish_impl()
+    }
+    fn finish_impl(&mut self) -> Result<()> {
+        let Some(mut ses) = self.ses.take() else {
+            return Ok(());
+        };
+        let released = self.snapshots.release_all(&mut ses);
+        released.and(ses.finish())
+    }
+}
+impl Drop for ReadSession<'_> {
+    fn drop(&mut self) {
+        let _ = self.finish_impl();
     }
 }
 
 const _: () = assert!(NULL_PTR_ADDRESS.0 == SmartAddress::NULL.raw);
+
+// What may cross threads, checked by the compiler. The database is shared by
+// reference. A session belongs to one thread at a time but may be handed to
+// another (`Send`, not `Sync`: its read-lock state is a `Cell` in
+// `sal::AllocatorSession`). A tree or cursor borrowed from a session may be read
+// from several threads at once while the borrow lasts: the session's read lock
+// is held for as long, and reading needs nothing else. A transaction stays on
+// the thread that started it (it holds the root's write mutex, a `MutexGuard`).
+const _: fn() = || {
+    fn send_and_sync<T: Send + Sync>() {}
+    fn send<T: Send>() {}
+    send_and_sync::<Database>();
+    send::<ReadSession<'static>>();
+    send::<crate::WriteSession<'static>>();
+    send_and_sync::<Tree<'static>>();
+    send_and_sync::<Cursor<'static>>();
+    send_and_sync::<Snapshot>();
+};

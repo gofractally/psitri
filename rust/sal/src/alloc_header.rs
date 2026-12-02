@@ -113,6 +113,25 @@ impl AllocHeader {
     }
 }
 
+/// `XXH3_64bits`, the hash of both checksums of the format.
+#[inline]
+pub fn xxh3_64(bytes: &[u8]) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(bytes)
+}
+/// `alloc_header::calculate_checksum()` of the object whose bytes (header first,
+/// `size()` of them) are `object`: the low 16 bits of the XXH3 of everything
+/// after the checksum field.
+#[inline]
+pub fn calculate_checksum(object: &[u8]) -> u16 {
+    xxh3_64(&object[2..]) as u16
+}
+/// `alloc_header::verify_checksum()`: an object without a checksum (0) verifies.
+#[inline]
+pub fn verify_checksum(object: &[u8]) -> bool {
+    let stored = u16::from_le_bytes([object[0], object[1]]);
+    stored == 0 || stored == calculate_checksum(object)
+}
+
 /// `sal::sync_header_user_data_capacity`.
 pub const SYNC_HEADER_USER_DATA_CAPACITY: usize = 27;
 

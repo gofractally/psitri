@@ -369,6 +369,17 @@ fn a_killed_writer_is_recovered_by_open() {
             if let Some(gen) = &gen {
                 let expected = dir.join("expected.txt");
                 write_expected(&expected, &roots);
+                if std::env::var_os("PSITRI_CRASH_COPY").is_some() {
+                    // for looking into a failure: the store as the C++ is given
+                    // it (its `--verify` rewrites the control blocks)
+                    let status = Command::new("cp")
+                        .arg("-R")
+                        .arg(dir.join("db"))
+                        .arg(dir.join("db.before-verify"))
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                }
                 let out = run_generator(
                     gen,
                     &["--verify", dir.join("db").to_str().unwrap(), expected.to_str().unwrap()],

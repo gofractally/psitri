@@ -1104,32 +1104,38 @@ impl<'a> AllocatorSession<'a> {
         self.seg_promises = self.seg_promises.max(want);
         Ok(true)
     }
-    /// `alloc_data_vage(size, vage, type, address_seq)`: `size` bytes of the active
-    /// segment with an `alloc_header` for an object that exists (the compactor's
-    /// copy of it: the same address and sequence). Returns the offset of the
-    /// bytes in the segment file. No control block points at them.
-    pub(crate) fn alloc_data_vage(
-        &mut self,
-        size: u32,
-        vage: u64,
-        ty: HeaderType,
-        address: PtrAddress,
-        sequence: u64,
-    ) -> Result<usize> {
+    /// The first half of `alloc_data_vage(size, vage, type, address_seq)`:
+    /// where `size` bytes of the active segment would go, for a copy of an
+    /// object that exists (a compactor's: the same address and sequence).
+    /// Nothing is claimed and nothing is written: the bytes lie behind the
+    /// segment's allocation position, where no scan and no reader looks, until
+    /// [`AllocatorSession::publish_reserved`].
+    ///
+    /// The C++ writes the header and advances the position first and fills in
+    /// the content afterwards. A process that dies in between leaves, inside
+    /// the allocated range of the newest segment, a header that carries a live
+    /// object's address and sequence in front of bytes that are not its
+    /// content yet. An app-crash recovery does not look (the control block
+    /// still points at the original); but a later rebuild of the control
+    /// blocks from the segments (`full_verify`) tells two copies of one
+    /// sequence apart by the age of their segments and takes that one. So here
+    /// the copy is completed first and published whole.
+    pub(crate) fn reserve_for_copy(&mut self, size: u32) -> Result<usize> {
         debug_assert!(size % GRAIN == 0);
         let seg = self.reserve_data_space(size)?;
         let s = self.sega.segment(seg);
+        Ok(s.base() + s.alloc_pos() as usize)
+    }
+    /// The second half: the `size` bytes at `offset` (from
+    /// [`AllocatorSession::reserve_for_copy`], now a complete object with its
+    /// header) become part of the active segment.
+    pub(crate) fn publish_reserved(&mut self, offset: usize, size: u32, vage: u64) {
+        let seg = self.alloc_seg.expect("reserve_for_copy gave the offset");
+        let s = self.sega.segment(seg);
         let pos = s.alloc_pos();
-        let offset = s.base() + pos as usize;
+        debug_assert!(s.base() + pos as usize == offset);
         s.age_add(size, vage);
-        let segs = self.sega.segs_region();
-        segs.write::<u16>(offset, 0);
-        segs.write::<u32>(offset + 2, address.0);
-        segs.write::<u32>(offset + 6, sequence as u32);
-        segs.write::<u16>(offset + 10, (sequence >> 32) as u16);
-        segs.write::<u32>(offset + 12, AllocHeader::pack_size_type(size, ty.0));
         s.set_alloc_pos(pos + size);
-        Ok(offset)
     }
     /// `unalloc(size)`: gives back the last allocation of the active segment
     /// (a copy the compactor made and could not publish). False when the session

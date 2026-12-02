@@ -225,3 +225,145 @@ fn a_store_the_cpp_wrote_is_compacted_and_still_verifies() {
         }
     }
 }
+
+/// Pages the compactor moved, half of them changed by a writer afterwards,
+/// whose own segment was handed out before the compactor's: the control
+/// blocks rebuilt from the segments (`full_verify`), by the C++ and by the
+/// Rust, give the store's content.
+///
+/// A rebuild tells copies of one address apart by their allocation sequence,
+/// and copies of one sequence by the age of their segments. This case was
+/// written to see whether a writer's change after a move leaves two copies of
+/// one sequence with different content in the wrong order. It does not: a
+/// writer that changes a page it shares with the committed tree gives its
+/// copy a new address. (What does leave such a pair is a compactor that dies
+/// in the middle of a copy: see `AllocatorSession::reserve_for_copy` in
+/// `rust/sal`, and the unit test in `compactor.rs`.)
+#[test]
+fn a_page_changed_after_the_compactor_moved_it_survives_a_rebuild() {
+    use sal_art_ref::{default_config, RecoveryMode};
+    use std::collections::BTreeMap;
+    let scratch = Scratch::new("compaction-rebuild");
+    let dir = scratch.path().join("db");
+    let off = OpenOptions {
+        compactor: false,
+        ..Default::default()
+    };
+    let key = |i: u32| i.to_be_bytes().to_vec();
+    let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let db = Database::open_with_options(&dir, OpenMode::CreateNew, default_config(), off).unwrap();
+    {
+        let mut ws = db.start_write_session().unwrap();
+        // Pages of small entries, and ballast that fills the writer's first
+        // segments and is removed again: the pages are then live objects in
+        // segments that are mostly dead, and the writer has moved on to a
+        // segment of its own that stays open.
+        let ballast = vec![0xB5u8; 4 << 20];
+        let mut tx = ws.start_transaction(0).unwrap();
+        for i in 0..3000u32 {
+            let value = vec![i as u8; 20];
+            tx.upsert(&key(i), &value).unwrap();
+            model.insert(key(i), value);
+        }
+        tx.commit().unwrap();
+        for round in 0..3u32 {
+            let mut tx = ws.start_transaction(0).unwrap();
+            for j in 0..5u32 {
+                tx.upsert(format!("ballast-{round}-{j}").as_bytes(), &ballast)
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+            let mut tx = ws.start_transaction(0).unwrap();
+            for j in 0..5u32 {
+                assert!(tx
+                    .remove(format!("ballast-{round}-{j}").as_bytes())
+                    .unwrap());
+            }
+            tx.commit().unwrap();
+        }
+        // The compactor moves what is alive in the segments nobody writes into
+        // a segment handed out now: after the writer's.
+        let stats = db.compact_now(0).unwrap();
+        assert!(stats.objects_moved > 20, "{stats:?}");
+        // The writer changes values on half of the pages; its copies of those
+        // pages go into its open segment, and the compactor's segment keeps
+        // the other half alive beside the copies that are dead now.
+        let mut tx = ws.start_transaction(0).unwrap();
+        for i in (0..1500u32).step_by(7) {
+            let value = vec![0xEE; 24];
+            tx.upsert(&key(i), &value).unwrap();
+            model.insert(key(i), value);
+        }
+        tx.commit().unwrap();
+        ws.finish().unwrap();
+    }
+    db.close().unwrap();
+    let check = |db: &Database, what: &str| {
+        let mut ws = db.start_write_session().unwrap();
+        let mut c = ws.tree(0).unwrap().cursor();
+        let mut more = c.seek_begin().unwrap();
+        let mut it = model.iter();
+        while more {
+            let (k, v) = it
+                .next()
+                .unwrap_or_else(|| panic!("{what}: more keys than written"));
+            assert_eq!(c.key(), &k[..], "{what}");
+            assert_eq!(
+                c.value().unwrap().as_deref(),
+                Some(&v[..]),
+                "{what}: key {k:?}"
+            );
+            more = c.next().unwrap();
+        }
+        assert!(it.next().is_none(), "{what}: keys are missing");
+        drop(c);
+        ws.finish().unwrap();
+    };
+    // as closed
+    let db =
+        Database::open_with_options(&dir, OpenMode::OpenExisting, default_config(), off).unwrap();
+    check(&db, "as closed");
+    db.close().unwrap();
+    // the control blocks rebuilt from the segments, by the C++ and by the Rust
+    if let Some(gen) = generator() {
+        let copy = scratch.path().join("for-cpp");
+        std::fs::create_dir_all(&copy).unwrap();
+        let status = std::process::Command::new("cp")
+            .arg("-R")
+            .arg(&dir)
+            .arg(copy.join("db"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let e = Expected {
+            shape: "compaction-rebuild".into(),
+            seed: 0,
+            roots: [(
+                0,
+                model
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Val::Bytes(v.clone())))
+                    .collect(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        write_expected(&copy.join("expected.txt"), &e);
+        cpp_verify(&gen, &copy, "a page changed after the compactor moved it");
+    } else {
+        skipped("the C++ rebuild of a store with a page changed after the compactor moved it");
+    }
+    let rebuild = OpenOptions {
+        recovery: RecoveryMode::FullVerify,
+        compactor: false,
+    };
+    let db = Database::open_with_options(&dir, OpenMode::OpenExisting, default_config(), rebuild)
+        .unwrap();
+    assert_eq!(db.recovery_performed(), RecoveryMode::FullVerify);
+    check(
+        &db,
+        "after the control blocks were rebuilt from the segments",
+    );
+    db.close().unwrap();
+}

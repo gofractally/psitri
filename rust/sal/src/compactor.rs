@@ -409,29 +409,32 @@ fn copy_node(
     {
         compact_size = size; // (an engine that answers nonsense gets a plain copy)
     }
-    let dst_offset = ses.alloc_data_vage(
-        compact_size,
-        vage,
-        header.header_type(),
-        address,
-        header.sequence(),
-    )?;
+    // The copy is made behind the destination segment's allocation position
+    // and published when it is whole: see `reserve_for_copy` for what a death
+    // in between would otherwise leave.
+    let dst_offset = ses.reserve_for_copy(compact_size)?;
     {
-        // SAFETY: `[dst_offset, dst_offset + compact_size)` was just taken from
-        // the session's own active segment (see `AllocatorSession::alloc`): no
-        // control block points at it and no other thread walks that segment. It
-        // does not overlap `obj` (another segment, or bytes below it in a
+        // SAFETY: `[dst_offset, dst_offset + compact_size)` is unallocated space
+        // of the session's own active segment (see `AllocatorSession::alloc`):
+        // no control block points at it and no other thread walks that segment.
+        // It does not overlap `obj` (another segment, or bytes below it in a
         // segment that is not read-only, which this one is).
         let dst = unsafe {
             alloc
                 .segs_region()
                 .slice_mut(dst_offset, compact_size as usize)
         };
+        // alloc_header(compact_size, type, {address, sequence}): checksum 0
+        let sequence = header.sequence();
+        dst[0..2].copy_from_slice(&0u16.to_le_bytes());
+        dst[2..6].copy_from_slice(&address.0.to_le_bytes());
+        dst[6..10].copy_from_slice(&(sequence as u32).to_le_bytes());
+        dst[10..12].copy_from_slice(&((sequence >> 32) as u16).to_le_bytes());
+        dst[12..16].copy_from_slice(
+            &AllocHeader::pack_size_type(compact_size, header.header_type().0).to_le_bytes(),
+        );
         if !ops.compact_to(obj, dst) {
-            if !ses.unalloc(dst_offset, compact_size) {
-                ses.record_freed_space(dst_offset, compact_size);
-            }
-            return Ok(false);
+            return Ok(false); // nothing was claimed
         }
         // The copy may be a rebuilt object (a page without its dead bytes): the
         // source's checksum is not the copy's. The compactor writes one when the
@@ -444,6 +447,7 @@ fn copy_node(
             dst[..2].copy_from_slice(&sum.to_le_bytes());
         }
     }
+    ses.publish_reserved(dst_offset, compact_size, vage);
     if cb.cas_move(
         word.loc(),
         Location::from_absolute_address(dst_offset as u64),
@@ -456,4 +460,108 @@ fn copy_node(
         ses.record_freed_space(dst_offset, compact_size);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::{DestroyContext, Object, ObjectTypeOps, OpenMode, RecoveryContext};
+    use crate::config::RuntimeConfig;
+    use core::sync::atomic::AtomicU32;
+    use std::sync::{Mutex, Weak};
+
+    /// An object type whose `compact_to` looks at where it is asked to write.
+    struct Probe {
+        store: Arc<Mutex<Weak<Allocator>>>,
+        copies: Arc<AtomicU32>,
+    }
+    impl ObjectTypeOps for Probe {
+        fn destroy(&self, _: Object<'_>, _: &mut DestroyContext<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn registered_types(&self) -> u128 {
+            1 << 5
+        }
+        fn compact_to(&self, obj: Object<'_>, dst: &mut [u8]) -> bool {
+            let alloc = self.store.lock().unwrap().upgrade().expect("the store");
+            let offset = dst.as_ptr() as usize - alloc.segs_region().ptr() as usize;
+            let s = alloc.segment((offset / SEGMENT_SIZE as usize) as u32);
+            // The copy is being made behind the allocation position: were the
+            // process to die now, no scan of the segment would find a header
+            // with this object's address and sequence in front of bytes that
+            // are not its content.
+            assert!(
+                s.base() + s.alloc_pos() as usize <= offset,
+                "the copy's bytes are inside the allocated range before the copy is whole"
+            );
+            // and the header it will be found by is there already
+            let ours = AllocHeader::read(dst).expect("a header");
+            let theirs = obj.header();
+            assert_eq!(ours.address(), theirs.address());
+            assert_eq!(ours.sequence(), theirs.sequence());
+            assert_eq!(ours.size() as usize, dst.len());
+            self.copies.fetch_add(1, Relaxed);
+            dst[AllocHeader::SIZE..].copy_from_slice(&obj.bytes()[AllocHeader::SIZE..]);
+            true
+        }
+        fn recovery_walk(&self, _: Object<'_>, _: &mut RecoveryContext<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_copy_is_made_outside_the_allocated_range_and_published_whole() {
+        let dir = std::env::temp_dir().join(format!("sal-compactor-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(Mutex::new(Weak::new()));
+        let copies = Arc::new(AtomicU32::new(0));
+        let probe = Probe {
+            store: store.clone(),
+            copies: copies.clone(),
+        };
+        let alloc = Arc::new(
+            Allocator::open_read_write(
+                &dir,
+                RuntimeConfig::default(),
+                OpenMode::CreateNew,
+                Box::new(probe),
+            )
+            .unwrap(),
+        );
+        *store.lock().unwrap() = Arc::downgrade(&alloc);
+        let mut addresses = Vec::new();
+        {
+            let mut ses = AllocatorSession::new(&alloc).unwrap();
+            for i in 0..100u32 {
+                let address = ses
+                    .alloc(HeaderType(5), 256, &[], |bytes, _| {
+                        bytes[AllocHeader::SIZE..].fill(i as u8)
+                    })
+                    .unwrap();
+                addresses.push(address);
+            }
+            ses.sync(SyncType::None, &[]).unwrap();
+            ses.finish().unwrap();
+        }
+        let stats = alloc.compact_now(0).unwrap();
+        assert_eq!(stats.objects_moved, 100, "{stats:?}");
+        assert_eq!(copies.load(Relaxed), 100);
+        // every object is where its control block says, whole
+        {
+            let ses = AllocatorSession::new(&alloc).unwrap();
+            for (i, address) in addresses.iter().enumerate() {
+                let obj = ses.resolve(*address).unwrap();
+                assert!(obj.bytes()[AllocHeader::SIZE..]
+                    .iter()
+                    .all(|b| *b == i as u8));
+            }
+        }
+        *store.lock().unwrap() = Weak::new();
+        Arc::try_unwrap(alloc)
+            .ok()
+            .expect("the only owner")
+            .close()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

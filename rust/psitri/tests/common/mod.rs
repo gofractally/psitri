@@ -152,7 +152,36 @@ pub fn skipped(what: &str) {
 /// Runs the generator with `args` under a time limit (it is killed when the
 /// limit passes) and returns its standard output. Panics, with the end of what
 /// it wrote, when it fails.
+///
+/// One failure is tried again, for up to three seconds: "Failed to lock file".
+/// The generator takes `flock`s without waiting, as every opener of a store
+/// does, and a store that this process has just closed can still be locked for
+/// an instant: a child process that another thread of this process is starting
+/// at that moment (another test's generator) holds a copy of every descriptor
+/// this process had open, close-on-exec ones included, until its `exec` has
+/// closed them, and a `flock` lives as long as any copy of its descriptor.
+/// (Measured in isolation: of 580,000 open, lock, close cycles beside a thread
+/// spawning `/usr/bin/true`, 2,700 found the file locked.) A lock that is
+/// really held stays held, and fails as before.
 pub fn run_generator(gen: &Path, args: &[&str], log_dir: &Path, what: &str) -> String {
+    let mut tries = 0;
+    loop {
+        match run_generator_once(gen, args, log_dir, what) {
+            Ok(out) => return out,
+            Err(report) if report.contains("Failed to lock file") && tries < 30 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(report) => panic!("{report}"),
+        }
+    }
+}
+fn run_generator_once(
+    gen: &Path,
+    args: &[&str],
+    log_dir: &Path,
+    what: &str,
+) -> Result<String, String> {
     fs::create_dir_all(log_dir).unwrap();
     let out_path = log_dir.join("generator.out");
     let err_path = log_dir.join("generator.log");
@@ -173,12 +202,12 @@ pub fn run_generator(gen: &Path, args: &[&str], log_dir: &Path, what: &str) -> S
                     let log = fs::read_to_string(&err_path).unwrap_or_default();
                     let tail: Vec<&str> = log.lines().rev().take(8).collect();
                     let tail: Vec<&str> = tail.into_iter().rev().collect();
-                    panic!(
+                    return Err(format!(
                         "generator {args:?} failed ({what}): {status}\n{}",
                         tail.join("\n")
-                    );
+                    ));
                 }
-                return out;
+                return Ok(out);
             }
             None if start.elapsed() > limit => {
                 let _ = child.kill();

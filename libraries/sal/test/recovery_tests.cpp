@@ -115,6 +115,65 @@ namespace
    }
 }  // namespace
 
+// recovery_mode::full_verify is allocator::recover(): every reachable object
+// that carries a checksum is checked against it. An object whose bytes changed
+// under a checksum that was valid for the bytes written must not come back as
+// if nothing had happened.
+TEST_CASE("recover() refuses a reachable object that fails its checksum", "[sal][recovery][full_verify]")
+{
+   const auto path = fs::temp_directory_path() / "sal_recover_checksum_test";
+   fs::remove_all(path);
+   fs::create_directories(path);
+   {
+      sal::allocator a(path, recovery_test_config(), false);
+      a.register_type_ops<recovery_test_node>();
+      a.start_background_threads();
+      auto ses = a.create_session();
+
+      sal::ptr_address adr =
+          ses->alloc<recovery_test_node>(uint32_t(128), sal::alloc_hint{}, uint64_t(0xC0FFEE));
+      sal::ptr_address loose =
+          ses->alloc<recovery_test_node>(uint32_t(128), sal::alloc_hint{}, uint64_t(0xDEAD));
+      (void)ses->set_root(sal::root_object_number(0), sal::smart_ptr<recovery_test_node>(ses, adr),
+                          sal::sync_type::none);
+      const auto node_at = [&](sal::ptr_address at)
+      {
+         auto resolved = a.resolve(at);
+         REQUIRE(resolved.first);
+         return const_cast<recovery_test_node*>(
+             static_cast<const recovery_test_node*>(resolved.first));
+      };
+
+      // No checksum was written: there is nothing to check it against.
+      REQUIRE(!node_at(adr)->has_checksum());
+      a.recover();
+      CHECK(root_magic(a, *ses) == 0xC0FFEE);
+
+      // A checksum that is valid for the bytes written.
+      node_at(adr)->update_checksum();
+      REQUIRE(node_at(adr)->has_checksum());
+      a.recover();
+      CHECK(root_magic(a, *ses) == 0xC0FFEE);
+
+      // One stored bit changes under it.
+      node_at(adr)->magic ^= 1;
+      CHECK_THROWS_AS(a.recover(), sal::recovery_error);
+
+      // The bytes that were written, again: it recovers.
+      node_at(adr)->magic ^= 1;
+      a.recover();
+      CHECK(root_magic(a, *ses) == 0xC0FFEE);
+
+      // An object nothing reaches is not what full verification is about: it is
+      // freed by the recovery, whatever its bytes are.
+      (void)loose;
+      (void)ses->set_root(sal::root_object_number(0), sal::smart_ptr<recovery_test_node>(),
+                          sal::sync_type::none);
+   }
+   fs::remove_all(path);
+}
+
+
 // The commits of a root are numbered from its own record: each commit is one
 // more than the last, whatever the clock does and whatever other roots do.
 TEST_CASE("each root numbers its own commits", "[sal][recovery][commit_number]")

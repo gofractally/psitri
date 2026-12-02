@@ -737,6 +737,24 @@ namespace sal
          return;
       }
 
+      if (_recovery_verify_checksums)
+      {
+         const auto& ops = type_ops(obj);
+         if (!ops.has_checksum(obj))
+            ++_recovery_unchecked;
+         else if (ops.verify_checksum(obj))
+            ++_recovery_verified;
+         else
+         {
+            // Its bytes are not the ones that were written: the references it
+            // holds are not followed.
+            SAL_ERROR("corruption detected: obj {} size: {} checksum: {:x} expected: {:x}",
+                      obj->address(), obj->size(), obj->checksum(), obj->calculate_checksum());
+            ++_recovery_corrupt;
+            return;
+         }
+      }
+
       const std::function<void(ptr_address)> retain = [this, visited_ptr](ptr_address child)
       { recursive_retain_all(child, visited_ptr); };
       if (!_recovery.walk || !_recovery.walk(obj, retain))
@@ -745,6 +763,10 @@ namespace sal
 
    void allocator::finish_recovery_walk()
    {
+      if (_recovery_corrupt != 0)
+         throw recovery_error("sal: recovery found " + std::to_string(_recovery_corrupt) +
+                              " reachable object(s) whose bytes do not match their checksum; "
+                              "nothing was freed");
       if (_recovery.fail_on_unresolved && _recovery_unresolved != 0)
          throw recovery_error("sal: recovery found " + std::to_string(_recovery_unresolved) +
                               " reachable reference(s) with no object behind them; nothing was "
@@ -754,6 +776,9 @@ namespace sal
    void allocator::begin_recovery_walk()
    {
       _recovery_unresolved = 0;
+      _recovery_corrupt    = 0;
+      _recovery_verified   = 0;
+      _recovery_unchecked  = 0;
       if (_recovery.walk)
       {
          _iref.clear_all();
@@ -1234,7 +1259,16 @@ namespace sal
       _ptr_alloc.set_next_alloc_sequence(location_index.next_sequence());
 
 
-      // Phase 4: Walk all root objects, recursively retain reachable nodes
+      // Phase 4: Walk all root objects, recursively retain reachable nodes.
+      // This is the full verification: each object the walk reaches is
+      // checked against its checksum, and one that fails ends the recovery
+      // (finish_recovery_walk throws) before anything is freed.
+      struct verify_scope
+      {
+         bool& on;
+         explicit verify_scope(bool& b) : on(b) { on = true; }
+         ~verify_scope() { on = false; }
+      } verifying(_recovery_verify_checksums);
       begin_recovery_walk();
       recovery_visit_set visited(_ptr_alloc.current_max_address_count());
       for (uint32_t i = 0; i < _root_objects->size(); ++i)
@@ -1245,6 +1279,9 @@ namespace sal
       }
 
       finish_recovery_walk();
+      if (_recovery_unchecked != 0)
+         SAL_WARN("Recovery verified {} object(s); {} carry no checksum and were not checked.",
+                  _recovery_verified, _recovery_unchecked);
       // Phase 5: Free leaked objects
       _ptr_alloc.release_unreachable();
       if (_recovery.rebuild_segment_metadata)

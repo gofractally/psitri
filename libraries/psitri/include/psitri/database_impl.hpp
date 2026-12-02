@@ -142,7 +142,7 @@ namespace psitri
             break;
          case recovery_mode::full_verify:
             SAL_WARN("full verification requested: rebuilding and verifying all checksums");
-            _allocator.recover();  // TODO: add verify pass
+            _allocator.recover();  // verifies every reachable object's checksum
             _dbm->flags &= ~detail::flag_ref_counts_stale;
             break;
       }

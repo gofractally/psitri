@@ -301,6 +301,12 @@ namespace sal
        * Full recovery: clear all control blocks, scan segments newest-to-oldest
        * to rebuild object locations, walk roots to retain reachable objects,
        * then free anything unreachable. Used after an unclean shutdown.
+       *
+       * This is recovery_mode::full_verify: every reachable object that
+       * carries a checksum is checked against it. If one does not match,
+       * recovery_error is thrown before anything is freed. An object without
+       * a checksum (one was never written for it) cannot be checked; the
+       * number of those is logged.
        */
       void recover();
 
@@ -718,6 +724,14 @@ namespace sal
       recovery_hooks          _recovery;
       sync_type               _close_sync   = sync_type::none;
       uint64_t                _recovery_unresolved = 0;
+      /// recover(): every reachable object that carries a checksum is checked
+      /// against it as the walk reaches it. The counts are of the walk in
+      /// progress: objects that failed, objects checked, and objects that
+      /// carry no checksum and so could not be checked.
+      bool                    _recovery_verify_checksums = false;
+      uint64_t                _recovery_corrupt          = 0;
+      uint64_t                _recovery_verified         = 0;
+      uint64_t                _recovery_unchecked        = 0;
       void                    begin_recovery_walk();
       void                    finish_recovery_walk();
       void                    rebuild_segment_metadata();

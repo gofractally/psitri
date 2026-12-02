@@ -615,3 +615,56 @@ fn two_writers_on_two_roots() {
         cpp_verify(&gen, scratch.path(), "two writers");
     }
 }
+
+/// A second transaction on a root waits for the first, as in the C++
+/// (`_write_mutex`), and starts from what the first published: four writers
+/// take turns on one root, each reading a counter and writing one more; no
+/// update is lost. `try_start_transaction` does not wait.
+#[test]
+fn a_second_writer_on_a_root_waits_for_the_first() {
+    let scratch = Scratch::new("concurrent-waiting-writers");
+    let dir = scratch.path().join("db");
+    let db = Database::open(&dir, OpenMode::CreateNew).unwrap();
+    let rounds = env_u64("PSITRI_TWO_WRITER_COMMITS", 300);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let busy_seen = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let (db, busy_seen) = (&db, &busy_seen);
+            scope.spawn(move || {
+                let mut ws = db.start_write_session().unwrap();
+                for round in 0..rounds {
+                    assert!(Instant::now() < deadline, "waiting writers: deadline");
+                    if round % 8 == 0 {
+                        // without the wait: either the root, or "busy"
+                        match ws.try_start_transaction(0).unwrap() {
+                            Some(tx) => tx.abort().unwrap(),
+                            None => {
+                                busy_seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    let mut tx = ws.start_transaction(0).unwrap();
+                    let n = tx
+                        .get(b"count")
+                        .unwrap()
+                        .map_or(0, |v| u64::from_le_bytes(v[..].try_into().unwrap()));
+                    tx.upsert(b"count", &(n + 1).to_le_bytes()).unwrap();
+                    tx.commit().unwrap();
+                }
+                ws.finish().unwrap();
+            });
+        }
+    });
+    let mut ws = db.start_write_session().unwrap();
+    let tree = ws.tree(0).unwrap();
+    let count = u64::from_le_bytes(tree.get(b"count").unwrap().unwrap()[..].try_into().unwrap());
+    assert_eq!(count, 4 * rounds, "an update was lost");
+    eprintln!(
+        "4 writers x {rounds} commits on one root: none lost; try_start_transaction found the \
+         root busy {} times",
+        busy_seen.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    ws.finish().unwrap();
+    db.close().unwrap();
+}

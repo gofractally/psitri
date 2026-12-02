@@ -1037,7 +1037,10 @@ impl Allocator {
     /// What admission compares: segments free and not promised, and segments
     /// the store may still grow by.
     pub(crate) fn segments_free_and_room(&self) -> (u64, u64) {
-        (self.free_segment_count(), self.evaluate_limits().room_segments)
+        (
+            self.free_segment_count(),
+            self.evaluate_limits().room_segments,
+        )
     }
 
     /// C++ `allocator::storage()`: where the store stands against its limits.
@@ -1980,5 +1983,64 @@ mod tests {
             check_store_format(Path::new("x"), &z),
             Err(Error::NotCleanlyClosed { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod root_write_lock_tests {
+    use super::{RootWriteAttempt, RootWriteLock};
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn one_writer_at_a_time_and_no_thread_waits_for_itself() {
+        let lock = RootWriteLock::default();
+        assert_eq!(lock.try_lock(), RootWriteAttempt::Taken);
+        // the holder asks again: told so, by both forms, at once
+        assert_eq!(lock.try_lock(), RootWriteAttempt::HeldByCaller);
+        let started = Instant::now();
+        assert_eq!(lock.lock(), RootWriteAttempt::HeldByCaller);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!lock.wait_free(Duration::from_millis(1)));
+        std::thread::scope(|scope| {
+            // another thread: busy for `try_lock`, a wait for `lock`
+            scope
+                .spawn(|| assert_eq!(lock.try_lock(), RootWriteAttempt::Busy))
+                .join()
+                .unwrap();
+            let waiter = scope.spawn(|| {
+                assert_eq!(lock.lock(), RootWriteAttempt::Taken);
+                lock.unlock();
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!waiter.is_finished(), "the second writer did not wait");
+            // unlocked by a thread that did not lock it (a transaction that moved)
+            scope.spawn(|| lock.unlock()).join().unwrap();
+            waiter.join().unwrap();
+        });
+        assert!(lock.wait_free(Duration::from_millis(1)));
+        assert_eq!(lock.try_lock(), RootWriteAttempt::Taken);
+        lock.unlock();
+    }
+
+    #[test]
+    fn writers_take_turns() {
+        let lock = RootWriteLock::default();
+        let (inside, turns) = (AtomicU64::new(0), AtomicU64::new(0));
+        let rounds = if cfg!(miri) { 20 } else { 20_000 };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..rounds {
+                        assert_eq!(lock.lock(), RootWriteAttempt::Taken);
+                        assert_eq!(inside.fetch_add(1, SeqCst), 0, "two writers at once");
+                        turns.fetch_add(1, SeqCst);
+                        inside.fetch_sub(1, SeqCst);
+                        lock.unlock();
+                    }
+                });
+            }
+        });
+        assert_eq!(turns.load(SeqCst), 4 * rounds);
     }
 }

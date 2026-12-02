@@ -187,7 +187,9 @@ fn stored_range<'a>(
     // Everything else is in one allocation: read as a whole read does, and slice.
     match stored_value(alloc, pg, rec)? {
         Value::Bytes(Cow::Borrowed(b)) => Ok(Some(Cow::Borrowed(value_slice(b, offset, length)))),
-        Value::Bytes(Cow::Owned(b)) => Ok(Some(Cow::Owned(value_slice(&b, offset, length).to_vec()))),
+        Value::Bytes(Cow::Owned(b)) => {
+            Ok(Some(Cow::Owned(value_slice(&b, offset, length).to_vec())))
+        }
         Value::Subtree(_) => Ok(None),
         Value::Typed { typenum, .. } => Err(Error::InvalidType { stored: typenum }),
     }

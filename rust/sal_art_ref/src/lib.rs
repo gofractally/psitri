@@ -100,8 +100,7 @@ pub use radix_engine::{
 };
 pub use radix_engine_mut::{
     default_config, DetachedTransaction, OpenOptions, RecoveryMode, SubtreeWriter, Transaction,
-    WriteSession,
-    ABOVE_EVERY_KEY,
+    WriteSession, ABOVE_EVERY_KEY,
 };
 pub use radix_type_ids::RadixKind;
 pub use sal::{Error, PtrAddress, Result};

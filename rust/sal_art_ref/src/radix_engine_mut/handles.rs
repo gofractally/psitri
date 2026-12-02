@@ -173,8 +173,7 @@ impl<'db> WriteSession<'db> {
         impl Drop for Lent<'_, '_, '_> {
             fn drop(&mut self) {
                 self.home.root = self.attached.root;
-                self.home.failed_inside =
-                    self.attached.failed_inside || std::thread::panicking();
+                self.home.failed_inside = self.attached.failed_inside || std::thread::panicking();
                 self.home.writer = self.attached.writer.take();
                 self.attached.done = true; // the reference goes back to `home`
             }

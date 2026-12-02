@@ -292,6 +292,19 @@ impl Gate {
         self.inside.store(this_thread(), Release);
         Ok(Entered { gate: self, state })
     }
+    /// Enters the session if nobody is inside it now.
+    fn try_enter(&self) -> Option<Entered<'_>> {
+        if self.entered_by_caller() {
+            return None;
+        }
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        self.inside.store(this_thread(), Release);
+        Some(Entered { gate: self, state })
+    }
     /// Runs `f` on the session, starting it if it was not yet. The session's
     /// read lock is given back when `f` returns: nothing read is borrowed
     /// beyond the call.
@@ -334,6 +347,11 @@ struct Held {
     roots: Vec<PtrAddress>,
     free: Vec<usize>,
 }
+/// Where a reference is remembered: which list (threads are spread over
+/// several, so that readers that take and give back a root per read do not
+/// all meet at one lock), and where in it.
+type Slot = (usize, usize);
+const HELD_LISTS: usize = 16;
 
 struct DbCore {
     dir: PathBuf,
@@ -345,15 +363,15 @@ struct DbCore {
     closed: AtomicBool,
     /// The sessions made, to be ended at `close`.
     sessions: Mutex<Vec<Weak<SessionCore>>>,
-    held: Mutex<Held>,
+    held: Vec<Mutex<Held>>,
     /// The auxiliary session: gives references back, and serves a read made
     /// from inside a callback of the session that would have served it.
-    /// Lock order: a session's gate, then this gate, then `held`.
+    /// Lock order: a session's gate, then this gate, then a list of `held`.
     aux: Gate,
     /// References whose trees were dropped by the thread that is inside the
     /// auxiliary session (a tree dropped in the callback of a nested read):
     /// given back by the next release.
-    deferred: Mutex<Vec<usize>>,
+    deferred: Mutex<Vec<Slot>>,
     /// Transactions and editors open (close is refused while there are any).
     open_transactions: AtomicUsize,
     /// Counts every end of a root's writer; waiters for a root sleep on it.
@@ -388,17 +406,19 @@ impl DbCore {
         let slot = if root.is_null() || self.read_only {
             None
         } else {
-            let mut held = locked(&self.held);
-            Some(match held.free.pop() {
-                Some(slot) => {
-                    held.roots[slot] = root;
-                    slot
+            let list = this_thread() as usize % HELD_LISTS;
+            let mut held = locked(&self.held[list]);
+            let at = match held.free.pop() {
+                Some(at) => {
+                    held.roots[at] = root;
+                    at
                 }
                 None => {
                     held.roots.push(root);
                     held.roots.len() - 1
                 }
-            })
+            };
+            Some((list, at))
         };
         Arc::new(RootRef {
             db: self.clone(),
@@ -406,9 +426,21 @@ impl DbCore {
             slot,
         })
     }
+    /// Takes the reference in `slot` out of the list: the caller gives it
+    /// back. `None` when `close` already has.
+    fn forget(&self, (list, at): Slot) -> Option<PtrAddress> {
+        let mut held = locked(&self.held[list]);
+        match held.roots.get(at) {
+            Some(root) if !root.is_null() => {
+                held.free.push(at);
+                Some(std::mem::replace(&mut held.roots[at], NULL_PTR_ADDRESS))
+            }
+            _ => None,
+        }
+    }
     /// Gives back the reference in `slot` (the last copy of a tree was
-    /// dropped), on this thread.
-    fn release(&self, slot: usize) {
+    /// dropped), on this thread, through the auxiliary session.
+    fn release(&self, slot: Slot) {
         if self.aux.entered_by_caller() {
             locked(&self.deferred).push(slot);
             return;
@@ -421,17 +453,9 @@ impl DbCore {
         if let SessionState::Open(owned) = &mut *entered.state {
             owned.with(|state| {
                 for slot in slots {
-                    let root = {
-                        let mut held = locked(&self.held);
-                        match held.roots.get_mut(slot) {
-                            Some(root) if !root.is_null() => {
-                                held.free.push(slot);
-                                std::mem::replace(&mut held.roots[slot], NULL_PTR_ADDRESS)
-                            }
-                            _ => continue, // `close` gave it back
-                        }
-                    };
-                    let _ = state.ws.release_root(root);
+                    if let Some(root) = self.forget(slot) {
+                        let _ = state.ws.release_root(root);
+                    }
                 }
                 state.ws.release_read_lock();
             });
@@ -497,7 +521,11 @@ impl DbCore {
                 if let SessionState::Open(mut owned) =
                     std::mem::replace(&mut *entered.state, SessionState::Closed)
                 {
-                    let roots = std::mem::take(&mut *locked(&self.held)).roots;
+                    let roots: Vec<PtrAddress> = self
+                        .held
+                        .iter()
+                        .flat_map(|list| std::mem::take(&mut *locked(list)).roots)
+                        .collect();
                     locked(&self.deferred).clear();
                     note(owned.with(|state| {
                         let mut first = Ok(());
@@ -538,7 +566,7 @@ struct RootRef {
     root: PtrAddress,
     /// Where `db` remembers the reference; `None` for the empty tree and in a
     /// store opened read-only (no reference is taken).
-    slot: Option<usize>,
+    slot: Option<Slot>,
 }
 impl Drop for RootRef {
     fn drop(&mut self) {
@@ -631,6 +659,24 @@ impl SessionCore {
             return self.db.aux.with(&self.db, take);
         }
         self.gate.with(&self.db, take)
+    }
+    /// Gives back the reference in `slot` through this session, if the session
+    /// is free to do it now (nobody is inside it, and it has been started).
+    /// False when it is not: the database's auxiliary session does it then.
+    fn release_own(&self, slot: Slot) -> bool {
+        let Some(mut entered) = self.gate.try_enter() else {
+            return false;
+        };
+        let SessionState::Open(owned) = &mut *entered.state else {
+            return false;
+        };
+        owned.with(|state| {
+            if let Some(root) = self.db.forget(slot) {
+                let _ = state.ws.release_root(root);
+            }
+            state.ws.release_read_lock();
+        });
+        true
     }
     fn same_database(&self, root: &RootRef) -> Result<()> {
         if Arc::ptr_eq(&self.db, &root.db) {
@@ -729,7 +775,7 @@ impl Database {
                 sa: RwLock::new(Some(db)),
                 closed: AtomicBool::new(false),
                 sessions: Mutex::new(Vec::new()),
-                held: Mutex::new(Held::default()),
+                held: (0..HELD_LISTS).map(|_| Mutex::new(Held::default())).collect(),
                 aux: Gate::new(aux),
                 deferred: Mutex::new(Vec::new()),
                 open_transactions: AtomicUsize::new(0),
@@ -836,11 +882,48 @@ impl OpenableDatabase<OpenMode> for Database {
 
 // ── trees ──────────────────────────────────────────────────────────────────────
 
+/// A tree as a session's: the reference to its root, and the session reads go
+/// through.
 #[derive(Clone)]
 struct Attached {
-    /// The session reads go through.
     session: Arc<SessionCore>,
-    root: Arc<RootRef>,
+    /// `Some` until this value is dropped.
+    root: Option<Arc<RootRef>>,
+}
+impl Attached {
+    fn root(&self) -> &Arc<RootRef> {
+        self.root.as_ref().expect("present until the drop")
+    }
+    /// The address of the tree's root node.
+    fn address(&self) -> PtrAddress {
+        self.root().root
+    }
+}
+impl Drop for Attached {
+    /// The last holder of a tree gives its reference back. When that holder
+    /// is a tree or a cursor of a session (the usual case: a reader drops
+    /// what it read), it does so through its own session, which nobody else
+    /// is using; only what a session cannot do just now, and trees that
+    /// belong to no session (`SharedTree`), go through the database's
+    /// auxiliary session, where threads take turns.
+    fn drop(&mut self) {
+        let Some(root) = self.root.take() else {
+            return;
+        };
+        if root.slot.is_none() {
+            return;
+        }
+        // (`into_inner`: exactly one of the holders that drop at the same
+        // moment is the last)
+        if let Some(mut last) = Arc::into_inner(root) {
+            if let Some(slot) = last.slot {
+                if self.session.release_own(slot) {
+                    last.slot = None;
+                }
+            }
+            // else: `last` is dropped here and goes through the database
+        }
+    }
 }
 
 /// C++ `sal_art_ref::radix::tree`, `psitri::snapshot_for<big_engine>`: an
@@ -895,7 +978,7 @@ impl std::fmt::Debug for SharedTree {
 impl std::fmt::Debug for Tree {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
-            Some(tree) => write!(f, "Tree({:?})", tree.root.root),
+            Some(tree) => write!(f, "Tree({:?})", tree.address()),
             None => f.write_str("Tree(unattached)"),
         }
     }
@@ -906,7 +989,7 @@ impl Tree {
         Tree {
             inner: Some(Attached {
                 session: session.clone(),
-                root,
+                root: Some(root),
             }),
         }
     }
@@ -925,8 +1008,8 @@ impl Tree {
         match &self.inner {
             None => Ok(NULL_PTR_ADDRESS),
             Some(tree) => {
-                session.same_database(&tree.root)?;
-                Ok(tree.root.root)
+                session.same_database(tree.root())?;
+                Ok(tree.address())
             }
         }
     }
@@ -949,7 +1032,7 @@ impl Tree {
         length: u64,
     ) -> Result<bool> {
         let tree = self.attached()?;
-        read_range(&tree.session, tree.root.root, key, callback, offset, length)
+        read_range(&tree.session, tree.address(), key, callback, offset, length)
     }
     /// C++ `get(key, callback)`.
     pub fn get_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool> {
@@ -969,7 +1052,7 @@ impl Tree {
     /// C++ `get_subtree(key)`: the nested tree stored under `key`, held.
     pub fn get_subtree(&self, key: &[u8]) -> Result<Option<Tree>> {
         let tree = self.attached()?;
-        let root = tree.root.root;
+        let root = tree.address();
         let found = tree.session.read(|reader| {
             Ok(sa::Tree::at(reader, root)
                 .get_subtree(key)?
@@ -982,13 +1065,13 @@ impl Tree {
     /// C++ `get_any(key)`: the value of whatever kind.
     pub fn get_any(&self, key: &[u8]) -> Result<Option<AnyValue>> {
         let tree = self.attached()?;
-        read_any(&tree.session, tree.root.root, key)
+        read_any(&tree.session, tree.address(), key)
     }
     /// C++ `write_session::share(tree)` without the session: the tree as the
     /// database's, to hand to another thread.
     pub fn share(&self) -> SharedTree {
         SharedTree {
-            root: self.inner.as_ref().map(|tree| tree.root.clone()),
+            root: self.inner.as_ref().map(|tree| tree.root().clone()),
         }
     }
 }
@@ -1196,7 +1279,7 @@ impl Cursor {
         forward: bool,
         f: impl for<'a> FnOnce(&mut sa::Cursor<'a>) -> Result<bool>,
     ) -> Result<bool> {
-        let root = self.tree.root.root;
+        let root = self.tree.address();
         let ahead = &mut self.ahead;
         let landed = self.tree.session.read(|reader| {
             let mut c = sa::Tree::at(reader, root).cursor();
@@ -1252,7 +1335,7 @@ impl Cursor {
         } else {
             4
         };
-        let (root, batch) = (self.tree.root.root, self.batch);
+        let (root, batch) = (self.tree.address(), self.batch);
         let key = self.ahead.key(self.at);
         let next = &mut self.spare;
         next.clear();
@@ -1294,7 +1377,7 @@ impl Cursor {
     /// Reads at the entry the cursor is on, through a `sal_art_ref` cursor put
     /// there.
     fn here<R>(&self, f: impl for<'a> FnOnce(&sa::Cursor<'a>) -> Result<R>) -> Result<R> {
-        let root = self.tree.root.root;
+        let root = self.tree.address();
         let key = self.ahead.key(self.at);
         self.tree.session.read(|reader| {
             let mut c = sa::Tree::at(reader, root).cursor();
@@ -1447,7 +1530,7 @@ impl Cursor {
     /// C++ `share()`: the tree the cursor reads, as the database's.
     pub fn share(&self) -> SharedTree {
         SharedTree {
-            root: Some(self.tree.root.clone()),
+            root: Some(self.tree.root().clone()),
         }
     }
 
@@ -1462,7 +1545,7 @@ impl Cursor {
     ) -> Result<bool> {
         read_range(
             &self.tree.session,
-            self.tree.root.root,
+            self.tree.address(),
             key,
             callback,
             offset,
@@ -2398,5 +2481,6 @@ const _: fn() = || {
     send_and_sync::<Cursor>();
     send_and_sync::<WriteTransaction>();
     send_and_sync::<crate::View>();
+    send_and_sync::<crate::Mark>();
     send_and_sync::<crate::MergedCursor<Cursor>>();
 };

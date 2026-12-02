@@ -54,8 +54,7 @@
 use crate::alloc_header::{AllocHeader, HeaderType, SyncRootInfo};
 use crate::allocator::{
     destroy_context, now_msec, now_usec, Allocator, Object, Reader, RootWriteAttempt,
-    COMPACTOR_RESERVE_SEGMENTS,
-    METADATA_SLOTS_PER_WRITE, RESERVE_SEGMENTS, ROOT_COUNT,
+    COMPACTOR_RESERVE_SEGMENTS, METADATA_SLOTS_PER_WRITE, RESERVE_SEGMENTS, ROOT_COUNT,
 };
 use crate::config::{SyncType, CACHELINE_SIZE, SEGMENT_SIZE};
 use crate::control_block::{ControlBlock, ControlBlockData, RefError};

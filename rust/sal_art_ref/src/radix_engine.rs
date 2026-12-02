@@ -1078,7 +1078,10 @@ impl Database {
     /// [`Allocator::storage`] (C++ `database::open(dir, read_only, cfg)`: its
     /// `usage()` answers for the configuration the opener gave). Nothing else
     /// of `cfg` applies to a store that is only read.
-    pub fn open_read_only_with(dir: impl AsRef<Path>, cfg: &sal::RuntimeConfig) -> Result<Database> {
+    pub fn open_read_only_with(
+        dir: impl AsRef<Path>,
+        cfg: &sal::RuntimeConfig,
+    ) -> Result<Database> {
         let db = Self::open_read_only(dir)?;
         db.alloc.set_reported_limits(cfg);
         Ok(db)

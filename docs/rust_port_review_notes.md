@@ -4,10 +4,209 @@ Kept while the port is worked on unattended (from 2026-12-02). Newest
 decisions and open points first within each section. The plan is
 `rust_port_plan.md`.
 
+The port was made in three passes, and each section below is in three layers, newest
+first: **the third pass** (the two lines of work merged, the public interface put on
+threads, the gaps the node listed closed), **the second pass** in two worktrees at once
+("Steps 4 and 7 and recovery": threads, the compactor and recovery in `rust/sal` and
+`rust/sal_art_ref`; "Steps 3 and 8": the engine traits, `rust/psitri` and the
+transaction layer, on the single-threaded engine), and **the first** (the reader, then
+the writer). An older layer is left as it was written; where a newer one changed what
+it says, the older one says so at its head. For the state now, read the first block of
+each section, the status table, and the last two sections (what the psibase node calls,
+and what the node crates must change).
+
 ## Decisions made without you (please check)
 
+The merge, threads in the public interface, and the node's gaps (2026-12-02, third
+pass). `origin/main` (`5b3c56cf`: `rust/adb`, `rust/psitri`, written against the
+single-threaded engine) was merged into `rust-port` (`000b5514`: sessions on threads,
+the compactor, recovery), and `rust/psitri` was put on the threaded engine. The two
+blocks below this one are those two worktrees' own, left as they wrote them; where this
+pass changed what they say, it is said here and marked there.
+
+- **The merge commit builds and holds the port** (`d6cb1310`): the three textual
+  conflicts (this file: both sides kept, then made one document in the last commit;
+  the generator: both sets of modes; `sal_art_ref/src/lib.rs`: both sets of
+  re-exports) and, in the same commit, what `main` added ported to the interfaces of
+  the threaded engine, because a merge that does not compile is of no use to anyone
+  bisecting. The tests and the smaller items are the commit after it.
+- **Every handle of `psitri::big` holds an `Arc`; each session owns one `sal_art_ref`
+  session, behind a mutex.** `Database`, `WriteSession`, `ReadSession`, `Tree`,
+  `SharedTree`, `Cursor` and `WriteTransaction` are `Send + Sync` (asserted at compile
+  time in `engines/big.rs` and by doc tests on `psitri::Engine`). The mutex is not
+  there to make sessions shareable for speed (one thread at a time is inside a
+  session, as in C++); it is what lets a session's handles be `Send` at all: a tree, a
+  cursor and a transaction of one session are separate values that all reach the
+  session, and Rust cannot know that they travel together. The price is one
+  uncontended lock per call. The table "Threads" at the top of `engines/big.rs` gives
+  the Rust form of each sharing pattern of `psitriStorage.cpp`; in short: share or
+  clone the `Database`; one `WriteSession` per writing thread (it can be made on one
+  thread and used on another); one `ReadSession` per reading thread; `SharedTree`
+  between threads; `SerializedNativeAccess` is not needed for safety (a session
+  serializes its own calls), only where a *sequence* of calls must not be interleaved.
+- **A `Transaction` is not `Send`.** It holds its root's write lock from
+  `start_transaction` to `commit`, and the lock remembers the thread that took it, so
+  that a thread that asks for a root it is writing is refused instead of waiting for
+  itself. The C++ transaction is bound to its thread too, silently (it locks a
+  `std::mutex`, which must be unlocked by the thread that locked it).
+  `DeltaTransaction<BigEngine>` holds one and is therefore not `Send` either;
+  `WriteTransaction` (the editor of a tree in no root) holds no lock and is.
+- **A second writer on a root waits, as in the C++; `try_` refuses.**
+  `WriteSession::start_transaction`, `Transaction::open_root` and
+  `WriteSession::set_root` wait while a transaction of *another thread* is the root's
+  writer; `try_start_transaction` and `try_open_root` answer
+  `Error::InvalidArgument` instead. **The rule that keeps one thread from waiting for
+  itself silently:** when the root's writer is a transaction the calling thread
+  started (through any session), the call fails at once, also the waiting form. What
+  is left to the caller, as in C++: two threads that each hold one root and ask for
+  the other's (open additional roots in ascending order). While it waits a call holds
+  nothing: not its session, not a read lock (it sleeps on a counter of "a root's
+  writer has ended", with a bound of 50 ms on each sleep, so that a missed wake-up
+  would be a delay and not a hang).
+- **For that, `sal`'s per-root write lock is no longer a `std::sync::Mutex`**
+  (`RootWriteLock`: the holder's thread under a mutex, and a condition variable).
+  `RootWriter` is not a lock guard and is `Send`, which is what lets a session that
+  has transactions open move between threads. `AllocatorSession::start_transaction`
+  and `sal_art_ref::WriteSession::start_transaction` **wait now** (the second pass
+  decided "refused"; the node relies on the wait), with the same exception for the
+  calling thread; `try_start_transaction` is the old behaviour and returns
+  `Ok(None)` for "busy".
+- **`unsafe` in `psitri`: one expression** (`engines/owned_session.rs`, 125 lines with
+  its comments; the crate is `#![deny(unsafe_code)]` with that module allowed). A
+  session borrows its database, and so does a transaction kept between calls (it
+  holds the root's lock, which borrows the allocator); a handle without a lifetime
+  has to own both. The module keeps the database in an `Arc` beside the session,
+  makes the `&'static Database` the session borrows from it, and gives access to the
+  session only through `with(|state| ..)` whose closure must work for every lifetime:
+  nothing that borrows the database can be returned or stored outside. The
+  alternative was to give `sal::AllocatorSession` an `Arc<Allocator>`, which would
+  have changed every signature of `rust/sal` that the other two crates' tests use.
+  `sal_art_ref` is still `#![forbid(unsafe_code)]`.
+- **A tree owns one reference to its root on the control block; the database, not a
+  session, remembers it.** A `Tree` is that reference plus the session it reads
+  through; a `SharedTree` is the reference alone, so it is copied, moved and dropped
+  on any thread with no session (the C++ `shared_tree`). Copies share the one
+  reference (an `Arc`; the C++ takes a reference per copy). The last copy dropped
+  gives the reference back **on the dropping thread**: through its own session when
+  it is a tree or a cursor of a session that is free at that moment (the usual case,
+  a reader dropping what it read), and otherwise (a `SharedTree`, which has no
+  session, or a session that is in a call) through an auxiliary session the database
+  owns, under a mutex. The C++ posts it to its release thread; there is none here,
+  so a thread that drops the last copy of a large tree destroys it itself, and
+  threads that drop last copies of shared trees take turns. `close()` gives back
+  every reference that is still held, which is why the database keeps a list of
+  them (in 16 parts by thread, so that readers that take and drop a root per read do
+  not meet at one lock; the numbers are in the status table).
+  For this `sal_art_ref/radix_engine_mut/handles.rs` now deals in references the
+  caller owns (`root_held`, `retain_root`, `release_root`, a root read through any
+  session's `reader()`), where the first version registered a `Snapshot` in the one
+  session: see that file's documentation for what a caller must keep to.
+- **`Tree` and `SharedTree` are two types** (in `main` the second was an alias of the
+  first). Had they stayed one, a tree kept by the node for a long time would keep the
+  *session* it came from, and so one of the allocator's 64 session slots, for as long.
+  It costs the node three one-line changes (the list is at the end of this file).
+- **Reads go through the handle's session and hold its read lock for the length of
+  one call**, as a C++ call does. Nothing read outlives the call (values are copied,
+  or lent to a callback), so an idle session, tree or cursor holds no lock and does
+  not delay the compactor's reuse of segments: the caveat of the second pass ("a
+  cursor that is kept keeps the lock") is about `sal_art_ref`'s own cursors and does
+  not reach the public interface. A `Cursor` is still a tree and a key with entries
+  read ahead (now in one buffer, see the status table for what that bought).
+- **Inside a read's callback**: a write through the same session is refused with an
+  error (the C++ says "do not"); a read through it is served by the auxiliary session;
+  a read of a *transaction* of that session is refused (it needs the session); one
+  level deeper everything is refused. Handles may be dropped anywhere: a tree's
+  reference goes back at once or with the next release, a transaction dropped inside
+  a callback of its own session is aborted by the session's next call.
+- **`Database::close()`** ends every session (a call that is under way on another
+  thread finishes first), gives up every tree still held, stops and joins the
+  compactor, closes, and writes the clean record; handles still about answer with an
+  error. It is refused while a transaction or an editor is open. Dropping the last
+  handle of any kind does the same without the report.
+- **Recovery is `Database::open`'s, with the C++ default.** A read-write open of a
+  store its last owner did not close recovers it as `recover_before_use` decides
+  (`app_crash` when the process stopped, `power_loss` when the machine stopped and
+  commits are synced); `Database::open_with(dir, mode, &config, OpenOptions {
+  recovery, compactor })` is the C++ fourth argument (`RecoveryMode::{None,
+  DeferredCleanup, AppCrash, PowerLoss, FullVerify}`); `recovery_performed()` reports.
+  A read-only open of such a store is refused, as in C++.
+- **`checksum_on_commit` is passed through** (it worked in `rust/sal` since the
+  second pass; `main` could not reach it).
+- **`storage_full` is `Error::StorageFull(Box<StorageFull>)`** with the C++ fields
+  (`what`, `which`, `limit_bytes`, `size_bytes`, `disk_free_bytes`,
+  `disk_margin_bytes`, `os_error`); `Error::storage_full()` gives them,
+  `psitri::is_storage_full` is unchanged. The message and the numbers are built as
+  `throw_storage_full` builds them. A refusal for control blocks (their files cannot
+  grow) has `which = DiskSpace` and zeros, as the C++ `colo_alloc` throws it.
+- **`usage()` is `sal::StorageUsage` with the C++ `storage_usage` fields**, on a
+  database opened read-only too. Two are always 0 (`refusals_inside_writes`,
+  `background_deferrals`: not counted here). Four are not in the C++ struct and were
+  kept because code uses them: `configured_bytes`, `free_segments` (the first names of
+  `min(max_database_size, address space)` and `available_segments`), `room_segments`
+  (what admission counts as growable: the reserve may use as much of the disk margin
+  as it is large; `growable_segments` is the C++ `(limit - size) / segment`), and
+  `allocated_objects`. **A read-only open reports the limits its opener gave**, not
+  the stored ones, and the address space a writer with those limits would reserve:
+  that is what the C++ does, found by asking it (`--usage <db> ro`).
+- **The compactor runs under `psitri::big`**, started by `open` and stopped and joined
+  by `close` or the last handle's drop (`OpenOptions::compactor: false` for tools and
+  for tests that want exact sizes; `Database::compact_now`). **The threshold follows
+  the pinned-cache configuration**: `compact_pinned_unused_threshold_mb` (4 MiB) when
+  `max_pinned_cache_size_mb` is not 0, `compact_unpinned_unused_threshold_mb` (16
+  MiB) when it is 0. The second pass applied the pinned threshold to everything; but
+  the C++ pins nothing when the cache is configured to 0 (`max_count > 0` in
+  `provider_prepare_segment`), and that is the node's configuration. `enable_read_cache`,
+  `read_cache_window_sec` and the size of the pinned cache are stored in the header
+  for a C++ owner and otherwise do nothing: nothing is `mlock`ed or promoted here.
+- **A read session takes its allocator session at its first read**, not when it is
+  made (the node keeps a pool of 32; the store has 64 slots, of which the database's
+  auxiliary session and the compactor's take one each).
+- **`sal_art_ref::Transaction::remove` of a key over 1,024 bytes is a miss** now
+  (`docs/api/reference.md`); `psitri::big` no longer answers for it.
+- **`DeltaTransaction::try_commit(&mut self)`**: a commit whose writes are refused for
+  a full store leaves the transaction as it was, to be committed again, changed or
+  aborted, as the C++ `commit()` that throws does. `commit(self)` still ends the
+  transaction either way.
+- **Commit numbers are visible in the public interface** (not in the C++ one):
+  `Transaction::commit_versioned`, `WriteSession::set_root_versioned`,
+  `get_root_versioned` on both sessions. The stress test needs them to say which
+  commit a reader is looking at.
+- **The compactor's copy is made behind the allocation position and published whole**
+  (`AllocatorSession::reserve_for_copy`, `publish_reserved`), where the C++, and this
+  port until now, write the copy's header and advance the position first and the
+  content afterwards. The header carries the live object's address and sequence; a
+  process that dies before the content is there leaves it in front of bytes that are
+  not the object, in the newest segment. An app-crash recovery keeps the control
+  blocks (which point at the original) and does not look at segments, so everything
+  reads correctly; a later rebuild of the control blocks from the segments
+  (`full_verify`) takes, of two copies of one sequence, the one in the newer segment.
+  This is how the kill test of the public interface failed once in about 330 kills
+  (the C++ `--verify` read a page of zeros after its `full_verify`, on a store both
+  had read correctly before it). See the mismatches for what this says about the C++.
+- **The tests' generator runner tries again when the generator cannot lock a file**,
+  for up to three seconds, on exactly that failure. A store this process has just
+  closed can be locked for an instant longer: see the mismatches.
+- **The generator grew two modes**, in functions of their own after `recover_foreign`:
+  `--fill` (write a store until a write is refused; print the `storage_full` fields)
+  and `--usage` (open and print `usage()`).
+- **No new dependency. Stable Rust only.** ThreadSanitizer was not run: no nightly
+  toolchain is installed (`rustup toolchain list`: `stable-aarch64-apple-darwin`,
+  `1.100.0-aarch64-apple-darwin`) and none was installed.
+- **The node crates were tried in a copy** (`/tmp/psitri-node-check`: the node's
+  `rust/` without `target/`, the path of the `psitri` dependency changed to this
+  worktree, the sibling directories it refers to linked). Nothing under
+  `/Users/dlarimer/psibase-rust-node` or `/Users/dlarimer/psitri-rust-api` was
+  changed. What the node side has to change is the last section of this file.
+
+
 Steps 4 and 7, and the recovery half of step 5 (2026-12-02, second pass): readers
-beside a writer, the compactor, crash recovery.
+beside a writer, the compactor, crash recovery. (Changed by the third pass, above, and
+left as written: "`start_transaction` does not wait for the root's writer as the C++
+does: it is refused" (it waits now); "A transaction is not `Send` (it holds the root's
+write mutex)" (the engine's is `Send` now, the public interface's is not, by choice);
+"The compactor applies the pinned threshold to every segment" (only when a pinned cache
+is configured); in the API entry, the signatures of `handles.rs`, which did not exist
+in this worktree.)
 
 - **The allocator is shared by reference; a session belongs to a thread.**
   `sal::Allocator` is `Sync`; `AllocatorSession<'a>` holds `&'a Allocator` and is
@@ -168,10 +367,22 @@ beside a writer, the compactor, crash recovery.
   allocations is read once in 64 allocations (the C++ reads a counter a thread
   advances each millisecond); the compactor rebuilds a page once, not twice. No
   bounds check on data read from the mapping was removed.
+
 Steps 3 and 8 (2026-12-02): the engine traits (`rust/adb`), the public interface with the
 Large Engine behind it (`rust/psitri`), and the transaction layer. Written in a second
 worktree (branch `rust-port-api`) while threads, the compactor and recovery were worked on
 in another; the blocks headed "Steps 3 and 8" in the sections below are this worktree's.
+(Replaced by the third pass, above, and left as written: "Handles are owned and
+reference-counted ... its one `sal_art_ref` write session" and what follows from it (one
+thread, `Rc`); "One `unsafe` block pair" (it is one expression now, and does something
+else); "A second transaction on a root that has one open is an error, not a wait"; "The
+store closes when the last handle of any kind is dropped" (still so, but `close()` now
+also ends other threads' sessions); "`shared_tree` is `Tree`"; "A `commit` that fails ends
+the transaction" (`try_commit` keeps it); "`psitri::Error` is `sal::Error` ... the C++
+fields are not there"; "Removing a key over 1,024 bytes is a miss in `psitri::big`" (in
+the engine now); "Tests that the C++ runs on a second thread run on the same thread".
+What it says of the cursor, of the traits, of `DeltaStore`, `MergedCursor` and the
+transactions, of range reads and of the generator stands.)
 
 - **Handles are owned and reference-counted; a database opened for writing owns its one
   `sal_art_ref` write session.** `sal_art_ref` gives a session that borrows the database
@@ -505,6 +716,92 @@ Earlier:
 
 ## Things that did not match the C++ (behaviour, limits, layout)
 
+Found in the third pass (the merge, threads in the public interface, limits). The first
+two were found by tests that failed, once each; the next three are differences between
+the two implementations that were measured and left; the rest are about the C++
+interface as the node uses it.
+
+- **A compactor that dies in the middle of a copy leaves a store that `full_verify`
+  misreads, in the C++ as it was here.** `try_copy_node` calls `alloc_data_vage`, which
+  writes the copy's `alloc_header` (the object's own address and sequence) into the
+  destination segment and advances its allocation position, and only then
+  `passive_compact_to` fills in the content (the crash points
+  `compact:destination_allocated` and `compact:copied` are on either side). After a
+  death in between, `reset_reference_counts` (`app_crash`) leaves the control blocks as
+  they are, pointing at the original, and the store reads correctly. `recover()`
+  (`full_verify`) rebuilds them from the segments, newest segment first, and
+  `recovery_location_index::should_store` keeps the first copy of a sequence it sees:
+  the torn one. Nothing reports it: the recovery succeeds and a page is zeros (the
+  torn copy has no checksum yet, so the verification counts it as unchecked). **Shown
+  for the C++ by planting such a header by hand** in a store the C++ generator wrote
+  and closed: `--check` passes, `--verify` reads something else after its
+  `full_verify`, three times of three
+  (`logs/2026-12-02_rust-port-merge-threads/torn-copy_planted-in-a-cpp-store.txt`,
+  `plant.py`). **Not shown**: a C++ process actually dying there (the C++ was not
+  killed at its crash points, and its suite was not run). In the Rust it happened:
+  the public interface's kill test, once in about 330 kills. The Rust compactor now
+  completes the copy before it publishes it; the Rust recovery, like the C++ one,
+  still takes such a copy if a C++ compactor left it. A power-loss recovery is not
+  affected: it cuts each segment at its last sync header, and the torn copy is
+  behind the compactor's.
+- **A store that was just closed can be found locked for an instant by the next
+  opener, when the process that closed it is starting a child at that moment.** Every
+  opener takes `flock(LOCK_NB)` on each file and fails if it cannot. A child process
+  holds a copy of every descriptor its parent had open when it was created,
+  close-on-exec ones included, until its `exec` has closed them; a `flock` belongs to
+  the open file and lives as long as any copy of the descriptor. So: thread A closes
+  the store; thread B of the same process was spawning a child (anything) a moment
+  before; the next opener of the store, in any process, is refused. Measured in
+  isolation (a C program: one thread spawning `/usr/bin/true`, another opening,
+  locking and closing a file): 2,700 of 580,000 locks refused. It failed the engine's
+  stress test once (two tests of one binary each run the generator when their ten
+  seconds are over). Nothing in the engine was changed; the tests' runner tries the
+  generator again on that failure. A node that spawns processes and hands its store
+  to another process, or reopens it, could meet it.
+- **At a configured size limit the C++ refuses earlier than the Rust, and its file is
+  larger at that moment.** The same workload on both (`--fill`: values of 4 MiB into a
+  store limited to 256 MiB, eight segments): the C++ refused the 20th value with a
+  segment file of 256 MiB, the Rust the 27th with one of 128 MiB. Both keep four
+  segments back from ordinary writes. The C++ provider thread adds segments ahead of
+  the writer until the limit is reached and then counts the promise a session holds
+  against what is left (`available_segments 4 promised_segments 1` at the refusal);
+  the Rust adds a segment when a write is admitted for it and admits a write while
+  four segments would remain. So the Rust writes into four of the eight segments, the
+  C++ into three, and `size_bytes` in the error is the file's size at that moment in
+  each (a number that depends on who prepares segments when). `which`, `limit_bytes`,
+  `disk_margin_bytes` and `os_error` are equal. `tests/limits.rs` allows the count to
+  differ by eight values (a segment and a little) and the size by four segments, and
+  prints both.
+- **`usage()` of a store opened for writing was not compared field by field**: the
+  counts of free and promised segments are the provider's, which the two do
+  differently (above). Opened read-only, every field that describes the store and its
+  limits is equal between the two, on stores either wrote (17 fields; `disk_free_bytes`
+  within what the disk moved between the two readings).
+- **Copies of a C++ `shared_tree` each hold a reference; copies of the Rust one share
+  one.** Nothing a caller can see, except at the ceiling of 262,080 references to one
+  object, which the Rust cannot reach by copying a tree.
+- **A C++ read-only open reports the limits of the configuration it was given**, not
+  the stored one, and an address space of 64 GiB for a store limited to 256 MiB (what
+  a writer would reserve: four times the limit, at least 64 GiB). The Rust did neither
+  until it was asked side by side; it does both now.
+- **A C++ `transaction` must be ended on the thread that started it, and nothing says
+  so**: `start_transaction` locks `allocator::_write_mutex[root]`, a `std::mutex`, and
+  `commit` or `abort` unlocks it. The node serializes its use of a session across
+  threads (`SerializedNativeAccess`: "SAL's session contract permits serialized
+  cross-thread use"); a transaction left open across two such uses on different
+  threads would unlock a mutex its thread does not own. Whether the node ever does
+  that was not looked up. The Rust `Transaction` is not `Send`.
+- **A thread that starts a second transaction on a root it is writing deadlocks in the
+  C++** (or worse: locking a `std::mutex` twice is undefined). `docs/api/operations.md`
+  says the second writer waits; it does not say that the first writer's own thread is
+  a second writer. The Rust refuses it.
+- **A commit that fails in its sync leaves its working tree allocated** (the Rust;
+  the C++ was not checked): `sal_art_ref::Transaction::commit` hands the tree to
+  `transaction_commit`, and when that returns an error (an I/O error from `msync` or
+  `fsync`) nothing knows any more whether the root record took the reference. It is
+  a leak until the next recovery, never a dangling reference. Not reached by a test.
+
+
 Found while porting sessions, the compactor and recovery (second pass of
 2026-12-02). The first five are about the C++ itself; none was reproduced as a
 failure of the C++, each is a place where its argument has a gap.
@@ -569,6 +866,7 @@ failure of the C++, each is a place where its argument has a gap.
   may do to the roots file: the crash tests put the root record back to "never
   committed" only on a store whose writer was killed (its last header is in a
   segment that is still its session's).
+
 Steps 3 and 8 (the public interface and the transaction layer). The first is about the
 Rust writer, the rest about the C++ as it was ported.
 
@@ -577,7 +875,7 @@ Rust writer, the rest about the C++ as it was ported.
   is an ordinary miss". (Reading one is a miss in the Rust too. What the C++ engine's
   `remove` does with one was not looked up in its code.) `psitri::big` answers -1
   without asking the engine; the writer itself was left as it is, not being this
-  worktree's file to change.
+  worktree's file to change. (Third pass: the writer's `remove` answers a miss now.)
 - **A range remove with both bounds, outside a savepoint, hands every change made so far
   to the engine's transaction even when the range is empty or inverted**
   (`delta_transaction::remove_range`: `apply_to`, `drop_contents`, then the engine
@@ -688,7 +986,104 @@ two are about the C++ itself.
 
 ## Known gaps and what was not verified
 
-Steps 4 and 7 and recovery (second pass of 2026-12-02). What the earlier lists
+The state after the third pass (the merge, threads in the public interface, the node's
+gaps). This list is the current one; the lists below it are the earlier passes', left as
+written, and say at their head what of them still holds.
+
+Missing, or not as the C++ has it:
+
+- **Typed values' hooks** (`retain` / `release`), and so `adb::TypedValues`: a typed
+  value is stored and read as (type number, token) and copied and dropped as bytes.
+  Not started (it was fourth of the smaller items).
+- **The engine's own savepoints** (`transaction::sub_transaction()`, `frame`). Not
+  started. `DeltaTransaction` and `TransientTransaction` have theirs.
+- **`open_subtree` / `tree_handle` as an editor of a subtree in place, `pinned_value`,
+  `value_ref`, `count_keys`, prefix-bounded cursor operations, `set_storage_limits` on
+  an open store, `sync()` outside a commit, the legacy `get(key, std::string*)`**, the
+  Small Engine and everything under `psitri/experimental`: as before.
+- **No release thread.** The last copy of a tree is destroyed on the thread that drops
+  it, a reader's included. A tree or cursor of a session gives its reference back
+  through that session; a `SharedTree` (and anything dropped while its session is in
+  a call) through the database's one auxiliary session, under a mutex: while a large
+  tree is destroyed there, other threads that drop the last copy of a shared tree
+  wait. A node that drops a large old revision on a thread that should not stall will
+  notice.
+- **No provider thread, no read-bit decay, nothing `mlock`ed, no read cache, no hole
+  punched**: as in the second pass. A writer that needs a segment grows the file
+  itself, inside the write.
+- **`usage()`'s `refusals_inside_writes` and `background_deferrals` are always 0**
+  (not counted). `cannot_grow` and `last_reservation_error` are set only when the
+  filesystem refused a growth, which no test produced.
+- **A read of a transaction from inside a read's callback of the same session is
+  refused** (`Error::InvalidArgument`); the C++ allows reads in callbacks. Reads of
+  trees and cursors in callbacks work (one level deep).
+- **A multi-root commit is one root after another** (the C++ contract: not promised
+  atomic); a failure at the second root leaves the first published.
+- **64 sessions per store**, as in C++ (`max_threads`): a write session takes one when
+  it is made, a read session at its first read, the compactor and the database one
+  each. The 65th is an error at that call.
+- **Waiting is not fair.** Writers waiting for a root are woken together and the
+  first to ask again gets it; nothing bounds how often one writer can be overtaken.
+- **`rust/adb` and `rust/psitri` are not formatted with `rustfmt`** (they came that
+  way from `main`; `rust/sal` and `rust/sal_art_ref` are). Left, so that this pass's
+  changes to them can be read as changes.
+
+Not verified:
+
+- **No ThreadSanitizer and no Miri run**: no nightly toolchain is installed, and none
+  was installed. In their place: the stress tests (the engine's, with 6 and 16
+  readers; the public interface's, with 4 and 8), unit tests of the lock words, of
+  the control block and of the root write lock from several threads, and one
+  injected fault (an editor that does not take its own reference), which the stress
+  test reported within the first second. A data race that changes no result these
+  tests check would not have been seen.
+- **The argument for reading through another session**: a tree is read through the
+  session of the thread that reads, while the reference that keeps it alive was taken
+  by another session. It rests on the engine's reference protocol (an object is
+  changed in place only by its single owner; a held reference forces a copy) and on
+  the read lock of the reading session covering segment reuse. Argued in
+  `sal_art_ref/radix_engine_mut/handles.rs` and at `Tree::at`; checked by the stress
+  tests, not proved.
+- **The `unsafe` expression in `owned_session.rs`** was reviewed by reading (Miri
+  cannot run it: the database maps files).
+- **Recovery through the public interface was tested on kills of the process**
+  (`SIGKILL`, 12 by default and 360 in the longer runs, two writer threads on two
+  roots, `checksum_on_commit` on, `sync_mode` fsync in three of four). A power loss
+  was simulated only at the engine's level (second pass). `open_with` with each
+  `RecoveryMode` was run on a store that was closed cleanly.
+- **The torn copy** (see the mismatches): the cause was found by reading, shown for
+  the C++ rebuild by planting one, and closed in the Rust compactor with a unit test
+  of the order of its writes. After that: 10 rounds of 36 kills with the C++
+  `--verify` after each, all passed; at the rate it failed before (once in about 330
+  kills) that alone would show little. It was not shown by
+  killing a process at that instruction (there are no crash points here), and the
+  Rust recovery does not defend against a torn copy another implementation left.
+  Before the cause was known, 216 kills with the store kept did not reproduce it.
+- **A disk that is really full**: the disk bound was produced by a margin larger than
+  any disk (`min_free_disk_space = 2^50`), which refuses the first write; a
+  reservation the filesystem refuses (`os_error`, `cannot_grow`) was not produced.
+- **`close()` while other threads are in calls**: the code waits for them; no test
+  closes a database under load. Closing while a thread is being started on a new
+  session can answer "still in use".
+- **The node crates** were compiled and their offline tests run in a copy, with the
+  three changes of the last section made there: 39 of 41 tests pass, and the two that
+  fail assert that recovery and commit checksums are missing. Their tests against C++
+  material (which need captured stores) were not run, and nothing was run on several
+  threads there: the node crates are still `Rc`.
+- **The compactor's threshold with the node's configuration** (16 MiB) was run by one
+  test of the public interface (600 MB written over 3 MB of live data: the segment
+  file stayed at 128 MiB, 608 MiB without the compactor) and by the recovery test's
+  writers; the size comparison with the C++ (second pass, 384 against 512 MiB) is
+  with the default configuration, which pins and so uses 4 MiB.
+- **Only arm64 macOS**, as everything before. The numbers are smoke numbers from a
+  machine other work was using.
+
+
+Steps 4 and 7 and recovery (second pass of 2026-12-02). (Third pass: of this list,
+"`start_transaction` on a root that has a writer is refused" is closed, and "A cursor,
+a tree or a value that is kept keeps the session's read lock" is true of `sal_art_ref`
+used directly, not of `psitri::big`; "More than one writer" has a stress test now, at
+the public interface. The rest stands.) What the earlier lists
 below say is missing and now exists (sessions on several threads, a reader beside
 the writer, the compactor, segment recycling, recovery, checksums) is marked there.
 
@@ -771,9 +1166,6 @@ Not verified:
 - **The benchmark is a smoke number** on a machine that other work was using
   (the third repetition shows it).
 
-Steps 5 and 6 (the writer). (Superseded by the pass above: "Compactor", most of
-"Segment provider", "Recovery", "More than one session; a reader beside the
-writer" and "Checksums". Left as written.)
 Steps 3 and 8 (the public interface and the transaction layer):
 
 Of what the lists further down (written at steps 2 and 6) call unsupported, this step
@@ -782,7 +1174,9 @@ editor, a tree stored under a key from a tree (`upsert_subtree`), a root replace
 tree. Those lists were left as they were written.
 
 Waiting on the work in the other worktree (the trait surface is there; the Large Engine
-behind it does what one thread can):
+behind it does what one thread can). (Third pass: all of this list is closed except
+"Typed values"; "Cursors held beside a writer" is as described, and faster. Left as
+written.)
 
 - **Threads.** No handle of `psitri::big` is `Send`. The contract's "roots are
   independent: write sessions on different roots run at the same time", "a second
@@ -849,7 +1243,9 @@ Not verified:
   test files); they are tested through `rust/psitri/tests`, where a store built with
   them is also given to the C++ (`--verify`).
 
-Steps 5 and 6 (the writer):
+Steps 5 and 6 (the writer). (Superseded by the pass above: "Compactor", most of
+"Segment provider", "Recovery", "More than one session; a reader beside the
+writer" and "Checksums". Left as written.)
 
 What the C++ background threads do, and is therefore missing while the Rust owns
 a store:
@@ -994,6 +1390,27 @@ Not verified:
 
 ## Status by step
 
+Logs of the third pass of 2026-12-02 (rows 9 and 10, and the whole suite again):
+`logs/2026-12-02_rust-port-merge-threads/` (`SUMMARY.txt` says what each file is).
+`cargo-test_final.txt` is the whole workspace at the last commit of code, exit 0:
+131 tests passed, 2 ignored (the two child writers of the kill tests): adb 1; psitri 43
+(lib 4, `big_engine` 8, `conformance` 8, `delta_interop` 1, `limits` 2,
+`merged_cursor` 3, `recovery` 2, `threads` 3, `transactions` 12) and 6 doc tests; sal 16;
+sal_art_ref 62 (lib 11, `compaction` 4, `concurrent` 4, `crash` 5, `interop` 12,
+`writer_interop` 20, `writer_limits` 2, `writer_model` 1, `writer_smoke` 3) and 3 doc
+tests. The numbers of the stress, recovery and limits tests quoted in row 10 are from
+`cargo-test_psitri_nocapture.txt` (the same tests with their output shown).
+`cargo-clippy.txt`: no warnings. The first version's evidence for rows 3 and 8 is
+`logs/2026-12-02_rust-port-api/`.
+
+Two runs before that one failed, each in one test, and both failures are kept:
+`cargo-test_failed_the-lock-held-for-an-instant.txt` (the engine's stress test: the
+generator could not lock a file of a store that had just been closed) and
+`recovery_3x_failed_the-torn-copy.txt` (the kill test: the C++ read a page of zeros
+after its `full_verify`). Their causes and what was done are in the mismatches (the
+first two entries) and the decisions; `cargo-test_before-the-last-change-to-psitri.txt`
+is a whole run before either, exit 0.
+
 Logs of the second pass of 2026-12-02 (rows 4, 5, 7):
 `logs/2026-12-02_rust-port-concurrency-compaction-recovery/` (`SUMMARY.txt` says
 what each file is). `cargo-test_final.txt` is the whole suite, exit 0 (sal 13,
@@ -1007,15 +1424,113 @@ before `cargo fmt` and a change of one comment, after which everything but
 |---|---|---|
 | 1. Layout crate | done for the Large Engine and what it uses of SAL | `rust/sal`, `rust/sal_art_ref`: 102 compile-time `const _: () = assert!(...)` items, plus 13 per `allocator_state` layout from one macro (every `SAL_PIN_LAYOUT` number for both line sizes, every `static_assert(sizeof ...)` of the ported headers, field offsets); unit tests `cargo test -p sal --lib` 6 passed, `-p sal_art_ref --lib` 7 passed (bitfield decoding, node views on synthetic nodes) |
 | 2. Read-only reader, Large Engine | done; see the gaps above | `cargo test` in `rust/`: `tests/interop.rs` 12 passed. `interop_{empty,one,prefix,random100k,dense,large,multiroot,churn,commits,subtree_typed}`: 10 shapes x seeds 1,2,3 = 30 stores written by `rust/interop/cpp/psitri_interop_gen` (which first checks each against the C++ reader); per store: forward and reverse scan, `get` of every key, absent keys, 1,000 `lower_bound`/`upper_bound` probes per root with the `next`/`prev` after each, all against a `BTreeMap`; files byte-identical before and after. `refuses_stores_it_must_not_read`, `a_damaged_store_gives_errors_not_panics`. `cargo clippy --all-targets`: no warnings (one justified `allow`: `Cursor::next`). Log: `logs/2026-12-01_rust-port-reader-smoke/cargo-test.txt`. Smoke benchmark, random `get`, ns/op median of 9 passes, C++ / Rust: 2,211 keys 72 / 67; 556,940 keys 336 / 386; 96,560 keys (the 100k shape) 430 / 463 (`SUMMARY.txt` in the same directory) |
-| 3. Engine traits and conformance cases | not started | |
+| 3. Engine traits and conformance cases | done for the Large Engine. Written on one thread, against the single-threaded engine; on the threaded engine, with real threads in the three cases the C++ runs with one, since the third pass (row 10). The evidence in this row is the first version's | `rust/adb` (520 lines, no dependency, no `unsafe`): the 22 traits `KvCursor`, `MergeableCursor`, `KvTree`, `SharedSnapshot`, `KvWriter`, `KvTransaction`, `AbortableTransaction`, `KvWriteSession`, `KvReadSession`, `KvDatabase`, `OpenableDatabase`, `KvEngine`, `OpenableEngine`, `RangeReader`, `RangeCursor`, `RangeEngine`, `RootHandle`, `MultiRootTransaction`, `TreeSnapshots`, `StorableType`, `AnyValue`, `TypedValues`, each with the C++ concept it mirrors and its run-time contract. `rust/psitri`: `lib.rs` (244: `Engine`, `RangeEngine`, `EngineConfig`, `EngineTransaction`, `OpenMode`, `SyncMode`, `Error`, `ABOVE_EVERY_KEY`, `MAX_KEY_SIZE`, the `*For<E>` aliases; `BigEngine: Engine + RangeEngine` asserted at compile time), `engines/big.rs` (1,738: `BigEngine`, `Config`, `Database`, `WriteSession`, `ReadSession`, `Transaction`, `RootEditor`, `WriteTransaction`, `Tree` / `SharedTree`, `Cursor`, `AnyValue`), `engines/owned_session.rs` (94, the `unsafe`). `sal_art_ref`: `radix_engine/value_range.rs` (275: range reads), `radix_engine_mut/handles.rs` (242: detached transactions, trees in no root, `upsert_subtree`, root exchange). Evidence, `cargo test` of the whole workspace on 2026-12-02 (`logs/2026-12-02_rust-port-api/cargo-test.txt`, exit 0): **`tests/conformance.rs` 8 passed**: every case of `tests/api/conformance.cpp` that applies to the Large Engine, generic over the traits and instantiated for `BigEngine` (bytes, transactions, snapshots, bounds, reopen and read-only reopen; root exchange and multi-root rollback; value ranges with the C++ table of ten offset/length cases through a transaction, a root editor, a snapshot and a cursor, borrowed without a copy; the allocator's configuration; 65,536-byte values and the 1,024-byte key limit). Not ported from that file: the reader thread (a reader on the same thread instead), `pinned_value`, the legacy `get(key, std::string*)`, and the negative `static_assert`s on four deliberately broken bundles (two `compile_fail` doc tests say a non-engine is refused). **`tests/big_engine.rs` 7 passed**: ranges of values of 0 bytes to 70 MiB (in a page, in one allocation, in a head and chunks) through a transaction, a snapshot, a cursor's point read and a cursor's position, around every boundary between allocations (found by where the lent bytes stop being contiguous), again from a read-only open, and on the C++ generator's `large` shape (33, 40, 70 MiB as the C++ chunked them); trees in no root, subtrees (also under a 400-byte key, also empty), `primary().set_root`, `set_root(index, tree)`, the node's root list, then the store **given to the C++: `--verify` passes with objects allocated = objects reachable**, and after everything is removed and every root emptied, 0 objects allocated; the node's reads through a `PooledDeltaStore` with marks, `MergedCursor` over a tree and over `EmptyCursor`, its three seek kinds, against a model; a cursor walked in runs of 1 to 400 steps with turns; the rules of the handles (a second writer on a root, a write from a read's callback, closing, a foreign tree, typed values); a store of 8 segments that fills (`StorageFull` before anything changed, the transaction and the store usable, a `DeltaTransaction` whose commit is refused publishes nothing). Mutation check (not part of the suite): 18 deliberate faults in `MergedCursor`, `DeltaTransaction`, `DeltaStore`, `big::Cursor`, the range reads and the reference counting of `handles.rs`; the 14 that change behaviour each failed at least one test, the other 4 (in the cursor's read-ahead) only cost time. `cargo clippy --all-targets`: no warnings (`cargo-clippy.txt`; the `allow`s are `should_implement_trait` on the C++-named `next`, and `unsafe_code` for the one module) |
 | 4. Reader locking and sessions | done in one process: sessions on any number of threads, the read lock and the queue of emptied segments, snapshots taken and released on reader threads while a writer commits, root publication under the C++'s two locks. Not done: readers in another process (the C++ excludes them too) | `rust/sal`: `mapped_memory/read_lock_queue.rs` (the lock word, `set_low_bits` / `set_high_bits` as 64-bit adds, the queue), `allocator_session.rs` (lazy lock, `get_root`, `start_transaction`, `transaction_commit`), `allocator.rs` (`Reader`, the root locks); `rust/sal_art_ref`: `ReadSession`, `Snapshot`. `Send`/`Sync` asserted at compile time. Unit tests (`cargo test -p sal --lib`, 13 passed): the lock word from two threads (200,000 locks against 200,000 broadcasts), what a held lock holds back, a position behind the queue, the queue wrapping and full, a control block counted, moved and stamped from eight threads. **`tests/concurrent.rs`, 3 passed** (`cargo-test_final.txt`): 6 reader threads beside 1 writer, seeds 1, 2, 3, 10 s each, once without and once with the compactor (60 s of workload in all): per seed 1.2 to 1.7 million writer operations in 17,700 to 25,400 commits (1 in 10 transactions aborted; upserts with values in the page, in records of their own and of 40 to 240 KB, removes, range removes), 7,200 to 11,500 snapshots taken and read in full (26 to 42 million entries per seed), 1,750 to 2,770 kept snapshots read again later and released on the reader's thread; **every snapshot was the tree of the commit whose number it came with** (entry count, key order, checksum of all keys and values, a point read of every 16th key, against what the writer published for that commit); afterwards the final tree equals the model, the C++ `--verify` accepts the store, and with everything removed and released **0 objects are allocated** (and the C++ reports `objects 0 0`). In release with 16 readers, seeds 4 and 5, 15 s each, both variants: passed (`concurrent_release_16-readers.txt`: 10,100 to 21,500 snapshots per seed). `two_writers_on_two_roots`: 2 writers x 300 commits, each reading the other's root, a second transaction on a root refused; C++ `--verify`. **ThreadSanitizer and Miri: not run** (not installed; see the gaps) |
 | 5. Allocator, sync, recovery | done. Allocator, sessions, sync and commit, clean close as before; **recovery** (`app_crash`, `power_loss`, `full_verify`; `deferred_cleanup` does nothing, as in C++) and checksums are new | Earlier evidence (allocator, sync, limits): `writer_smoke` 3 passed, `writer_limits` 2 passed (the full-store test now also shows the compactor giving the space back: 4 segments freed, a 20 MB write that was refused admitted under the same limit). `rust/sal/src/recovery.rs`, `shutdown_record.rs` (process stopped / system stopped by boot session), XXH3 in `alloc_header.rs`. **`tests/crash.rs`, 5 passed** (`cargo-test_final.txt`; a second run with three times the kills on seeds 4, 5, 6: `crash_3x_seeds-4-5-6.txt`, 5 passed, 117 kills). Default run, 39 kills (`SIGKILL` 0 to 4,000 ms after the first acknowledged commit; the writer logs each commit's number with `fsync` after `commit` returns; 12 of the 39 stores had reused segments, i.e. a compactor that had run): **(1) Rust writer, Rust recovery, 15 kills** (12 with `sync_mode` fsync, 3 with none): recovery ran as `app_crash`, the root is commit R with R = last acknowledged or the one after, the tree equals the workload's model after R commits key by key, objects allocated = objects the root reaches, a write session works; **(2) the C++ `--verify` accepts each of the 15 after the Rust recovery**; **(3a) Rust writer, C++ recovery, 9 kills**: `--recover auto` reports `app_crash`, content as the model, then `--verify`, then read by the Rust; **(3b) C++ writer (`--crash-writer`), Rust recovery, 9 kills**: as (1), then `--verify`; **simulated power loss, 6 kills** of an fsync writer (control blocks overwritten with garbage, root record put back to never committed, garbage or a fabricated newer copy of an object behind each segment's last sync header): the Rust `power_loss` recovery and, on a copy, the C++ one (`--recover power_loss fsync`) rebuild the same tree, R as above; `--verify` on both. **`full_verify_refuses_a_flipped_bit`**: a store written with `checksum_on_commit` and compacted (every moved object checksummed) passes the Rust `full_verify`, the C++ `--verify` (its full_verify checks the Rust's object checksums) and `--verify-power-loss` (the Rust's sync checksums); one bit flipped in the payload of a live object with a checksum, 6 times: the Rust refuses each (`Error::Recovery`, "checksum"), the C++ refuses the first (the only one tried), and with the bit put back the store verifies again |
 | 6. Large Engine writer | done: upsert, remove, range remove, typed values, a subtree built and attached, snapshots, commit, abort; all router tiers; large values. Not done: sub-transactions, editing an existing subtree, typed hooks (see the gaps) | `rust/sal_art_ref`: `radix_engine_mut.rs`, `leaf_page_mut.rs`, `radix_nodes_mut.rs`; unit tests `cargo test -p sal_art_ref --lib` 10 passed (page operations against a model with `validate_invariants` after each; a split's halves; every router tier round-trips, grows and shrinks by the rules). `writer_interop` 20 passed, 691 s: **Rust-written stores**, the generator's 10 shapes (ported: `tests/common/shapes.rs`) x seeds 1,2,3 = 30 stores: created and filled by the Rust, `--verify` (read as written; read after `full_verify`; objects allocated = objects reachable), then 4 rounds of `--continue` (the C++ writes 200 to 1,700 operations per root in 1 to 3 commits), the Rust reads every root against the expected file (scan, reverse scan, `get` of every key, absent keys), writes as much again (upserts, removes, range removes, values up to 3 MiB) and closes, `--check`, and in rounds 0, 2 and 3 `--verify`; in round 1 the next `--continue` starts from the Rust's control blocks and segment metadata as they are. **C++-written stores**, the same 30 from the generator: opened read-write by the Rust, checked, modified, `--verify`, then the same 4 rounds. In all: 60 stores, 300 Rust read-write passes, 240 C++ `--continue`, 240 `--check`, 240 `--verify`, no difference. `writer_model` 1 passed: 3 seeds x 100,000 operations against a `BTreeMap` (upsert, remove, range remove incl. "to the end" and inverted, get, `lower_bound`/`upper_bound` with up to 5 `next`/`prev`, commit, 1 in 8 transactions aborted, about 1,050 commits, 140 aborts, 420 snapshots and 20 reopens per seed; snapshots of roots and of working trees held across later commits and read in full before release; the whole tree compared at every reopen); every router tier, pages, `key_val_node`s and chunks were in the trees (asserted); each seed's final store passes `--verify`. `writer_limits::nothing_is_left_when_everything_is_removed`: three roots filled (values of every class, 20,000 keys, a typed value, a subtree of 3,000), a snapshot of each, everything removed (by range and key by key) and committed: the snapshots still read everything and no object was freed; snapshots released: 0 objects allocated, 0 share counters, and `--verify` reports `objects 0 0`. `cargo clippy --all-targets`: no warnings (`cargo-clippy.txt`). Smoke benchmark, inserts/s and gets/s, C++ / Rust, three repetitions each: 1,000,000 inserts 1.2 to 1.6 M / 0.70 to 0.74 M, gets 2.1 to 2.5 M / 3.2 to 3.5 M; 5,000,000 inserts 0.79 to 0.89 M / 0.44 to 0.46 M, gets 1.35 to 1.47 M / 1.51 to 1.63 M; segment file after 5,000,000: 544 MiB / 9.2 GiB (`SUMMARY.txt`) |
 | 7. Compactor | done: the compactor thread, the move protocol, freed-space accounting, recycling through the read-lock queue, truncation of the free tail at close, checksums on compaction, the dispatch hint. Not done: provider and release threads, pinning, hole punching, read-cache promotion | `rust/sal/src/compactor.rs`, `segment_thread.rs`; `Allocator::take_segment` / `claim_segments` / `provider_process_recycled_segments`. **`tests/compaction.rs`, 3 passed** (`cargo-test_final.txt`): **(1)** 5,000,000 inserts with a commit every 10,000: Rust segment file **384 MiB** at close (416 MiB at most while writing), the C++ generator's (`--bench-write`, optimized build) **512 MiB**; ratio 0.75 (limit 1.5; the other three runs of the suite: 384 / 640, 384 / 576, and on a loaded machine 448 / 576 with 576 MiB at most); before the compactor: 9.2 GiB. The store then passes `--verify` with 5,000,000 keys. Without the compactor 500,000 inserts leave 544 MiB, with it 160. **(2)** the reader/writer stress with the compactor: row 4 (5 to 6 segments at most, where the same runs without it reach 92 to 121). **(3)** `--verify` after compaction: in (1), (2), and every store of `writer_interop` (20 passed, the compactor thread running in every Rust open: 60 stores, 300 Rust read-write passes alternating with 240 C++ `--continue`), `writer_model`, `writer_smoke`. **(4)** stores the C++ wrote (`churn`, `random100k`, `large`, `subtree_typed`, `dense` x seeds 1, 2, 3 = 15) compacted by `Database::compact_now(0)` twice: every object moved each time (e.g. churn-1: 27,215 objects, 2 segments emptied, segment file 192 to 64 MiB), no object lost or gained, content as expected before, between and after, `--verify`, then `--continue` and `--verify` again. Unit test: a compacted page is smaller, holds the same, and is as large as `compact_size` says. **Inserts per second** (`bench/bench_write_run1.txt`; smoke: a machine in use, three repetitions, in order): 1,000,000 inserts: before the three changes of the decisions 422 / 758 / 771 thousand, after 644 / 962 / 947, C++ 1,110 / 1,545 / 1,394; 5,000,000: before 500 / 277 / 390, after 631 / 623 / 493, C++ 930 / 911 / 313 (the third repetition of each ran beside other work). Profiles: `bench/sample_before_4M-inserts.txt` (a quarter of the writer's samples in `statvfs`), `bench/sample_after_4M-inserts.txt` (now: the path copy, and at commit the scan of dying pages for children, 18%) |
-| 8. Transactions (`delta_store`, `merged_cursor`) | not started | |
-| 9. Node | not started | |
+| 8. Transactions (`delta_store`, `merged_cursor`) | done: `DeltaStore` with marks, `freeze`, `at`, `PooledDeltaStore`, `MergedCursor` (and `EmptyCursor`), `TransientTransaction`, `DeltaTransaction` with savepoints, both paths of `remove_range` and the `bbd3c41c` fix, `apply_to`, `changed_keys`, `reset`. The store is a different data structure from the C++ one (see the decisions); its speed was not compared | `rust/psitri`: `delta_store.rs` (724), `merged_cursor.rs` (376), `transactions.rs` (528). Evidence, same run: **`tests/transactions.rs` 12 passed**: every case of `tests/api/transactions.cpp` but the benchmark, generic over the traits and instantiated for `BigEngine`: the half-open range in the engine's own, a transient and a delta transaction, inside a savepoint and outside; the bound above every key; a key over the limit refused when written; 12 seeds x 400 random operations (upsert, remove, get, both bounds, walks that change direction, a cursor held across writes, range removes, savepoints four deep) for each of the transient, the delta and the engine's own transaction against a `BTreeMap`, every read compared; a transient transaction on a tree in no root, its changes applied to a copy; 30 nested transactions folded into a delta transaction or dropped; the store read as it was at each of six marks; an empty root's cursor; a refused range remove, with a wrapper engine that refuses on request, after which point reads and cursors agree. The two cases with a second thread run on one (the "parallel" one is therefore not a test of parallelism). **`tests/delta_interop.rs` 1 passed, against the C++**: the generator's new `--delta-script <dir> <seed> <ops>` replays a seeded sequence through `psitri::delta_transaction<big_engine>` and prints every read; the Rust replays it through `DeltaTransaction<BigEngine>`; seeds 1 to 4 x 30,000 = **120,000 operations, 121,800 lines, identical** (35,596 upserts and 102 refused for a key over the limit, 14,517 removes, 16,605 point reads, 12,123 bounds each followed by up to four steps either way and past either end, 9,812 range removes of which 3,441 went to the engine's transaction, 142 from the beginning, 156 to the end and the rest empty or by single removals, 7,291 savepoints, 4,750 rollbacks, 3,605 releases, 441 closes out of order refused, 3,591 scans in both directions, 763 commits and 489 aborts each followed by a scan of the committed root, 2,479 cursors held across two later writes, 3,545 point reads through a positioned cursor followed by a step, 3,498 `changed_keys`, and the final committed state key by key). **`tests/merged_cursor.rs` 3 passed**: 600 random bases (0 to 80 keys) and deltas (0 to 120 writes, two in five of them tombstones, also for keys the base never had; some removing the whole base) over an in-memory base whose point reads move it, 100 deltas over `EmptyCursor`, and 40 Large Engine trees of up to 400 keys with a delta and a second delta stacked on the first merge: a new cursor's place, both scan directions with values, `lower_bound` and `upper_bound` of probes at, between, below and above the keys, walks of `next` and `prev` across both ends, point reads between steps, all equal to a `BTreeMap`. Unit tests `cargo test -p psitri --lib` 4 passed (the tree stays balanced, views and marks do not change, `Send + Sync`, the pool) |
+| 9. Node | not here: the node is ported in the psibase checkout (`psinode-storage`, `psinode-native`). What it calls of psitri and what of that exists is the table near the end of this file; what those crates must change to build against this is the last section | `cargo check --offline -p psinode-storage -p psinode-native --all-targets` in a copy of the node's `rust/` pointing at this worktree: 3 errors, all `expected SharedTree, found Tree` (`logs/2026-12-02_rust-port-merge-threads/node-check_as-it-is.txt`); with those three lines changed in the copy: exit 0, and `cargo test --offline --no-fail-fast` of the two crates: 39 passed, 2 failed (the two tests that assert that recovery and commit checksums are missing; `node-test_with-three-lines-changed.txt`) |
+| 10. The two lines of work merged; the public interface on threads; the node's gaps (third pass) | done: `rust/psitri` on the threaded engine; handles that are `Send + Sync` (a transaction stays on its thread); a second writer waits; recovery, `checksum_on_commit`, the fields of `storage_full` and `usage()`, and the compactor through `psitri::big`; a key over the limit removed is a miss; `try_commit`; a cursor's read-ahead in one buffer. Not done: typed values' hooks, the engine's own savepoints (see the gaps) | `rust/psitri/src/engines/big.rs` (2,486 lines), `owned_session.rs` (128, one `unsafe` expression), `sal_art_ref/src/radix_engine_mut/handles.rs` (319), `sal/src/allocator.rs` (`RootWriteLock`, `StorageUsage`, `storage_full`). `Send`/`Sync` asserted at compile time (`big.rs`, and doc tests on `psitri::Engine`, one of them `compile_fail`: a `Transaction` is not `Send`). **`tests/threads.rs`, 3 passed.** (1) what crosses threads: a write session made on one thread and used on another, a shared tree read by two threads through their own read sessions and its last copy dropped on a thread with no session (0 objects allocated afterwards), a tree, a cursor and an editor of one session used from three threads at once. (2) the waiting writer: `start_transaction`, `open_root` and `set_root` refuse a root the calling thread is writing, at once; `try_start_transaction` refuses a root another thread holds, `start_transaction` waits for it and sees what it committed; 2 and then 4 threads x 300 read-increase-write transactions on one root (every fifth also on a second root): no update lost. (3) **the stress test**, seeds 1, 2, 3, 6 s each, bounded by 4,000 commits a writer and by the clock: three write sessions on three threads and three roots, each written as the node writes it (root 0: changes kept in a `PooledDeltaStore`, folded into a copy by an editor, published by `tx.primary().set_root` and commit; root 1: an editor and `set_root`; root 2: the engine's transaction with upserts, removes, range removes, 1 in 10 aborted; values in the page, in records of their own, and of 20 to 50 KB); 4 reader threads, each with its own read session; the compactor running. Per seed: 3,520 to 3,770 commits; 3,350 to 6,180 committed roots read in full and held to what the writer recorded **for the commit whose number came with the tree** (count and a hash of every key and value); 3,270 to 3,530 shared trees handed over by the writers read forward and backward against the full model, with point reads; 1,680 to 2,930 of a writer's pending changes read through `MergedCursor` over the tree they are on; 1,690 to 1,760 `DeltaStore`s made on the reader's thread over a shared tree, with `lower_bound`, `upper_bound` and point reads; 22 million entries per seed; trees kept across later commits read again. Afterwards: every root equals its writer's model; `close`; **the C++ `--verify` accepts the store** (objects allocated = objects reachable); reopened, everything removed: **0 objects allocated**, and the C++ reports `objects 0 0`. In release with 8 readers, seeds 4 and 5, 45 s each (`threads_release_8-readers_45s.txt`): passed: 28,500 and 29,400 commits, 52,300 and 54,100 committed roots, 52,300 and 54,600 shared trees, 26,200 and 27,200 pending merges, 25,900 and 27,300 own deltas read and checked (393 and 417 million entries), the segment file at most 256 MiB. An injected fault (the editor's own reference not taken) was reported in the first second of a run (reads of freed objects) and removed. **`tests/recovery.rs`, 2 passed**: 12 kills (`SIGKILL` at a random moment up to 4 s after both roots acknowledged a commit) of a child process that writes through `psitri::big` with two threads on two roots, `checksum_on_commit` on, `sync_mode` fsync in 9 and none in 3; each store reopened with `Database::open`: a read-only open is refused; the read-write open reports `app_crash`; **each root is at its last acknowledged commit or the one after** (1 of 24 was one after), with exactly the workload's content after that many commits (81,608 commits in all); the store is written to again, closed cleanly, and **accepted by the C++ `--verify`**. With three times the kills on seeds 4, 5, 6, ten times over (`recovery_3x_seeds-4-5-6_run-1.txt` to `run-10.txt`): **360 kills, all passed** (91 of 720 roots one after; 4.2 million commits recovered). These ten rounds are after the compactor's copy was made whole before it is published; the round before that change failed at one kill of 36 (`recovery_3x_failed_the-torn-copy.txt`: the C++ read a page of zeros after its `full_verify`; cause and remedy in the mismatches). At about one failure in 330 kills before, 360 clean kills are no proof of the remedy; the unit test of the order of the compactor's writes is (`cargo test -p sal --lib compactor`). `the_recovery_modes_of_open`: a closed store opened with each of `None`, `DeferredCleanup`, `AppCrash`, `PowerLoss`, `FullVerify` through `open_with`; `recovery_performed()` says which ran. **`tests/limits.rs`, 2 passed**: against the generator's `--fill` and `--usage`. At a configured size of 256 MiB with values of 4 MiB: `which` (`configured_size`), `limit_bytes` (268,435,456), `disk_margin_bytes` and `os_error` equal; the Rust refused after 26 values with a file of 128 MiB, the C++ after 19 with 256 MiB (see the mismatches). With a disk margin no disk has: both refuse the first write, `which` `disk_space`, `limit_bytes` = `size_bytes` = 0, the margin as configured. `usage()` of each of the four stores opened read-only by both, with the limits it was made with and with others: 17 fields equal (8 comparisons). **`tests/big_engine.rs`, 8 passed** (7 before): `the_compactor_runs_under_the_public_interface` with the node's configuration: 600 MB written over 3 MB of live data, the segment file at most 128 MiB with the compactor and 608 MiB without, then compacted by hand (19 segments emptied); `try_commit` refused twice for a full store (`limit_bytes` in the error), the transaction still showing what it showed, then committed after it asked for less; removing a key of 1,025 bytes is a miss in a transaction and in an editor. **`conformance.rs` 8 and `transactions.rs` 12**: as in row 3 and row 8, with the reader thread of "bytes, transactions, snapshots, bounds, reopen", the reader thread of "a delta transaction commits exactly what it showed" and the four threads of "transient transactions run in parallel on one snapshot" as real threads. **The engine**: `sal` lib 16 passed (three new: the root write lock from several threads; where the compactor is asked to write a copy, which fails on the old order of its writes), `compaction.rs` 4 (new: pages changed after the compactor moved them, the control blocks rebuilt by both implementations), `concurrent.rs` 4 (new: four writers x 300 commits taking turns on one root with the waiting `start_transaction`; `try_start_transaction` found the root busy some dozens of times), `writer_limits` asserts the fields of a refusal; everything else as in rows 4 to 7, run again (the whole suite: 131 passed). **Smoke numbers** (a machine in use; `bench-scan.txt`, `bench-readers.txt`): a scan of 1,000,000 keys through `psitri::big::Cursor` 36 to 61 ns a key in four runs (96 before the read-ahead was put in one buffer; `sal_art_ref`'s cursor: 24), through `MergedCursor` 44 to 65; reader threads that each call `get_root` and drop the tree per read: 5.3 million reads/s with one thread, 4.8 million in all with eight (before a tree gave its reference back through its own session: 4.1 and 0.83); point reads through a tree adopted once: 10 million with one thread, 62 million in all with eight. **ThreadSanitizer: not run** (no nightly toolchain installed) |
 
 ## How to run what exists
+
+The public interface on threads, recovery, limits (third pass of 2026-12-02):
+
+```sh
+# the C++ generator (now also --fill and --usage)
+sh rust/interop/cpp/build.sh
+
+cd rust
+perl -e 'alarm 3300; exec @ARGV' cargo test                   # the workspace: about 25 minutes
+perl -e 'alarm 600; exec @ARGV' cargo clippy --all-targets    # no warnings
+perl -e 'alarm 900; exec @ARGV' cargo test -p adb -p psitri   # the public interface: under a minute
+
+# threads: what crosses them, the waiting writer, the stress test (3 seeds x 6 s by default)
+cargo test -p psitri --test threads -- --nocapture
+PSITRI_STRESS_SECS=45 PSITRI_STRESS_OPS=1000000 PSITRI_STRESS_SEEDS=4,5 PSITRI_STRESS_READERS=8 \
+  cargo test --release -p psitri --test threads -- --nocapture
+#   PSITRI_STRESS_SECS: seconds per seed (6); PSITRI_STRESS_OPS: commits per writer at most (4000);
+#   whichever comes first ends a seed
+
+# recovery through Database::open: 12 kills of a child process by default
+cargo test -p psitri --test recovery -- --nocapture
+PSITRI_CRASH_ITERATIONS=3 PSITRI_CRASH_SEEDS=4,5,6 cargo test -p psitri --test recovery -- --nocapture
+#   PSITRI_CRASH_COPY=1: keep each store as it is given to the C++ (db.before-verify), with
+#   PSITRI_INTEROP_KEEP=1 to keep the directories; build/interop needs nothing else
+
+# storage_full and usage() against the C++ (prints both sides' numbers)
+cargo test -p psitri --test limits -- --nocapture
+build/interop/psitri_interop_gen --fill /tmp/x 268435456 0 4194304 2>/dev/null
+#   <dir> <max_database_size> <min_free_disk_space> <value size>: fills <dir>/db until refused
+build/interop/psitri_interop_gen --usage /tmp/x/db ro 268435456 0 2>/dev/null   # or rw
+
+# the compactor under the public interface, try_commit, the long key
+cargo test -p psitri --test big_engine -- --nocapture
+
+# the engine: a second writer waits (and the unit tests of the lock)
+cargo test -p sal_art_ref --test concurrent a_second_writer -- --nocapture
+cargo test -p sal --lib root_write_lock
+cargo test -p sal --lib compactor            # where the compactor is asked to write a copy
+
+# what the interface costs over sal_art_ref used directly (smoke)
+cargo run --release -p psitri --example bench_scan -- /tmp/y 1000000
+
+# the node crates against this worktree, in a copy (nothing of the node is touched)
+mkdir -p /tmp/psitri-node-check && cd /Users/dlarimer/psibase-rust-node
+rsync -a --exclude target --exclude .git rust/ /tmp/psitri-node-check/rust/
+for d in external packages libraries programs wasm doc; do ln -s $PWD/$d /tmp/psitri-node-check/$d; done
+cd /tmp/psitri-node-check/rust
+sed -i '' 's#path = "../../../psitri-rust-api/rust/psitri"#path = "/Users/dlarimer/psitri-rust/rust/psitri"#' \
+    psinode-storage/Cargo.toml
+perl -e 'alarm 2400; exec @ARGV' cargo check --offline -p psinode-storage -p psinode-native --all-targets
+```
+
+A Rust program on several threads, as the node is put together:
+
+```rust
+use psitri::prelude::*;
+use psitri::{big, MergedCursor, OpenMode, PooledDeltaStore, SyncMode};
+
+let mut cfg = big::Config::default();
+cfg.set_sync_mode(SyncMode::Fsync);
+cfg.checksum_on_commit = 1;                    // as the node, whenever it syncs
+cfg.max_database_size = 64 << 30;
+let db = big::Database::open("state".as_ref(), OpenMode::CreateOrOpen, &cfg)?;   // recovers if it must
+println!("{:?} {:?}", db.recovery_performed(), db.usage()?.bound);
+
+std::thread::scope(|scope| -> Result<(), psitri::Error> {
+    let (send, receive) = std::sync::mpsc::channel::<big::SharedTree>();
+    scope.spawn({
+        let db = db.clone();
+        move || -> Result<(), psitri::Error> {
+            let reader = db.start_read_session()?;        // one per reading thread
+            for shared in receive {                       // a tree the writer handed over
+                let mut pending = PooledDeltaStore::new();
+                pending.put(b"mine", b"not committed").unwrap();
+                let mut cursor = MergedCursor::new(pending.freeze(), reader.borrow_cursor(&shared)?);
+                let mut more = cursor.seek_begin()?;
+                while more { let _ = (cursor.key().len(), cursor.value()?); more = cursor.next()?; }
+            }                                             // the last copy is dropped here
+            Ok(())
+        }
+    });
+    let writer = db.start_write_session()?;               // one per writing thread
+    let mut tx = writer.start_transaction(0)?;            // waits for another thread's writer
+    match tx.upsert(b"key", b"value") {
+        Err(e) if psitri::is_storage_full(&e) => {
+            let full = e.storage_full().unwrap();         // which, limit_bytes, size_bytes, ...
+            eprintln!("{:?} {} of {}", full.which, full.size_bytes, full.limit_bytes);
+        }
+        other => other?,
+    }
+    tx.commit()?;
+    send.send(writer.share(writer.get_root(0)?)).unwrap();
+    Ok(())
+})?;
+db.close()?;                                              // sessions end, the compactor is joined
+```
+
 
 Sessions, the compactor and recovery (second pass of 2026-12-02):
 
@@ -1081,17 +1596,11 @@ let stats = db.compact_now(0)?;      // every segment nobody writes; the thread 
 db.close()?;                         // stops the compactor, closes, writes the clean record
 ```
 
-| 3. Engine traits and conformance cases | done for the Large Engine, on one thread; threads, recovery, checksums and the compactor are the other worktree's (see the gaps and the table of the node's calls) | `rust/adb` (520 lines, no dependency, no `unsafe`): the 22 traits `KvCursor`, `MergeableCursor`, `KvTree`, `SharedSnapshot`, `KvWriter`, `KvTransaction`, `AbortableTransaction`, `KvWriteSession`, `KvReadSession`, `KvDatabase`, `OpenableDatabase`, `KvEngine`, `OpenableEngine`, `RangeReader`, `RangeCursor`, `RangeEngine`, `RootHandle`, `MultiRootTransaction`, `TreeSnapshots`, `StorableType`, `AnyValue`, `TypedValues`, each with the C++ concept it mirrors and its run-time contract. `rust/psitri`: `lib.rs` (244: `Engine`, `RangeEngine`, `EngineConfig`, `EngineTransaction`, `OpenMode`, `SyncMode`, `Error`, `ABOVE_EVERY_KEY`, `MAX_KEY_SIZE`, the `*For<E>` aliases; `BigEngine: Engine + RangeEngine` asserted at compile time), `engines/big.rs` (1,738: `BigEngine`, `Config`, `Database`, `WriteSession`, `ReadSession`, `Transaction`, `RootEditor`, `WriteTransaction`, `Tree` / `SharedTree`, `Cursor`, `AnyValue`), `engines/owned_session.rs` (94, the `unsafe`). `sal_art_ref`: `radix_engine/value_range.rs` (275: range reads), `radix_engine_mut/handles.rs` (242: detached transactions, trees in no root, `upsert_subtree`, root exchange). Evidence, `cargo test` of the whole workspace on 2026-12-02 (`logs/2026-12-02_rust-port-api/cargo-test.txt`, exit 0): **`tests/conformance.rs` 8 passed**: every case of `tests/api/conformance.cpp` that applies to the Large Engine, generic over the traits and instantiated for `BigEngine` (bytes, transactions, snapshots, bounds, reopen and read-only reopen; root exchange and multi-root rollback; value ranges with the C++ table of ten offset/length cases through a transaction, a root editor, a snapshot and a cursor, borrowed without a copy; the allocator's configuration; 65,536-byte values and the 1,024-byte key limit). Not ported from that file: the reader thread (a reader on the same thread instead), `pinned_value`, the legacy `get(key, std::string*)`, and the negative `static_assert`s on four deliberately broken bundles (two `compile_fail` doc tests say a non-engine is refused). **`tests/big_engine.rs` 7 passed**: ranges of values of 0 bytes to 70 MiB (in a page, in one allocation, in a head and chunks) through a transaction, a snapshot, a cursor's point read and a cursor's position, around every boundary between allocations (found by where the lent bytes stop being contiguous), again from a read-only open, and on the C++ generator's `large` shape (33, 40, 70 MiB as the C++ chunked them); trees in no root, subtrees (also under a 400-byte key, also empty), `primary().set_root`, `set_root(index, tree)`, the node's root list, then the store **given to the C++: `--verify` passes with objects allocated = objects reachable**, and after everything is removed and every root emptied, 0 objects allocated; the node's reads through a `PooledDeltaStore` with marks, `MergedCursor` over a tree and over `EmptyCursor`, its three seek kinds, against a model; a cursor walked in runs of 1 to 400 steps with turns; the rules of the handles (a second writer on a root, a write from a read's callback, closing, a foreign tree, typed values); a store of 8 segments that fills (`StorageFull` before anything changed, the transaction and the store usable, a `DeltaTransaction` whose commit is refused publishes nothing). Mutation check (not part of the suite): 18 deliberate faults in `MergedCursor`, `DeltaTransaction`, `DeltaStore`, `big::Cursor`, the range reads and the reference counting of `handles.rs`; the 14 that change behaviour each failed at least one test, the other 4 (in the cursor's read-ahead) only cost time. `cargo clippy --all-targets`: no warnings (`cargo-clippy.txt`; the `allow`s are `should_implement_trait` on the C++-named `next`, and `unsafe_code` for the one module) |
-| 4. Reader locking and sessions | not started | |
-| 5. Allocator, sync, recovery | allocator, sessions (one at a time), sync and commit, clean close: done. Recovery: not started | `rust/sal`: `allocator.rs` (create/open/close, segments, roots, limits), `allocator_session.rs` (allocation, `modify`, reference counts, admission, `segment::sync`, commit), `block_allocator.rs`, `control_block_alloc.rs`, `implicit_ref_pool.rs`, `shutdown_record.rs`. Evidence, all in `cargo test` of 2026-12-02 (`logs/2026-12-02_rust-port-writer-smoke/cargo-test.txt`, 786 s, exit 0; every store below is judged by the C++ generator built with assertions on): `writer_smoke` 3 passed: an empty store created, reopened and closed by the Rust is accepted by `--verify` with 0 objects; a store of three rounds of 4,000 upserts (one aborted) likewise, 320 objects allocated and 320 reachable; stores written with `sync_mode` fsync, msync_sync and none (36 commits over 3 opens each, a 34 MiB value, updates and removes of synced pages) pass `--verify-power-loss` (roots rebuilt from the Rust's sync headers) and then `--verify`; a new `header` file is the C++ constructor's byte for byte. `writer_limits::a_full_store_refuses_writes_and_nothing_else`: `max_database_size` of 8 segments; refused with `StorageFull` after 119 MiB, before anything changed (transaction usable, reads as before); commits and reads go on; a remove takes a segment of the reserve, which ordinary writes do not get; 62 single removes and a range remove succeed; refused again after a reopen with the same limit; `--verify` passes; with the limit raised the Rust writes again and `--verify` passes |
-| 6. Large Engine writer | done: upsert, remove, range remove, typed values, a subtree built and attached, snapshots, commit, abort; all router tiers; large values. Not done: sub-transactions, editing an existing subtree, typed hooks (see the gaps) | `rust/sal_art_ref`: `radix_engine_mut.rs`, `leaf_page_mut.rs`, `radix_nodes_mut.rs`; unit tests `cargo test -p sal_art_ref --lib` 10 passed (page operations against a model with `validate_invariants` after each; a split's halves; every router tier round-trips, grows and shrinks by the rules). `writer_interop` 20 passed, 691 s: **Rust-written stores**, the generator's 10 shapes (ported: `tests/common/shapes.rs`) x seeds 1,2,3 = 30 stores: created and filled by the Rust, `--verify` (read as written; read after `full_verify`; objects allocated = objects reachable), then 4 rounds of `--continue` (the C++ writes 200 to 1,700 operations per root in 1 to 3 commits), the Rust reads every root against the expected file (scan, reverse scan, `get` of every key, absent keys), writes as much again (upserts, removes, range removes, values up to 3 MiB) and closes, `--check`, and in rounds 0, 2 and 3 `--verify`; in round 1 the next `--continue` starts from the Rust's control blocks and segment metadata as they are. **C++-written stores**, the same 30 from the generator: opened read-write by the Rust, checked, modified, `--verify`, then the same 4 rounds. In all: 60 stores, 300 Rust read-write passes, 240 C++ `--continue`, 240 `--check`, 240 `--verify`, no difference. `writer_model` 1 passed: 3 seeds x 100,000 operations against a `BTreeMap` (upsert, remove, range remove incl. "to the end" and inverted, get, `lower_bound`/`upper_bound` with up to 5 `next`/`prev`, commit, 1 in 8 transactions aborted, about 1,050 commits, 140 aborts, 420 snapshots and 20 reopens per seed; snapshots of roots and of working trees held across later commits and read in full before release; the whole tree compared at every reopen); every router tier, pages, `key_val_node`s and chunks were in the trees (asserted); each seed's final store passes `--verify`. `writer_limits::nothing_is_left_when_everything_is_removed`: three roots filled (values of every class, 20,000 keys, a typed value, a subtree of 3,000), a snapshot of each, everything removed (by range and key by key) and committed: the snapshots still read everything and no object was freed; snapshots released: 0 objects allocated, 0 share counters, and `--verify` reports `objects 0 0`. `cargo clippy --all-targets`: no warnings (`cargo-clippy.txt`). Smoke benchmark, inserts/s and gets/s, C++ / Rust, three repetitions each: 1,000,000 inserts 1.2 to 1.6 M / 0.70 to 0.74 M, gets 2.1 to 2.5 M / 3.2 to 3.5 M; 5,000,000 inserts 0.79 to 0.89 M / 0.44 to 0.46 M, gets 1.35 to 1.47 M / 1.51 to 1.63 M; segment file after 5,000,000: 544 MiB / 9.2 GiB (`SUMMARY.txt`) |
-| 7. Compactor | not started | |
-| 8. Transactions (`delta_store`, `merged_cursor`) | done: `DeltaStore` with marks, `freeze`, `at`, `PooledDeltaStore`, `MergedCursor` (and `EmptyCursor`), `TransientTransaction`, `DeltaTransaction` with savepoints, both paths of `remove_range` and the `bbd3c41c` fix, `apply_to`, `changed_keys`, `reset`. The store is a different data structure from the C++ one (see the decisions); its speed was not compared | `rust/psitri`: `delta_store.rs` (724), `merged_cursor.rs` (376), `transactions.rs` (528). Evidence, same run: **`tests/transactions.rs` 12 passed**: every case of `tests/api/transactions.cpp` but the benchmark, generic over the traits and instantiated for `BigEngine`: the half-open range in the engine's own, a transient and a delta transaction, inside a savepoint and outside; the bound above every key; a key over the limit refused when written; 12 seeds x 400 random operations (upsert, remove, get, both bounds, walks that change direction, a cursor held across writes, range removes, savepoints four deep) for each of the transient, the delta and the engine's own transaction against a `BTreeMap`, every read compared; a transient transaction on a tree in no root, its changes applied to a copy; 30 nested transactions folded into a delta transaction or dropped; the store read as it was at each of six marks; an empty root's cursor; a refused range remove, with a wrapper engine that refuses on request, after which point reads and cursors agree. The two cases with a second thread run on one (the "parallel" one is therefore not a test of parallelism). **`tests/delta_interop.rs` 1 passed, against the C++**: the generator's new `--delta-script <dir> <seed> <ops>` replays a seeded sequence through `psitri::delta_transaction<big_engine>` and prints every read; the Rust replays it through `DeltaTransaction<BigEngine>`; seeds 1 to 4 x 30,000 = **120,000 operations, 121,800 lines, identical** (35,596 upserts and 102 refused for a key over the limit, 14,517 removes, 16,605 point reads, 12,123 bounds each followed by up to four steps either way and past either end, 9,812 range removes of which 3,441 went to the engine's transaction, 142 from the beginning, 156 to the end and the rest empty or by single removals, 7,291 savepoints, 4,750 rollbacks, 3,605 releases, 441 closes out of order refused, 3,591 scans in both directions, 763 commits and 489 aborts each followed by a scan of the committed root, 2,479 cursors held across two later writes, 3,545 point reads through a positioned cursor followed by a step, 3,498 `changed_keys`, and the final committed state key by key). **`tests/merged_cursor.rs` 3 passed**: 600 random bases (0 to 80 keys) and deltas (0 to 120 writes, two in five of them tombstones, also for keys the base never had; some removing the whole base) over an in-memory base whose point reads move it, 100 deltas over `EmptyCursor`, and 40 Large Engine trees of up to 400 keys with a delta and a second delta stacked on the first merge: a new cursor's place, both scan directions with values, `lower_bound` and `upper_bound` of probes at, between, below and above the keys, walks of `next` and `prev` across both ends, point reads between steps, all equal to a `BTreeMap`. Unit tests `cargo test -p psitri --lib` 4 passed (the tree stays balanced, views and marks do not change, `Send + Sync`, the pool) |
-| 9. Node | not started. What it calls of psitri, and what of that exists, is the table at the end of this file | |
-
-## How to run what exists
-
-The engine traits, the public interface and the transaction layer (steps 3 and 8):
+The engine traits, the public interface and the transaction layer (steps 3 and 8; the
+numbers of `bench_scan` below are the first version's, the third pass's are in the
+status table; of the table of changed files, the functions listed for `handles.rs` are
+the first version's too: that file now deals in references the caller owns, and its
+documentation lists what it has):
 
 ```sh
 # the C++ generator; it now also needs libraries/art (for <psitri/transactions.hpp>)
@@ -1272,51 +1781,117 @@ aborted transaction, and a close and reopen after each round), `subtree_typed`
 (subtrees of 0, 1, 7, 300 and 20,000 keys, one under a 400-byte key; typed
 values in the page and in records of their own).
 
+
 ## What the psibase node calls, and the Rust equivalent
 
-From `libraries/psibase/native/src/psitriStorage.cpp` of the `psibase-rust-plan` checkout
+From `libraries/psibase/native/src/psitriStorage.cpp` of the `psibase-rust-node` checkout
 (read only). `usePsitri.cpp` calls psitri through that file's `storage::` wrapper and
-nothing of psitri directly. "present" was there at psitri `22b25c44`; "added" is from
-`rust/adb`, `rust/psitri` and the two new modules of `sal_art_ref`; "waiting" names what
-it waits on. The node's `Engine` is `psitri::big_engine`.
+nothing of psitri directly. The node's `Engine` is `psitri::big_engine`. "there" means
+present and tested in `rust/psitri/tests`; the state column names the test where it is
+not obvious. Rows that waited on threads, recovery, checksums, the numbers of
+`storage_full` and `usage()`, or the compactor in the first version of this table are
+marked **(third pass)**.
 
 | The node's call (C++) | Rust (`psitri::big` unless said) | State |
 |---|---|---|
-| `static_assert(psitri::engine<Engine>)`, `psitri::range_engine<Engine>` | `psitri::Engine`, `psitri::RangeEngine`, asserted for `BigEngine` in `psitri/src/lib.rs` | added |
-| the `requires` block: `create_temporary_tree`, `start_write_transaction(tree).get_tree()`, `upsert_subtree(k, tree)`, `start_transaction(0).primary().set_root(tree)` | the same names; all four used in `tests/big_engine.rs` | added |
-| `Engine::database::open(path, open_mode::{read_only, create_only, open_existing}, cfg)` | `Database::open(dir, OpenMode::{ReadOnly, CreateOnly, OpenExisting}, &cfg)` | added; an unclean store is refused (**waiting: recovery**) |
-| `Engine::database::closed_cleanly(path)` | `Database::closed_cleanly(dir)` | added |
-| `cfg.sync_mode = none / fsync / full` | `cfg.set_sync_mode(SyncMode::...)` (`EngineConfig`) | added; `full` never run |
-| `cfg.checksum_on_commit = (sync != none)` | the field exists (`Config` derefs to `sal::RuntimeConfig`); a session with it set is refused | **missing: checksums** (`rust/sal`) |
-| `cfg.enable_read_cache = false`, `cfg.max_pinned_cache_size_mb = 0` | the fields; nothing is cached or pinned by the Rust in any case | added |
-| `cfg.max_database_size`, `cfg.min_free_disk_space` | the fields; honoured by `rust/sal`'s admission | added (tested: `a_full_store_refuses_the_write_and_keeps_the_transaction`) |
-| `catch (const psitri::storage_full& e)` reading `e.which`, `limit_bytes`, `size_bytes`, `disk_free_bytes`, `disk_margin_bytes` | `Err(e)` with `psitri::is_storage_full(&e)`; `Error::StorageFull { what: String }` | partly: the error and its timing (before anything changed) are there, **the numbers are missing** (`rust/sal`) |
-| `engine->usage()`: `size_bytes`, `limit_bytes`, `bound`, `blocks_reserved` | `Database::usage()` -> `sal::StorageUsage { size_bytes, configured_bytes, free_segments, growable_segments, allocated_objects }` | partly: **`limit_bytes`, `bound`, `blocks_reserved` missing** |
-| `engine->start_write_session()` (three of them: the chain's writer, the cache root's writer thread, each owned writer) | `Database::start_write_session()`: every one is a handle on the database's one session | added for one thread; **waiting: threads** |
-| `engine->start_read_session()`, one per reading thread and a pool of 32 | `Database::start_read_session()` | added for one thread; **waiting: threads** |
-| `SerializedNativeAccess` (one gate; "SAL's session contract permits serialized cross-thread use") | the handles are not `Send`: there is nothing to serialize | **waiting: threads** |
-| `writer.reset(); engine.reset()` | dropping the last handle, or `Database::close()` (reports errors) | added |
-| `ws->start_transaction(0)`, `tx.upsert(k, v)`, `tx.commit()` | `start_transaction(0)`, `upsert`, `commit(self)` | added (over `sal_art_ref`'s, present) |
-| `tx.primary().set_root(tree)` | `tx.primary().set_root(tree)` (`RootEditor`, `adb::RootHandle`) | added |
-| `ws->get_root(i)` (`Snapshot`, `psitri::snapshot_for<Engine>`), `.get<std::string>(key)` | `get_root(i)` -> `Tree` (`SnapshotFor<BigEngine>`), `Tree::get(key)` | added |
-| `ws->create_temporary_tree()` | `create_temporary_tree()` | added |
-| `ws->start_write_transaction(tree)`: `edit.upsert`, `edit.remove`, `edit.upsert_subtree(key, tree)`, `edit.get_tree()` | `start_write_transaction(tree)` -> `WriteTransaction` with the same four | added |
-| `ws->set_root(index, tree)` (published, not flushed) | `set_root(index, &tree)`; `set_root_synced` for the C++ third argument | added |
-| `ws->adopt(shared_tree)`, `ws->share(tree)`, `Engine::shared_tree` copied and dropped on any thread | `adopt`, `share`, `SharedTree` (an alias of `Tree`) | added in name; **waiting: threads** for what makes it a different type |
-| `rs->create_cursor(root)`, `rs->get_root(root)`, `rs->borrow_cursor(shared_tree)` | the same three | added |
-| cursor: `lower_bound`, `prev`, `seek_last`, `seek_begin`, `next`, `key`, `is_subtree` | the same (`adb::MergeableCursor`) | added (over `sal_art_ref`'s, present); a seek is a descent, a scan reads ahead in batches |
-| cursor: `value<std::string>()`, `get<std::string>(key)`, `get(key, callback)`, `get_value(callback)` | `value()`, `get(key)`, `get_with(key, callback)`, `get_value(callback)` | added |
-| cursor: `value_size()` (negative for a subtree) | `value_size()` -> `Option<u64>` (`None` for a subtree) | added (`sal_art_ref`: new) |
-| cursor: `subtree_cursor()`, `subtree_shared()` | `subtree_cursor()`, `subtree()` | added |
-| `psitri::pooled_delta_store`: `put`, `erase`, `find` (`entry->removed`, `entry->value()`), `empty`, `bytes`, `clear` | `PooledDeltaStore` (derefs to `DeltaStore`): the same | added |
-| `store->save()` -> `mark{root, size}`, `store->restore({root, size})`, `store->at({root, size})`, `store->freeze()` | `save()` -> `Mark`, `restore(&mark)`, `at(&mark)`, `freeze()` | added; **a `Mark` is a handle that owns what it marks, not two integers**: the node's `storage::delta::mark` has to hold one |
-| `for (it = pending.begin(); it != end; ++it)`: `it.key()`, `it.value().removed`, `it.value().value()` | `let mut it = view.begin(); while !it.is_end() { it.key(); it.value().removed; it.value().value(); it.advance(); }` or `view.for_each` | added |
-| `psitri::merged_cursor<Cursor>(store->freeze(), session.borrow_cursor(tree))` | `MergedCursor::new(store.freeze(), session.borrow_cursor(&tree)?)` | added |
-| `psitri::merged_cursor<EmptyCursor>` with the node's own `EmptyCursor` | `MergedCursor::new(view, psitri::EmptyCursor)` | added |
-| the node's `seek` kinds through either cursor (`lower_bound`; `lower_bound` then `prev`, else `seek_last`; the same from `prefixEnd`) | the same calls; `tests/big_engine.rs::the_nodes_reads_through_changes_kept_aside` runs all three against a model | added |
-| a store the node's last run did not close ("recovered by the engine on the next read-write open") | refused | **waiting: recovery** |
-| space given back after trees are dropped (the node drops old revisions) | counted, not reused | **waiting: compactor** |
+| `static_assert(psitri::engine<Engine>)`, `psitri::range_engine<Engine>` | `psitri::Engine`, `psitri::RangeEngine`, asserted for `BigEngine` in `psitri/src/lib.rs` | there |
+| the `requires` block: `create_temporary_tree`, `start_write_transaction(tree).get_tree()`, `upsert_subtree(k, tree)`, `start_transaction(0).primary().set_root(tree)` | the same names; all four used in `tests/big_engine.rs` and in the stress test | there |
+| `Engine::database::open(path, open_mode::{read_only, create_only, open_existing}, cfg)` | `Database::open(dir, OpenMode::{ReadOnly, CreateOnly, OpenExisting}, &cfg)`; `open_with(.., OpenOptions { recovery, compactor })` for the C++ fourth argument | there |
+| a store the node's last run did not close ("recovered by the engine on the next read-write open") | recovered by `open`, as `recover_before_use` decides; `recovery_performed()`; a read-only open refuses it | there **(third pass)**: `tests/recovery.rs` |
+| `Engine::database::closed_cleanly(path)` | `Database::closed_cleanly(dir)` | there |
+| `cfg.sync_mode = none / fsync / full` | `cfg.set_sync_mode(SyncMode::...)` (`EngineConfig`) | there; `full` never run |
+| `cfg.checksum_on_commit = (sync != none)` | the field (`Config` derefs to `sal::RuntimeConfig`): each commit's sync header carries a checksum | there **(third pass)**: on in every store of `tests/recovery.rs`; the C++ verifies those stores |
+| `cfg.enable_read_cache = false`, `cfg.max_pinned_cache_size_mb = 0` | the fields. Nothing is cached or pinned by the Rust; `max_pinned_cache_size_mb = 0` selects the compactor's unpinned threshold, as in C++ | there **(third pass)** |
+| `cfg.max_database_size`, `cfg.min_free_disk_space` | the fields; honoured by admission | there (`tests/limits.rs`, `a_full_store_refuses_the_write_and_keeps_the_transaction`) |
+| `catch (const psitri::storage_full& e)` reading `e.which`, `limit_bytes`, `size_bytes`, `disk_free_bytes`, `disk_margin_bytes` | `Err(e)` with `psitri::is_storage_full(&e)`; `e.storage_full()` gives `big::StorageFull { what, which, limit_bytes, size_bytes, disk_free_bytes, disk_margin_bytes, os_error }` | there **(third pass)**: compared with the C++ for both bounds; `size_bytes` at a size limit differs by the provider's behaviour (see the mismatches) |
+| `engine->usage()`: `size_bytes`, `limit_bytes`, `bound`, `blocks_reserved` | `Database::usage()` -> `big::StorageUsage` with the C++ fields, on a read-only database too | there **(third pass)**: 17 fields equal to the C++'s on stores either wrote, read-only |
+| `engine->start_write_session()` (three of them: the chain's writer, the cache root's writer thread, each owned writer) | `Database::start_write_session()`: a session of its own each time, `Send + Sync` | there **(third pass)**: three on three threads in the stress test |
+| `engine->start_read_session()`, one per reading thread and a pool of 32 | `Database::start_read_session()`: a session of its own, taken at the first read | there **(third pass)** |
+| `SerializedNativeAccess` (one gate; "SAL's session contract permits serialized cross-thread use") | a session serializes its own calls; a `Mutex` around it only where a sequence of calls must not interleave | there **(third pass)**: a session, a tree, a cursor and an editor used from other threads in `the_handles_cross_threads_as_the_node_moves_them` |
+| a second `start_transaction` on a root (the node relies on the wait) | `start_transaction` waits for another thread's writer; `try_start_transaction` refuses; the calling thread's own writer is an error | there **(third pass)**: `a_second_writer_waits_for_the_first` |
+| `writer.reset(); engine.reset()` | dropping the last handle, or `Database::close()` (reports errors; ends the sessions and joins the compactor) | there |
+| `ws->start_transaction(0)`, `tx.upsert(k, v)`, `tx.commit()` | `start_transaction(0)`, `upsert`, `commit(self)` | there |
+| `tx.primary().set_root(tree)` | `tx.primary().set_root(tree)` (`RootEditor`, `adb::RootHandle`) | there |
+| `ws->get_root(i)` (`Snapshot`, `psitri::snapshot_for<Engine>`), `.get<std::string>(key)` | `get_root(i)` -> `Tree` (`SnapshotFor<BigEngine>`), `Tree::get(key)` | there |
+| `ws->create_temporary_tree()` | `create_temporary_tree()` | there |
+| `ws->start_write_transaction(tree)`: `edit.upsert`, `edit.remove`, `edit.upsert_subtree(key, tree)`, `edit.get_tree()` | `start_write_transaction(tree)` -> `WriteTransaction` with the same four | there |
+| `ws->set_root(index, tree)` (published, not flushed) | `set_root(index, &tree)`; `set_root_synced` for the C++ third argument; waits for the root's writer as the C++ does | there |
+| `ws->adopt(shared_tree)`, `ws->share(tree)`, `Engine::shared_tree` copied and dropped on any thread | `adopt(&shared)`, `share(tree)`, `SharedTree`: a type of its own, `Send + Sync`, bound to the database | there **(third pass)**; **the node must change three lines** (last section) |
+| `rs->create_cursor(root)`, `rs->get_root(root)`, `rs->borrow_cursor(shared_tree)` | the same three; `rs.adopt(&shared)` for a tree of the reader's session | there |
+| cursor: `lower_bound`, `prev`, `seek_last`, `seek_begin`, `next`, `key`, `is_subtree` | the same (`adb::MergeableCursor`) | there; a seek is a descent, a scan reads ahead in batches (36 ns a key against 24 for `sal_art_ref`'s cursor, smoke) |
+| cursor: `value<std::string>()`, `get<std::string>(key)`, `get(key, callback)`, `get_value(callback)` | `value()`, `get(key)`, `get_with(key, callback)`, `get_value(callback)` | there |
+| cursor: `value_size()` (negative for a subtree) | `value_size()` -> `Option<u64>` (`None` for a subtree) | there |
+| cursor: `subtree_cursor()`, `subtree_shared()` | `subtree_cursor()`, `subtree_shared()` (and `subtree()` for a tree of the cursor's session) | there |
+| `psitri::pooled_delta_store`: `put`, `erase`, `find` (`entry->removed`, `entry->value()`), `empty`, `bytes`, `clear` | `PooledDeltaStore` (derefs to `DeltaStore`): the same | there |
+| `store->save()` -> `mark{root, size}`, `store->restore({root, size})`, `store->at({root, size})`, `store->freeze()` | `save()` -> `Mark`, `restore(&mark)`, `at(&mark)`, `freeze()` | there; **a `Mark` is a handle that owns what it marks, not two integers** |
+| `for (it = pending.begin(); it != end; ++it)`: `it.key()`, `it.value().removed`, `it.value().value()` | `let mut it = view.begin(); while !it.is_end() { it.key(); it.value().removed; it.value().value(); it.advance(); }` or `view.for_each` | there |
+| `psitri::merged_cursor<Cursor>(store->freeze(), session.borrow_cursor(tree))` | `MergedCursor::new(store.freeze(), session.borrow_cursor(&tree)?)`; a `View` is `Send + Sync`, so a writer's pending changes can be read on a reader's thread | there; on reader threads in the stress test **(third pass)** |
+| `psitri::merged_cursor<EmptyCursor>` with the node's own `EmptyCursor` | `MergedCursor::new(view, psitri::EmptyCursor)` | there |
+| the node's `seek` kinds through either cursor (`lower_bound`; `lower_bound` then `prev`, else `seek_last`; the same from `prefixEnd`) | the same calls; `tests/big_engine.rs::the_nodes_reads_through_changes_kept_aside` runs all three against a model | there |
+| space given back after trees are dropped (the node drops old revisions) | the compactor runs from `open` to `close`; a dropped tree's objects are freed on the dropping thread | there **(third pass)**: `the_compactor_runs_under_the_public_interface`; no release thread (see the gaps) |
 
 Not called by the node, ported because the task asked: `delta_transaction`,
 `transient_transaction`, their savepoints, `remove_range`, `apply_to`, `changed_keys`,
 `reset`; range reads (the node only asserts `range_engine`); `open_root`.
+
+## What the node crates must change
+
+`psinode-storage` and `psinode-native` were compiled against this worktree in a copy
+(see "How to run"). **Compile errors: three, all of one kind.** With them fixed, both
+crates and all their targets compile, and 39 of their 41 offline tests pass.
+
+| # | Where (`psinode-storage/src/psitri_storage.rs`) | Error | Change |
+|---|---|---|---|
+| 1 | `:437` `Some(tree) => roots[i as usize] = retain(state, tree),` (`tree` from `list.subtree()?`) | `expected SharedTree, found Tree` | `retain(state, tree.share())`, or ask the cursor for it: `list.subtree_shared()?` (the C++ name) |
+| 2 | `:1328` `top = retain(&state, reader.get_root(TOP_ROOT_INDEX)?);` | the same (`?` cannot convert `Tree` to `SharedTree`) | `reader.get_root(TOP_ROOT_INDEX)?.share()` |
+| 3 | `:1329` `local = retain(&state, reader.get_root(LOCAL_ROOT_INDEX)?);` | the same | `reader.get_root(LOCAL_ROOT_INDEX)?.share()` |
+
+The reason: `big::SharedTree` was an alias of `big::Tree` and is now a type of its own
+(a tree that belongs to the database, with no session: `Send + Sync`, dropped on any
+thread). `Tree::share(&self)`, `WriteSession::share(tree)`, `Cursor::share()` and
+`Cursor::subtree_shared()` give one; `WriteSession::adopt(&shared)`,
+`ReadSession::adopt(&shared)` and `ReadSession::borrow_cursor(&shared)` take one. Every
+other name and signature the two crates use is as it was (`Database::open`,
+`closed_cleanly`, `usage`, `start_write_session`, `start_read_session`, `get_root`,
+`create_cursor`, `borrow_cursor`, `adopt`, `share`, `create_temporary_tree`,
+`start_write_transaction`, `get_tree`, `upsert_subtree`, `set_root`,
+`tx.primary().set_root`, `subtree`, `subtree_cursor`, `is_storage_full`, the delta
+store and the merged cursor).
+
+Two of the node's tests fail afterwards because they assert gaps that are closed, and
+say so themselves (`psinode-storage/tests/storage_contract.rs`):
+
+| Test | Asserts | Now |
+|---|---|---|
+| `durability_levels` (`:612`) | an open with `Durability::Flush` (so `checksum_on_commit`) is refused: "the engine accepted checksum_on_commit: remove allow_sync_without_checksums" | the open succeeds. `DatabaseConfig::allow_sync_without_checksums` can go |
+| `a_store_that_was_not_closed_is_refused_and_left_as_it_is` (`:728`) | a read-write open of a store without a clean `shutdown` record is refused: "the engine recovered an unclean store" | it is recovered (`db.recovery_performed()` says how). A read-only open is still refused, with the same error |
+
+What the node side can now do, and does not have to for the crates to compile:
+
+- **`Rc` to `Arc`, the cells to mutexes** (NOTES.md, deviation 1): `big::Database`,
+  `WriteSession`, `ReadSession`, `Tree`, `SharedTree`, `Cursor`, `WriteTransaction`,
+  `psitri::View`, `Mark` and `MergedCursor<big::Cursor>` are `Send + Sync`. A
+  `big::Transaction` is not `Send` (nor is `DeltaTransaction<BigEngine>`): start and
+  end it on one thread, as `psitriStorage.cpp` does inside one function.
+- **A reader per thread**: `db.start_read_session()` on that thread (or made
+  elsewhere and moved); it takes its session slot at the first read. The store has 64.
+- **The gate** (`SerializedNativeAccess`): a session serializes its own calls, so the
+  gate is needed only around sequences that must not interleave.
+- **A second writer on a root waits**; `try_start_transaction` refuses. A thread that
+  asks for a root it is itself writing gets `Error::InvalidArgument`, at once.
+- **`FullInfo`** from the error: `e.storage_full()` gives `which`
+  (`big::StorageBound::{ConfiguredSize, DiskSpace}`), `limit_bytes`, `size_bytes`,
+  `disk_free_bytes`, `disk_margin_bytes`, `os_error`.
+- **`UsageInfo`** from `db.usage()?`: `limit_bytes`, `bound`, `blocks_reserved` and the
+  rest of the C++ `storage_usage`; also on a database opened read-only.
+  (`configured_bytes`, which `psitri_storage.rs:1431` reads as the limit, is still
+  there; `limit_bytes` is the C++ field.)
+- **`Error::StorageFull` is a tuple variant now** (`StorageFull(Box<StorageFull>)`);
+  the crates only use `psitri::is_storage_full`, which is unchanged.
+- **Recovery**: `big::Database::open_with(dir, mode, &cfg, big::OpenOptions { recovery,
+  compactor })` for the C++ fourth argument; the plain `open` decides as the C++
+  default does.
+- **The compactor** runs from `open` to `close`; with the node's configuration
+  (`max_pinned_cache_size_mb = 0`) it moves a segment's live objects when 16 MiB of it
+  are dead (`compact_unpinned_unused_threshold_mb`).
+- **`Mark`** still owns what it marks (NOTES.md, deviation 7): unchanged.

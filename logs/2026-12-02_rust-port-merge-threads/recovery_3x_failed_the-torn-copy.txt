@@ -1,0 +1,30 @@
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.00s
+     Running tests/recovery.rs (target/debug/build/psitri/46844fbc160d550a/out/recovery-46844fbc160d550a)
+
+running 3 tests
+test child_writer ... ignored, the writer process of the recovery tests: started by them
+test the_recovery_modes_of_open ... ok
+
+thread 'a_killed_writer_is_recovered_by_open' (22807808) panicked at psitri/tests/common/mod.rs:176:21:
+generator ["--verify", "/var/folders/x0/js1_f1mn4hx_5j9pmxhmgv340000gn/T/psitri-rust-api-98704-5-recovery-4-4/db", "/var/folders/x0/js1_f1mn4hx_5j9pmxhmgv340000gn/T/psitri-rust-api-98704-5-recovery-4-4/expected.txt"] failed (seed 4 kill 4 (fsync)): exit status: 3
+segment_thread.cpp:184     (null)     stop                  [36mStopped compactor thread[0m
+segment_thread.cpp:184     (null)     stop                  [36mStopped segment_provider thread[0m
+allocator_session.cpp:32   (null)     allocator_session     [36mallocator_session: constructor: 0x10554f8d0 0 ref: 1[0m
+allocator_session_impl.hpp:610  (null)     end_session           [36mallocator_session: end_session: 0x10554f8d0 0 ref: 0[0m
+allocator_session.cpp:38   (null)     ~allocator_session    [36mallocator_session: destructor: 0x10554f8d0 0 ref: 0[0m
+allocator.cpp:3837         (null)     release_session_num   [36mrelease_session_num: 0[0m
+allocator.cpp:591          (null)     truncate_free_tail_stopped  [36mtruncate_free_tail: 9 -> 4 segments (freeing 160 MB)[0m
+psitri_interop_gen: C++ reads something else (after full_verify, root 0): found key 000000 where 000016b0 was expected
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+kept /var/folders/x0/js1_f1mn4hx_5j9pmxhmgv340000gn/T/psitri-rust-api-98704-5-recovery-4-4
+test a_killed_writer_is_recovered_by_open ... FAILED
+
+failures:
+
+failures:
+    a_killed_writer_is_recovered_by_open
+
+test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.47s
+
+error: test failed, to rerun pass `-p psitri --test recovery`
+exit 101

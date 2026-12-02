@@ -1,0 +1,207 @@
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (target/debug/build/adb/3a10900a61d5f50f/out/adb-3a10900a61d5f50f)
+
+running 1 test
+test tests::value_slice_clamps_by_subtraction ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/psitri/71223201d0d5634a/out/psitri-71223201d0d5634a)
+
+running 4 tests
+test delta_store::tests::a_store_is_send_and_sync ... ok
+test delta_store::tests::the_pool_hands_stores_back_cleared ... ok
+test delta_store::tests::sorted_inserts_stay_balanced_and_iterate_both_ways ... ok
+test delta_store::tests::views_and_marks_do_not_change ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/big_engine.rs (target/debug/build/psitri/5ce8c0a518fb05cd/out/big_engine-5ce8c0a518fb05cd)
+
+running 8 tests
+test the_nodes_reads_through_changes_kept_aside ... ok
+test a_cursor_walked_in_long_runs_and_turned_equals_the_model ... ok
+test a_full_store_refuses_the_write_and_keeps_the_transaction ... ok
+test handles_follow_the_ownership_rules ... ok
+test trees_in_no_root_stored_under_keys_and_exchanged_for_roots ... ok
+test ranges_of_values_in_a_page_in_one_allocation_and_in_several ... ok
+test ranges_of_values_the_cpp_wrote ... ok
+600 MB written, 3 MB alive: segment file at most 128 MiB with the compactor, 608 MiB without;          by hand: 19 segments emptied, 1526 objects moved
+test the_compactor_runs_under_the_public_interface ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.42s
+
+     Running tests/conformance.rs (target/debug/build/psitri/46f9ee2a90ac4994/out/conformance-46f9ee2a90ac4994)
+
+running 8 tests
+test big_engine::the_concepts_hold ... ok
+test big_ranges_through_a_root_editor ... ok
+test big_forwards_allocator_configuration ... ok
+test big_read_only_open_says_so ... ok
+test big_engine::root_exchange_and_multi_root_rollback ... ok
+test big_widens_value_storage_and_retains_key_limits ... ok
+test big_engine::value_ranges_preserve_full_reads_and_snapshots ... ok
+test big_engine::bytes_transactions_snapshots_bounds_reopen ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+     Running tests/delta_interop.rs (target/debug/build/psitri/dbdb63041ee78105/out/delta_interop-dbdb63041ee78105)
+
+running 1 test
+delta_interop: 4 seeds x 30000 operations, 121800 identical lines, 3441 range removes through the engine's transaction; by kind: {"abort": 489, "cget": 3545, "ck": 3498, "commit": 763, "delta-script": 4, "end": 4, "final": 4, "get": 16605, "held": 2479, "kv": 532, "lb": 7293, "order": 793, "order E": 441, "release": 3605, "rm": 14517, "rollback": 4750, "root": 1256, "rr": 9514, "rr from the beginning": 142, "rr to the end": 156, "save": 7291, "scan": 3591, "ub": 4830, "up": 35596, "up E": 102}
+test a_delta_transaction_reads_and_commits_what_the_cpp_one_does ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.30s
+
+     Running tests/limits.rs (target/debug/build/psitri/1c43907990040343/out/limits-1c43907990040343)
+
+running 2 tests
+disk margin: refused at once by both, which disk_space, limit = size = 0 bytes, margin 1125899906842624 bytes
+the C++ store: read-only usage() equal in 17 fields: size 0 MiB, limit 0 MiB (disk_space), growable 0, address space 64 GiB, store 132522392 bytes
+the Rust store: read-only usage() equal in 17 fields: size 0 MiB, limit 0 MiB (disk_space), growable 0, address space 64 GiB, store 132522392 bytes
+test the_disk_margin_refuses_with_the_cpp_fields ... ok
+configured size: refused after 26 values (C++: 19); segment file 128 MiB (C++: 256 MiB) of 256 MiB
+the C++ store: read-only usage() equal in 17 fields: size 96 MiB, limit 256 MiB (configured_size), growable 5, address space 64 GiB, store 233185688 bytes
+the C++ store: read-only usage() equal in 17 fields: size 96 MiB, limit 512 MiB (configured_size), growable 13, address space 64 GiB, store 233185688 bytes
+the C++ store: read-only usage() equal in 17 fields: size 96 MiB, limit 64 MiB (configured_size), growable 0, address space 64 GiB, store 233185688 bytes
+the Rust store: read-only usage() equal in 17 fields: size 128 MiB, limit 256 MiB (configured_size), growable 4, address space 64 GiB, store 266740120 bytes
+the Rust store: read-only usage() equal in 17 fields: size 128 MiB, limit 512 MiB (configured_size), growable 12, address space 64 GiB, store 266740120 bytes
+the Rust store: read-only usage() equal in 17 fields: size 128 MiB, limit 64 MiB (configured_size), growable 0, address space 64 GiB, store 266740120 bytes
+test the_configured_size_refuses_with_the_cpp_fields ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+     Running tests/merged_cursor.rs (target/debug/build/psitri/05dfee6fee7919c2/out/merged_cursor-05dfee6fee7919c2)
+
+running 3 tests
+test a_merged_cursor_over_nothing_shows_the_delta ... ok
+test a_merged_cursor_equals_the_model_over_a_list ... ok
+test a_merged_cursor_equals_the_model_over_a_tree_and_over_another_merge ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/recovery.rs (target/debug/build/psitri/46844fbc160d550a/out/recovery-46844fbc160d550a)
+
+running 3 tests
+test child_writer ... ignored, the writer process of the recovery tests: started by them
+test the_recovery_modes_of_open ... ok
+12 kills: every root at its last acknowledged commit or the one after (1 of 24 roots were one ahead); 81608 commits recovered in all; 12 stores had grown beyond two segments
+test a_killed_writer_is_recovered_by_open ... ok
+
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 9.98s
+
+     Running tests/threads.rs (target/debug/build/psitri/5861b05cdd5b15e4/out/threads-5861b05cdd5b15e4)
+
+running 3 tests
+test the_handles_cross_threads_as_the_node_moves_them ... ok
+test a_second_writer_waits_for_the_first ... ok
+seed 1: 6.0 s, 3769 commits (114 aborted transactions), reads checked: 6181 committed roots, 3404 shared trees, 2927 pending merges, 1758 own deltas (22592211 entries); segment file at most 192 MiB
+seed 2: 6.0 s, 3519 commits (131 aborted transactions), reads checked: 3400 committed roots, 3273 shared trees, 1716 pending merges, 1688 own deltas (22320788 entries); segment file at most 192 MiB
+seed 3: 6.0 s, 3613 commits (131 aborted transactions), reads checked: 3354 committed roots, 3531 shared trees, 1679 pending merges, 1695 own deltas (22386783 entries); segment file at most 192 MiB
+test writers_readers_and_the_compactor ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.61s
+
+     Running tests/transactions.rs (target/debug/build/psitri/b04115f8eb90d957/out/transactions-b04115f8eb90d957)
+
+running 12 tests
+test a_store_of_changes_can_be_read_as_it_was_at_each_mark ... ok
+test big_engine::a_range_remove_is_the_same_half_open_range ... ok
+test big_engine::the_upper_bound_above_every_key ... ok
+test big_engine::an_empty_root_is_ended_and_reverse_ended ... ok
+test big_engine::after_a_refused_range_remove_reads_agree ... ok
+test big_engine::an_engines_own_transaction_reads_its_own_changes ... ok
+test big_engine::a_key_over_the_limit_is_refused_when_written ... ok
+test big_engine::a_nested_transactions_changes_fold_into_the_outer_one ... ok
+test big_engine::transient_transactions_on_read_sessions ... ok
+test big_engine::a_delta_transaction_commits_exactly_what_it_showed ... ok
+test big_changes_are_applied_to_a_tree_in_no_root ... ok
+test big_engine::a_transient_transaction_reads_its_own_changes ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+   Doc-tests adb
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests psitri
+
+running 6 tests
+error[E0277]: the trait bound `i32: psitri::RangeEngine` is not satisfied
+   --> psitri/src/lib.rs:242:16
+    |
+242 | needs_ranges::<i32>();
+    |                ^^^ the trait `KvEngine` is not implemented for `i32`
+    |
+help: the trait `KvEngine` is implemented for `BigEngine`
+   --> psitri/src/engines/big.rs:121:1
+    |
+121 | impl KvEngine for BigEngine {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: required for `i32` to implement `psitri::Engine`
+    = note: required for `i32` to implement `psitri::RangeEngine`
+note: required by a bound in `needs_ranges`
+   --> psitri/src/lib.rs:241:20
+    |
+241 | fn needs_ranges<E: psitri::RangeEngine>() {}
+    |                    ^^^^^^^^^^^^^^^^^^^ required by this bound in `needs_ranges`
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0277`.
+error[E0277]: the trait bound `i32: psitri::Engine` is not satisfied
+   --> psitri/src/lib.rs:215:16
+    |
+215 | needs_engine::<i32>();
+    |                ^^^ the trait `KvEngine` is not implemented for `i32`
+    |
+help: the trait `KvEngine` is implemented for `BigEngine`
+   --> psitri/src/engines/big.rs:121:1
+    |
+121 | impl KvEngine for BigEngine {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: required for `i32` to implement `psitri::Engine`
+note: required by a bound in `needs_engine`
+   --> psitri/src/lib.rs:214:20
+    |
+214 | fn needs_engine<E: psitri::Engine>() {}
+    |                    ^^^^^^^^^^^^^^ required by this bound in `needs_engine`
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0277`.
+test psitri/src/lib.rs - RangeEngine (line 239) - compile fail ... ok
+test psitri/src/lib.rs - Engine (line 212) - compile fail ... ok
+error[E0277]: `std::sync::MutexGuard<'static, ()>` cannot be sent between threads safely
+    --> psitri/src/lib.rs:199:8
+     |
+ 199 | send::<psitri::big::Transaction>();
+     |        ^^^^^^^^^^^^^^^^^^^^^^^^ `std::sync::MutexGuard<'static, ()>` cannot be sent between threads safely
+     |
+     = help: within `Transaction`, the trait `Send` is not implemented for `std::sync::MutexGuard<'static, ()>`
+note: required because it appears within the type `PhantomData<std::sync::MutexGuard<'static, ()>>`
+    --> /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/marker.rs:811:11
+note: required because it appears within the type `Transaction`
+    --> psitri/src/engines/big.rs:1963:12
+     |
+1963 | pub struct Transaction {
+     |            ^^^^^^^^^^^
+note: required by a bound in `send`
+    --> psitri/src/lib.rs:198:12
+     |
+ 198 | fn send<T: Send>() {}
+     |            ^^^^ required by this bound in `send`
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0277`.
+test psitri/src/lib.rs - Engine (line 196) - compile fail ... ok
+test psitri/src/lib.rs - (line 5) - compile ... ok
+test psitri/src/lib.rs - Engine (line 216) ... ok
+test psitri/src/lib.rs - Engine (line 200) ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+
+exit 0

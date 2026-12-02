@@ -1,0 +1,20 @@
+# A copy that a compactor dying in the middle of its work would leave, planted by hand in a store the C++
+# generator wrote and closed (shape churn, seed 1), and what the C++ then reads. plant.py is beside this file.
+# $G = build/interop/psitri_interop_gen;  $G /tmp/psitri-torn 1 churn;  then, on a copy t/ each time:
+#   python3 plant.py t/db <n>;  $G --check t/db t/expected.txt;  $G --verify t/db t/expected.txt
+
+6487 live leaf pages
+address 1710592 lives in segment 3 (provider sequence 3 ) at 22290816 ; a header with its address and sequence and 1648 zero bytes planted in segment 5 (provider sequence 5 ) at 9764992
+  --check (control blocks as they are): exit 0
+  --verify (control blocks rebuilt by full_verify): exit 3
+psitri_interop_gen: C++ reads something else (after full_verify, root 0): found key 37106b8165243b5d779521392918429c931e where 37 was expected
+6487 live leaf pages
+address 2109440 lives in segment 3 (provider sequence 3 ) at 23121664 ; a header with its address and sequence and 496 zero bytes planted in segment 5 (provider sequence 5 ) at 9764992
+  --check (control blocks as they are): exit 0
+  --verify (control blocks rebuilt by full_verify): exit 3
+psitri_interop_gen: C++ reads something else (after full_verify, root 0): found key 00008285 where 000081be was expected
+6487 live leaf pages
+address 1366017 lives in segment 3 (provider sequence 3 ) at 27081856 ; a header with its address and sequence and 1392 zero bytes planted in segment 5 (provider sequence 5 ) at 9764992
+  --check (control blocks as they are): exit 0
+  --verify (control blocks rebuilt by full_verify): exit 3
+psitri_interop_gen: C++ reads something else (after full_verify, root 0): found key f9 where f8f06874666776003ea534ba8ce41a1981c46de5853f47592c7e5c21ccb8a968683bf771a4ca0390 was expected

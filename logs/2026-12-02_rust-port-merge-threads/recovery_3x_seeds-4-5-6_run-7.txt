@@ -1,0 +1,11 @@
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.00s
+     Running tests/recovery.rs (target/debug/build/psitri/46844fbc160d550a/out/recovery-46844fbc160d550a)
+
+running 1 test
+test a_killed_writer_is_recovered_by_open has been running for over 60 seconds
+36 kills: every root at its last acknowledged commit or the one after (5 of 72 roots were one ahead); 444156 commits recovered in all; 36 stores had grown beyond two segments
+test a_killed_writer_is_recovered_by_open ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 63.88s
+
+exit 0

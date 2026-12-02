@@ -1,0 +1,129 @@
+warning: value assigned to `psio_action_idents` is never read
+   --> psibase_macros/psibase-macros-lib/src/service_macro/mod.rs:105:34
+    |
+105 |     let mut psio_action_idents = None;
+    |                                  ^^^^ this value is reassigned later and never used
+...
+230 |         psio_action_idents = Some((
+    |         ------------------ `psio_action_idents` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: `psibase-macros-lib` (lib) generated 1 warning
+    Checking psinode-storage v0.29.0 (/private/tmp/psitri-node-check/rust/psinode-storage)
+warning: unused import: `std::cell::RefCell`
+  --> psibase/src/package.rs:22:5
+   |
+22 | use std::cell::RefCell;
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Compare`
+  --> psibase/src/schema.rs:12:33
+   |
+12 | use psio::pssz::dynamic::{self, Compare, CustomHandlers, JsonContext};
+   |                                 ^^^^^^^
+
+warning: unused import: `native_raw`
+ --> psibase/src/service.rs:3:31
+  |
+3 | use crate::{get_result_bytes, native_raw, AccountNumber, Action, MethodNumber};
+  |                               ^^^^^^^^^^
+
+warning: unused import: `self as psibase`
+ --> psibase/src/services/dyn_ld.rs:4:17
+  |
+4 |     use crate::{self as psibase, AccountNumber};
+  |                 ^^^^^^^^^^^^^^^
+
+warning: unused import: `crate as psibase`
+ --> psibase/src/services/events.rs:3:5
+  |
+3 | use crate as psibase;
+  |     ^^^^^^^^^^^^^^^^
+
+warning: unused import: `crate as psibase`
+  --> psibase/src/services/packages.rs:24:9
+   |
+24 |     use crate as psibase;
+   |         ^^^^^^^^^^^^^^^^
+
+warning: unused import: `self as psibase`
+ --> psibase/src/services/transact.rs:1:13
+  |
+1 | use crate::{self as psibase, AccountNumber};
+  |             ^^^^^^^^^^^^^^^
+
+warning: unused import: `Deserialize`
+ --> psibase/src/http.rs:6:35
+  |
+6 | use serde::{de::DeserializeOwned, Deserialize, Serialize};
+  |                                   ^^^^^^^^^^^
+
+warning: unused import: `Serialize`
+ --> psibase/src/http.rs:6:48
+  |
+6 | use serde::{de::DeserializeOwned, Deserialize, Serialize};
+  |                                                ^^^^^^^^^
+
+warning: structure field `pauseSeconds` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:262:9
+    |
+262 |     pub pauseSeconds: Option<u32>,
+    |         ^^^^^^^^^^^^ help: convert the identifier to snake case: `pause_seconds`
+    |
+    = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: structure field `freezeSeconds` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:263:9
+    |
+263 |     pub freezeSeconds: Option<u32>,
+    |         ^^^^^^^^^^^^^ help: convert the identifier to snake case: `freeze_seconds`
+
+warning: structure field `pauseSeconds` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:284:9
+    |
+284 |     pub pauseSeconds: u32,
+    |         ^^^^^^^^^^^^ help: convert the identifier to snake case: `pause_seconds`
+
+warning: structure field `freezeSeconds` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:286:9
+    |
+286 |     pub freezeSeconds: u32,
+    |         ^^^^^^^^^^^^^ help: convert the identifier to snake case: `freeze_seconds`
+
+warning: structure field `stateSince` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:289:9
+    |
+289 |     pub stateSince: Option<crate::TimePointSec>,
+    |         ^^^^^^^^^^ help: convert the identifier to snake case: `state_since`
+
+warning: structure field `stateUntil` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:291:9
+    |
+291 |     pub stateUntil: Option<crate::TimePointSec>,
+    |         ^^^^^^^^^^ help: convert the identifier to snake case: `state_until`
+
+warning: structure field `priorOwners` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:295:9
+    |
+295 |     pub priorOwners: Vec<PriorOwnerKey>,
+    |         ^^^^^^^^^^^ help: convert the identifier to snake case: `prior_owners`
+
+warning: structure field `nextRequestId` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:297:9
+    |
+297 |     pub nextRequestId: u32,
+    |         ^^^^^^^^^^^^^ help: convert the identifier to snake case: `next_request_id`
+
+warning: structure field `signedBy` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:308:9
+    |
+308 |     pub signedBy: AuthKey,
+    |         ^^^^^^^^ help: convert the identifier to snake case: `signed_by`
+
+warning: `psibase` (lib) generated 18 warnings (run `cargo fix --lib -p psibase` to apply 7 suggestions)
+    Checking psinode-native v0.29.0 (/private/tmp/psitri-node-check/rust/psinode-native)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.02s
+exit 0

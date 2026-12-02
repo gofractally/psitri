@@ -1,0 +1,17 @@
+   Compiling sal v0.1.0 (/Users/dlarimer/psitri-rust/rust/sal)
+   Compiling sal_art_ref v0.1.0 (/Users/dlarimer/psitri-rust/rust/sal_art_ref)
+   Compiling psitri v0.1.0 (/Users/dlarimer/psitri-rust/rust/psitri)
+    Finished `release` profile [optimized + debuginfo] target(s) in 3.01s
+     Running tests/threads.rs (target/release/build/psitri/1974f779c880514f/out/threads-1974f779c880514f)
+
+running 3 tests
+test the_handles_cross_threads_as_the_node_moves_them ... ok
+test a_second_writer_waits_for_the_first ... ok
+seed 4: 45.0 s, 28526 commits (870 aborted transactions), reads checked: 52314 committed roots, 52284 shared trees, 26209 pending merges, 25945 own deltas (392619214 entries); segment file at most 256 MiB
+test writers_readers_and_the_compactor has been running for over 60 seconds
+seed 5: 45.0 s, 29398 commits (1067 aborted transactions), reads checked: 54066 committed roots, 54639 shared trees, 27171 pending merges, 27298 own deltas (416657663 entries); segment file at most 256 MiB
+test writers_readers_and_the_compactor ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 91.37s
+
+exit 0

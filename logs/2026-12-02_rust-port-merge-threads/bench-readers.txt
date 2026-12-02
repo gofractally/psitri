@@ -1,0 +1,26 @@
+# before (commit eb26b508): every release through the database's auxiliary session
+get_root  1 thread(s):   4137013 reads/s per thread,    4137013 in all
+get_root  2 thread(s):   1085975 reads/s per thread,    2171951 in all
+get_root  4 thread(s):    256825 reads/s per thread,    1027300 in all
+get_root  8 thread(s):    104057 reads/s per thread,     832458 in all
+shared    1 thread(s):   7309438 reads/s per thread,    7309438 in all
+shared    2 thread(s):   8633435 reads/s per thread,   17266870 in all
+shared    4 thread(s):   5195308 reads/s per thread,   20781230 in all
+shared    8 thread(s):   6223801 reads/s per thread,   49790407 in all
+cursor    1 thread(s):   1362270 reads/s per thread,    1362270 in all
+cursor    2 thread(s):   1108521 reads/s per thread,    2217042 in all
+cursor    4 thread(s):   1145809 reads/s per thread,    4583237 in all
+cursor    8 thread(s):    716299 reads/s per thread,    5730389 in all
+# after (commit f6856ca3)
+get_root  1 thread(s):   5303021 reads/s per thread,    5303021 in all
+get_root  2 thread(s):   1693841 reads/s per thread,    3387681 in all
+get_root  4 thread(s):   1022104 reads/s per thread,    4088417 in all
+get_root  8 thread(s):    603740 reads/s per thread,    4829917 in all
+shared    1 thread(s):  10085549 reads/s per thread,   10085549 in all
+shared    2 thread(s):   4953537 reads/s per thread,    9907073 in all
+shared    4 thread(s):   9490648 reads/s per thread,   37962592 in all
+shared    8 thread(s):   7767813 reads/s per thread,   62142504 in all
+cursor    1 thread(s):   1588378 reads/s per thread,    1588378 in all
+cursor    2 thread(s):   1092359 reads/s per thread,    2184718 in all
+cursor    4 thread(s):    841694 reads/s per thread,    3366775 in all
+cursor    8 thread(s):    654767 reads/s per thread,    5238137 in all

@@ -1,0 +1,53 @@
+Third pass of 2026-12-02: origin/main merged into rust-port, rust/psitri on the
+threaded engine, the gaps the node listed. What each file is. All runs: arm64 macOS,
+stable Rust 1.100.0, a machine other work was using.
+
+cargo-test_final.txt
+    `cargo test` of the whole workspace (rust/) at the last commit of code (aab5eaab),
+    under `perl -e 'alarm 3300; exec @ARGV'`. Last line: the exit code.
+cargo-test_failed_the-lock-held-for-an-instant.txt
+    The whole run at f6856ca3 that failed in one test (sal_art_ref concurrent,
+    readers_beside_a_writer): the C++ generator could not lock iref/header.bin of a
+    store the test had just closed, because another test's generator was being
+    spawned at that moment. See the notes ("Things that did not match").
+recovery_3x_failed_the-torn-copy.txt
+    36 kills at f6856ca3, one of which left a store the C++ read differently after
+    its full_verify: a copy the compactor had not finished. See the notes.
+cargo-test_before-the-last-change-to-psitri.txt
+    A whole run, exit 0, at eb26b508 plus the working-tree changes to sal and
+    sal_art_ref that f6856ca3 committed: before a tree gave its reference back
+    through its own session, and before the two fixes of aab5eaab.
+cargo-test_psitri_nocapture.txt
+    `cargo test -p adb -p psitri -- --nocapture` at aab5eaab: the numbers the tests
+    print (the stress test's counts per seed, the kills, the limits compared with the
+    C++, the compactor's sizes).
+cargo-clippy.txt
+    `cargo clippy --all-targets`: no warnings.
+threads_release_8-readers_45s.txt
+    PSITRI_STRESS_SECS=45 PSITRI_STRESS_OPS=1000000 PSITRI_STRESS_SEEDS=4,5
+    PSITRI_STRESS_READERS=8 cargo test --release -p psitri --test threads -- --nocapture
+recovery_3x_seeds-4-5-6_run-1.txt ... run-10.txt
+    PSITRI_CRASH_ITERATIONS=3 PSITRI_CRASH_SEEDS=4,5,6
+    cargo test -p psitri --test recovery a_killed_writer -- --nocapture
+    ten times at aab5eaab (36 kills each), after the compactor's copy was made whole
+    before it is published.
+torn-copy_planted-in-a-cpp-store.txt, plant.py
+    What the C++ full_verify reads when a header with a live page's address and
+    sequence, followed by zeros, stands in the newest segment of a store the C++
+    wrote: what a compactor that dies in the middle of a copy leaves.
+bench-scan.txt
+    `cargo run --release -p psitri --example bench_scan -- <dir> 1000000`, twice, at
+    f6856ca3, while the whole suite was running beside it.
+bench-readers.txt
+    `bench_readers <dir> 1` (psitri/examples/bench_readers.rs) built at eb26b508
+    ("before") and at f6856ca3 ("after"), while the whole suite was running beside it.
+node-check_as-it-is.txt
+    `cargo check --offline -p psinode-storage -p psinode-native --all-targets` in a
+    copy of the psibase node's rust/ tree whose psitri dependency points at this
+    worktree: the three compile errors.
+node-check_with-three-lines-changed.txt
+    The same after the three lines were changed in the copy: exit 0.
+node-test_with-three-lines-changed.txt
+    `cargo test --offline --no-fail-fast -p psinode-storage -p psinode-native` there:
+    39 passed, 2 failed (the two tests that assert that recovery and commit checksums
+    are missing).

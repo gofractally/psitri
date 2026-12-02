@@ -1,0 +1,266 @@
+   Compiling sal v0.1.0 (/Users/dlarimer/psitri-rust/rust/sal)
+warning: value assigned to `psio_action_idents` is never read
+   --> psibase_macros/psibase-macros-lib/src/service_macro/mod.rs:105:34
+    |
+105 |     let mut psio_action_idents = None;
+    |                                  ^^^^ this value is reassigned later and never used
+...
+230 |         psio_action_idents = Some((
+    |         ------------------ `psio_action_idents` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: `psibase-macros-lib` (lib) generated 1 warning
+warning: unused import: `std::cell::RefCell`
+  --> psibase/src/package.rs:22:5
+   |
+22 | use std::cell::RefCell;
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Compare`
+  --> psibase/src/schema.rs:12:33
+   |
+12 | use psio::pssz::dynamic::{self, Compare, CustomHandlers, JsonContext};
+   |                                 ^^^^^^^
+
+warning: unused import: `native_raw`
+ --> psibase/src/service.rs:3:31
+  |
+3 | use crate::{get_result_bytes, native_raw, AccountNumber, Action, MethodNumber};
+  |                               ^^^^^^^^^^
+
+warning: unused import: `self as psibase`
+ --> psibase/src/services/dyn_ld.rs:4:17
+  |
+4 |     use crate::{self as psibase, AccountNumber};
+  |                 ^^^^^^^^^^^^^^^
+
+warning: unused import: `crate as psibase`
+ --> psibase/src/services/events.rs:3:5
+  |
+3 | use crate as psibase;
+  |     ^^^^^^^^^^^^^^^^
+
+warning: unused import: `crate as psibase`
+  --> psibase/src/services/packages.rs:24:9
+   |
+24 |     use crate as psibase;
+   |         ^^^^^^^^^^^^^^^^
+
+warning: unused import: `self as psibase`
+ --> psibase/src/services/transact.rs:1:13
+  |
+1 | use crate::{self as psibase, AccountNumber};
+  |             ^^^^^^^^^^^^^^^
+
+warning: unused import: `Deserialize`
+ --> psibase/src/http.rs:6:35
+  |
+6 | use serde::{de::DeserializeOwned, Deserialize, Serialize};
+  |                                   ^^^^^^^^^^^
+
+warning: unused import: `Serialize`
+ --> psibase/src/http.rs:6:48
+  |
+6 | use serde::{de::DeserializeOwned, Deserialize, Serialize};
+  |                                                ^^^^^^^^^
+
+warning: structure field `pauseSeconds` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:262:9
+    |
+262 |     pub pauseSeconds: Option<u32>,
+    |         ^^^^^^^^^^^^ help: convert the identifier to snake case: `pause_seconds`
+    |
+    = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: structure field `freezeSeconds` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:263:9
+    |
+263 |     pub freezeSeconds: Option<u32>,
+    |         ^^^^^^^^^^^^^ help: convert the identifier to snake case: `freeze_seconds`
+
+warning: structure field `pauseSeconds` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:284:9
+    |
+284 |     pub pauseSeconds: u32,
+    |         ^^^^^^^^^^^^ help: convert the identifier to snake case: `pause_seconds`
+
+warning: structure field `freezeSeconds` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:286:9
+    |
+286 |     pub freezeSeconds: u32,
+    |         ^^^^^^^^^^^^^ help: convert the identifier to snake case: `freeze_seconds`
+
+warning: structure field `stateSince` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:289:9
+    |
+289 |     pub stateSince: Option<crate::TimePointSec>,
+    |         ^^^^^^^^^^ help: convert the identifier to snake case: `state_since`
+
+warning: structure field `stateUntil` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:291:9
+    |
+291 |     pub stateUntil: Option<crate::TimePointSec>,
+    |         ^^^^^^^^^^ help: convert the identifier to snake case: `state_until`
+
+warning: structure field `priorOwners` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:295:9
+    |
+295 |     pub priorOwners: Vec<PriorOwnerKey>,
+    |         ^^^^^^^^^^^ help: convert the identifier to snake case: `prior_owners`
+
+warning: structure field `nextRequestId` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:297:9
+    |
+297 |     pub nextRequestId: u32,
+    |         ^^^^^^^^^^^^^ help: convert the identifier to snake case: `next_request_id`
+
+warning: structure field `signedBy` should have a snake case name
+   --> psibase/src/services/auth_sig.rs:308:9
+    |
+308 |     pub signedBy: AuthKey,
+    |         ^^^^^^^^ help: convert the identifier to snake case: `signed_by`
+
+warning: `psibase` (lib) generated 18 warnings (run `cargo fix --lib -p psibase` to apply 7 suggestions)
+   Compiling sal_art_ref v0.1.0 (/Users/dlarimer/psitri-rust/rust/sal_art_ref)
+   Compiling psitri v0.1.0 (/Users/dlarimer/psitri-rust/rust/psitri)
+   Compiling psinode-storage v0.29.0 (/private/tmp/psitri-node-check/rust/psinode-storage)
+   Compiling psinode-native v0.29.0 (/private/tmp/psitri-node-check/rust/psinode-native)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.41s
+     Running unittests src/lib.rs (target/debug/build/psinode-native/705c54201e87bf4b/out/psinode_native-705c54201e87bf4b)
+
+running 3 tests
+test db_mode::tests::modes_are_the_cpp_ones ... ok
+test db_mode::tests::open_rules_in_order ... ok
+test db_mode::tests::what_a_write_is_charged ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cpp_database.rs (target/debug/build/psinode-native/d9974efe7639b207/out/cpp_database-d9974efe7639b207)
+
+running 3 tests
+test cpp_reads_a_database_the_rust_wrote ... ok
+test cpp_reads_a_block_the_rust_added_to_a_cpp_database ... ok
+test a_cpp_nodes_database_reads_the_same_through_the_database_layer ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/database.rs (target/debug/build/psinode-native/6dd1e30a39ce052a/out/database-6dd1e30a39ce052a)
+
+running 13 tests
+test prior_root_level_storage_layouts_are_refused_before_creating_state ... ok
+test persistent_subjective_survives_while_session_databases_reset ... ok
+test sections_nest_commit_and_abort ... ok
+test node_files_remain_outside_the_identified_native_store ... ok
+test session_rules ... ok
+test retained_revision_pruning_preserves_valid_descendants ... ok
+test temporary_databases_clean_up_after_themselves ... ok
+test the_database_preserves_complete_nested_root_frames ... ok
+test prev_auth_services_holds_a_whole_native_tree ... ok
+test a_fold_interrupted_at_any_point_leaves_every_nested_session_as_it_was ... ok
+test clones_isolate_metadata_head_subjective_and_writer_ownership ... ok
+test a_tree_built_by_an_owned_writer_is_adopted_into_the_block ... ok
+test outside_a_section_reads_see_what_is_published_and_writes_are_refused ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.60s
+
+     Running tests/fixture_state.rs (target/debug/build/psinode-native/0f94ce36816b205e/out/fixture_state-0f94ce36816b205e)
+
+running 1 test
+test captured_state_reads_back_and_hashes_to_the_signed_checksum ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.38s
+
+     Running tests/model.rs (target/debug/build/psinode-native/dccd5b84ed438640/out/model-dccd5b84ed438640)
+
+running 1 test
+test the_database_layer_agrees_with_a_model ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.15s
+
+     Running unittests src/lib.rs (target/debug/build/psinode-storage/5dd577752c3cf9e1/out/psinode_storage-5dd577752c3cf9e1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cpp_store.rs (target/debug/build/psinode-storage/0480d7f14758262a/out/cpp_store-0480d7f14758262a)
+
+running 1 test
+test a_store_written_by_cpp_psinode_reads_the_same ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/model.rs (target/debug/build/psinode-storage/d9185eb9da32d16c/out/model-d9185eb9da32d16c)
+
+running 3 tests
+test a_mark_taken_before_the_first_change_restores_to_nothing ... ok
+test a_cancelled_request_is_stopped_at_storage_calls_and_changes_nothing ... ok
+test the_adapter_agrees_with_a_model ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.59s
+
+     Running tests/storage_contract.rs (target/debug/build/psinode-storage/309748f50f872647/out/storage_contract-309748f50f872647)
+
+running 16 tests
+
+running 1 test
+test engine_environment_overrides_are_refused_before_a_store_is_opened ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.05s
+
+test engine_environment_overrides_are_refused_before_a_store_is_opened ... ok
+test owned_roots_nested_rollback_atomic_manifest_and_reopen ... ok
+test a_temporary_store_lives_as_long_as_a_root_of_it ... ok
+test an_owned_writers_tree_is_stored_in_a_root_list ... ok
+test a_manifest_without_the_identity_is_refused ... ok
+test the_local_root_is_published_beside_the_top_root ... ok
+test ordered_ranges_binary_keys_and_max_prefix ... ok
+test durability_levels ... FAILED
+test a_full_store_refuses_the_write_tells_the_node_and_changes_nothing ... ok
+test clone_does_not_publish_or_observe_parent_changes ... ok
+test the_cache_root_is_in_no_other_root_and_survives_reopen ... ok
+test large_opaque_value_foreign_roots_and_read_only_reopen ... ok
+test temporary_stores_never_adopt_a_stale_name ... ok
+test identity_and_initialization_markers ... ok
+test a_store_that_was_not_closed_is_refused_and_left_as_it_is ... FAILED
+test read_only_open_and_rejected_opens_leave_every_file_unchanged ... ok
+
+failures:
+
+---- durability_levels stdout ----
+
+thread 'durability_levels' (22799869) panicked at psinode-storage/tests/storage_contract.rs:612:5:
+the engine accepted checksum_on_commit: remove allow_sync_without_checksums
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- a_store_that_was_not_closed_is_refused_and_left_as_it_is stdout ----
+
+thread 'a_store_that_was_not_closed_is_refused_and_left_as_it_is' (22799865) panicked at psinode-storage/tests/storage_contract.rs:728:5:
+the engine recovered an unclean store: <no error>
+
+
+failures:
+    a_store_that_was_not_closed_is_refused_and_left_as_it_is
+    durability_levels
+
+test result: FAILED. 14 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.02s
+
+error: test failed, to rerun pass `-p psinode-storage --test storage_contract`
+   Doc-tests psinode_native
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests psinode_storage
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 1 target failed:
+    `-p psinode-storage --test storage_contract`
+exit 101

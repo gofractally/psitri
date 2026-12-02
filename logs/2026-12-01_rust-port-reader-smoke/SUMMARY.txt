@@ -1,0 +1,35 @@
+Rust port of psitri, steps 1-2 (read-only Large Engine reader): SMOKE numbers, 2026-12-01
+==========================================================================================
+
+NOT release evidence. A dirty worktree (branch rust-port at psitri main, rust/ uncommitted),
+a machine that was not quiet (other work running), one machine, one seed.
+
+What was timed
+  Random point reads of root 0 of a store written by rust/interop/cpp/psitri_interop_gen
+  (seed 1), opened read-only after a clean close; single thread; 2,000,000 reads per pass,
+  3 passes per process, 3 processes per reader = 9 passes. Both readers read the same keys
+  in the same pseudo-random order and sum the value lengths (the sums agree).
+    C++:  build/interop/psitri_interop_gen_rel --bench-get <dir> 2000000
+          (-O3 -DNDEBUG, libraries/sal/src compiled in; cursor.get(key, callback))
+    Rust: rust/target/release/examples/bench_get <dir>/db 2000000
+          (cargo --release; Tree::get(key))
+  Stores: multiroot (root 0: 2,211 keys, in cache), dense (556,940 keys of 4 and 8 bytes,
+  values in the page), random100k (96,560 keys of 0..1024 bytes, values 0..300 bytes, most
+  of them in records of their own).
+
+run3 (the comparison to quote), ns per read, the 9 passes sorted, median in brackets
+  multiroot   C++  71.0 .. 76.9  [72.1]     Rust  65.6 .. 73.4  [66.6]
+  dense       C++ 318.6 .. 404.6 [336.2]    Rust 331.9 .. 455.0 [386.1]
+  random100k  C++ 409.9 .. 450.8 [429.5]    Rust 431.9 .. 484.8 [462.8]
+
+Earlier runs, kept (they are slower for a reason that is not the reader):
+  run1_rust-keys-on-heap: the Rust loop kept its keys in a Vec<Vec<u8>>, one more cache miss
+    per read than the C++ loop's std::string (short keys lie inside the string object); and
+    the reader still switched on the node type once per call instead of once per hop.
+    dense: C++ ~290, Rust ~490.
+  run2_rust-long-keys-two-loads-away: short keys in place, long keys still one load further
+    away than in the C++ loop. random100k: C++ ~431, Rust ~520.
+
+Each run directory holds the recorder's run.json (command, machine, compiler, parameters),
+stdout.log and stderr.log.  cargo-test.txt and cargo-clippy.txt are the test and lint runs
+of the same tree.

@@ -1,0 +1,3 @@
+rust get pass 0: 2211 keys, 2000000 reads, 77.1 ns/op, 198795442 value bytes
+rust get pass 1: 2211 keys, 2000000 reads, 77.2 ns/op, 198795442 value bytes
+rust get pass 2: 2211 keys, 2000000 reads, 71.9 ns/op, 198795442 value bytes

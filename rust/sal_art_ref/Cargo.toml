@@ -1,0 +1,13 @@
+[package]
+name = "sal_art_ref"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "psitri's Large Engine (libraries/sal_art_ref, psitri::big_engine): node formats and a read-only reader"
+
+[dependencies]
+sal = { path = "../sal" }
+
+[dev-dependencies]
+# tests/interop.rs takes an exclusive flock to stand in for a C++ writer
+libc.workspace = true

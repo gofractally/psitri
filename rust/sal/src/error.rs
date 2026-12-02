@@ -1,0 +1,92 @@
+//! Errors of the read-only view. The C++ throws `std::runtime_error`,
+//! `sal::incompatible_store` and `std::system_error` in the same places.
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    /// A file of the store could not be opened, locked or mapped.
+    Io { path: PathBuf, source: io::Error },
+    /// A writer holds the store (its exclusive `flock`): C++ `block_allocator` and
+    /// `mapping` refuse a read-only open in the same case.
+    Locked { path: PathBuf },
+    /// `sal::incompatible_store`: the `header` file does not carry a layout stamp
+    /// this reader knows. Nothing else of the store was read.
+    IncompatibleStore {
+        path: PathBuf,
+        found_magic: u64,
+        found_layout: u64,
+    },
+    /// The store was not closed by its last read-write owner (`shutdown` record), or
+    /// was never completely created. Recovery writes, so a read-only open refuses
+    /// (C++ `radix_tree::recover_before_use`).
+    NotCleanlyClosed { path: PathBuf },
+    /// The bytes do not have the form the format requires. The reader stops instead
+    /// of reading out of bounds.
+    Corrupt(String),
+    /// The store holds something this reader does not read.
+    Unsupported(String),
+    /// A typed value was read as plain bytes (C++ `sal_art_ref::invalid_type`).
+    InvalidType { stored: u16 },
+    /// An argument outside the contract (a key longer than 1,024 bytes, a root index
+    /// beyond 1,023).
+    InvalidArgument(String),
+}
+
+impl Error {
+    pub fn corrupt(what: impl Into<String>) -> Self {
+        Error::Corrupt(what.into())
+    }
+    pub(crate) fn io(path: &std::path::Path, source: io::Error) -> Self {
+        Error::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io { path, source } => write!(f, "sal: {}: {}", path.display(), source),
+            Error::Locked { path } => write!(
+                f,
+                "sal: {} is held by a writer (exclusive lock); a read-only open needs the store closed",
+                path.display()
+            ),
+            Error::IncompatibleStore { path, found_magic, found_layout } => write!(
+                f,
+                "sal: the store at {} was written by an incompatible version of the storage format \
+                 (its `header` file carries magic {:#x} and layout stamp {}); nothing in it was read",
+                path.display(),
+                found_magic,
+                found_layout
+            ),
+            Error::NotCleanlyClosed { path } => write!(
+                f,
+                "sal: the store at {} was not shut down cleanly (or was never completely created); \
+                 recovery requires a read-write open",
+                path.display()
+            ),
+            Error::Corrupt(what) => write!(f, "sal: corrupt store: {what}"),
+            Error::Unsupported(what) => write!(f, "sal: unsupported: {what}"),
+            Error::InvalidType { stored } => {
+                write!(f, "sal_art_ref: value is type {stored}, read as type 0")
+            }
+            Error::InvalidArgument(what) => write!(f, "sal: invalid argument: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}

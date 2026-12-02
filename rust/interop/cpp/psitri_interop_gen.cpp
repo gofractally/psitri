@@ -1,0 +1,853 @@
+// psitri_interop_gen: writes a Large Engine database through the public C++ API and an
+// "expected" file that says what a reader must find in it. The Rust reader
+// (rust/sal_art_ref) is checked against these in rust/sal_art_ref/tests/interop.rs.
+//
+//   psitri_interop_gen <dir> <seed> <shape>     create <dir>/db and <dir>/expected.txt
+//   psitri_interop_gen --shapes                 list the shape names
+//   psitri_interop_gen --bench-get <dir> <n>    time n random point reads of root 0 of
+//                                               <dir>/db through the C++ reader
+//
+// After writing, the database is closed, reopened read-only with the C++ reader and
+// every root is scanned and compared with the model the expected file was written
+// from; a difference is exit code 3. So the expected file is what the C++ reads.
+//
+// The expected file is text, one record per line:
+//   shape <name> seed <n>
+//   root <index>                 the lines up to the next root/tree line are its entries
+//   tree <id>                    a subtree (referred to by a "sub" line), same content lines
+//   kv <hexkey> <hexvalue>       in key order. "-" stands for the empty string.
+//   kvh <hexkey> <len> <fnv1a64> a value too long to list: its length and FNV-1a 64 hash
+//   typed <hexkey> <typenum> <hextoken>
+//   sub <hexkey> <id>            the value is a subtree, listed under "tree <id>"
+//   absent <hexkey>              a key the root (or tree) does not hold
+//   end
+//
+// Build: see rust/interop/cpp/build.sh.
+#include <psitri/api.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace
+{
+   using engine   = psitri::big_engine;
+   using database = psitri::database_for<engine>;
+   namespace fs   = std::filesystem;
+
+   struct rng
+   {
+      uint64_t s;
+      explicit rng(uint64_t seed) : s(seed * 0x9E3779B97F4A7C15ull + 0x1234567ull) {}
+      uint64_t next()
+      {
+         uint64_t z = (s += 0x9E3779B97F4A7C15ull);
+         z          = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+         z          = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+         return z ^ (z >> 31);
+      }
+      uint64_t below(uint64_t n) { return n ? next() % n : 0; }
+      std::string bytes(size_t n)
+      {
+         std::string out(n, '\0');
+         size_t      i = 0;
+         while (i < n)
+         {
+            uint64_t v = next();
+            for (int b = 0; b < 8 && i < n; ++b, ++i)
+               out[i] = char(v >> (8 * b));
+         }
+         return out;
+      }
+      // bytes from a small alphabet: long runs of equal prefixes between keys
+      std::string text(size_t n, unsigned alphabet)
+      {
+         std::string out(n, '\0');
+         for (auto& c : out)
+            c = char('a' + below(alphabet));
+         return out;
+      }
+   };
+
+   struct value
+   {
+      enum kind_t { bytes, typed, subtree } kind = bytes;
+      std::string                           data;      // bytes, or a typed value's token
+      uint16_t                              typenum = 0;
+      uint32_t                              tree_id = 0;
+   };
+   using model = std::map<std::string, value>;
+
+   struct expected
+   {
+      std::map<uint32_t, model>                 roots;
+      std::map<uint32_t, model>                 trees;   // subtrees by id
+      std::map<uint32_t, std::set<std::string>> absent;  // per root
+   };
+
+   std::string hex(std::string_view s)
+   {
+      if (s.empty())
+         return "-";
+      static const char* d = "0123456789abcdef";
+      std::string        out(s.size() * 2, '0');
+      for (size_t i = 0; i < s.size(); ++i)
+      {
+         out[2 * i]     = d[uint8_t(s[i]) >> 4];
+         out[2 * i + 1] = d[uint8_t(s[i]) & 15];
+      }
+      return out;
+   }
+   uint64_t fnv1a(std::string_view s)
+   {
+      uint64_t h = 0xcbf29ce484222325ull;
+      for (unsigned char c : s)
+      {
+         h ^= c;
+         h *= 0x100000001b3ull;
+      }
+      return h;
+   }
+
+   void write_model(std::ofstream& out, const model& m)
+   {
+      for (const auto& [k, v] : m)
+      {
+         switch (v.kind)
+         {
+            case value::bytes:
+               if (v.data.size() > 4096)
+                  out << "kvh " << hex(k) << ' ' << v.data.size() << ' ' << fnv1a(v.data) << '\n';
+               else
+                  out << "kv " << hex(k) << ' ' << hex(v.data) << '\n';
+               break;
+            case value::typed:
+               out << "typed " << hex(k) << ' ' << v.typenum << ' ' << hex(v.data) << '\n';
+               break;
+            case value::subtree:
+               out << "sub " << hex(k) << ' ' << v.tree_id << '\n';
+               break;
+         }
+      }
+   }
+   void write_expected(const fs::path& file, const std::string& shape, uint64_t seed,
+                       const expected& e)
+   {
+      std::ofstream out(file, std::ios::binary | std::ios::trunc);
+      out << "shape " << shape << " seed " << seed << '\n';
+      for (const auto& [idx, m] : e.roots)
+      {
+         out << "root " << idx << '\n';
+         write_model(out, m);
+         if (auto a = e.absent.find(idx); a != e.absent.end())
+            for (const auto& k : a->second)
+               out << "absent " << hex(k) << '\n';
+      }
+      for (const auto& [id, m] : e.trees)
+      {
+         out << "tree " << id << '\n';
+         write_model(out, m);
+      }
+      out << "end\n";
+      if (!out.good())
+         throw std::runtime_error("cannot write " + file.string());
+   }
+
+   // Keys the model does not hold: random ones, and near misses of keys it does hold.
+   void add_absent(expected& e, uint32_t root, rng& r, size_t want = 400)
+   {
+      const model& m   = e.roots[root];
+      auto&        out = e.absent[root];
+      auto         add = [&](std::string k)
+      {
+         if (k.size() <= 1024 && !m.count(k))
+            out.insert(std::move(k));
+      };
+      add("");
+      add(std::string(1, '\0'));
+      add(std::string(1, '\xff'));
+      add(std::string(1024, '\xff'));
+      add(std::string(1024, '\0'));
+      for (size_t i = 0; i < want / 4; ++i)
+         add(r.bytes(r.below(40)));
+      if (!m.empty())
+      {
+         std::vector<const std::string*> keys;
+         keys.reserve(m.size());
+         for (const auto& kv : m)
+            keys.push_back(&kv.first);
+         for (size_t i = 0; i < want; ++i)
+         {
+            std::string k = *keys[r.below(keys.size())];
+            switch (r.below(5))
+            {
+               case 0: k.push_back('\0'); break;
+               case 1: if (!k.empty()) k.pop_back(); break;
+               case 2: if (!k.empty()) k.back() = char(k.back() + 1); break;
+               case 3: if (!k.empty()) k[r.below(k.size())] ^= char(1 + r.below(255)); break;
+               default: k.push_back(char(r.below(256))); break;
+            }
+            add(std::move(k));
+         }
+      }
+   }
+
+   struct store
+   {
+      fs::path                               dir;
+      std::shared_ptr<database>              db;
+      std::shared_ptr<engine::write_session> ws;
+      explicit store(fs::path d) : dir(std::move(d)) { open(); }
+      void open()
+      {
+         engine::config cfg;
+         db = database::open(dir, psitri::open_mode::create_or_open, cfg);
+         ws = db->start_write_session();
+      }
+      void close()
+      {
+         ws.reset();
+         db.reset();
+      }
+      void reopen()
+      {
+         close();
+         open();
+      }
+   };
+
+   // Applies a batch to the database and to the model in one transaction.
+   struct batch
+   {
+      store&              st;
+      model&              m;
+      engine::transaction tx;
+      batch(store& s, uint32_t root, model& mod) : st(s), m(mod), tx(s.ws->start_transaction(root)) {}
+      void put(const std::string& k, const std::string& v)
+      {
+         tx.upsert(k, v);
+         m[k] = value{value::bytes, v, 0, 0};
+      }
+      void del(const std::string& k)
+      {
+         const int r = tx.remove(k);
+         if ((r >= 0) != (m.erase(k) == 1))
+            throw std::runtime_error("remove disagrees with the model");
+      }
+      void commit() { tx.commit(); }
+   };
+
+   std::string be32(uint32_t v)
+   {
+      char b[4] = {char(v >> 24), char(v >> 16), char(v >> 8), char(v)};
+      return std::string(b, 4);
+   }
+   std::string be64(uint64_t v)
+   {
+      return be32(uint32_t(v >> 32)) + be32(uint32_t(v));
+   }
+
+   size_t mixed_key_len(rng& r)
+   {
+      const uint64_t c = r.below(100);
+      if (c < 50)
+         return r.below(33);
+      if (c < 80)
+         return r.below(129);
+      return r.below(1025);
+   }
+
+   // ── shapes ──────────────────────────────────────────────────────────────────────────
+   void shape_empty(store& st, expected& e, rng& r)
+   {
+      e.roots[0];  // never written
+      // root 1: written, then emptied again
+      model& m = e.roots[1];
+      {
+         batch b(st, 1, m);
+         for (int i = 0; i < 500; ++i)
+            b.put(r.bytes(1 + r.below(20)), r.bytes(r.below(50)));
+         b.commit();
+      }
+      {
+         batch                    b(st, 1, m);
+         std::vector<std::string> keys;
+         for (auto& kv : m)
+            keys.push_back(kv.first);
+         for (auto& k : keys)
+            b.del(k);
+         b.commit();
+      }
+      // root 2: a transaction that commits nothing
+      e.roots[2];
+      {
+         auto tx = st.ws->start_transaction(2);
+         tx.commit();
+      }
+   }
+   void shape_one(store& st, expected& e, rng& r)
+   {
+      // one key per root, of several kinds
+      const std::string keys[] = {std::string("k"), std::string(), r.bytes(1024), r.bytes(300),
+                                  std::string(1, '\0')};
+      const size_t vals[]      = {5, 0, 10, 200, 300};
+      for (uint32_t i = 0; i < 5; ++i)
+      {
+         batch b(st, i, e.roots[i]);
+         b.put(keys[i], r.bytes(vals[i]));
+         b.commit();
+      }
+   }
+   void shape_prefix(store& st, expected& e, rng& r)
+   {
+      model& m = e.roots[0];
+      batch  b(st, 0, m);
+      // groups of keys under long shared prefixes, of several lengths, some nested
+      for (int g = 0; g < 24; ++g)
+      {
+         const size_t      plen   = size_t(20 + r.below(980));
+         const std::string prefix = g % 3 == 0 ? r.text(plen, 2) : r.bytes(plen);
+         const int         n      = int(40 + r.below(300));
+         for (int i = 0; i < n; ++i)
+         {
+            const size_t room = 1024 - plen;
+            const size_t tail = room ? r.below(std::min<size_t>(room, 40) + 1) : 0;
+            b.put(prefix + (r.below(2) ? r.text(tail, 3) : r.bytes(tail)), r.bytes(r.below(120)));
+         }
+         b.put(prefix, "the prefix itself");
+         // a chain: every prefix of one long key
+         if (g % 6 == 0)
+            for (size_t n2 = 0; n2 <= plen; n2 += 1 + r.below(7))
+               b.put(prefix.substr(0, n2), r.bytes(r.below(30)));
+      }
+      // one-byte-alphabet keys: every length of "aaaa..."
+      for (size_t n = 0; n <= 1024; n += 1 + r.below(3))
+         b.put(std::string(n, 'a'), r.bytes(r.below(10)));
+      b.commit();
+   }
+   void shape_random100k(store& st, expected& e, rng& r)
+   {
+      model&                   m = e.roots[0];
+      std::vector<std::string> recent;
+      for (int round = 0; round < 10; ++round)
+      {
+         batch b(st, 0, m);
+         if (round == 0)
+            b.put(std::string(), r.bytes(17));  // the empty key
+         for (int i = 0; i < 10000; ++i)
+         {
+            std::string k;
+            if (!recent.empty() && r.below(10) == 0)
+            {
+               // an extension or a truncation of an earlier key
+               k = recent[r.below(recent.size())];
+               if (r.below(2))
+                  k.resize(r.below(k.size() + 1));
+               k += r.bytes(r.below(12));
+               if (k.size() > 1024)
+                  k.resize(1024);
+            }
+            else
+               k = r.bytes(mixed_key_len(r));
+            b.put(k, r.bytes(r.below(301)));
+            if (recent.size() < 4096)
+               recent.push_back(k);
+            else
+               recent[r.below(recent.size())] = k;
+         }
+         b.commit();
+      }
+   }
+   void shape_dense(store& st, expected& e, rng& r)
+   {
+      model& m = e.roots[0];
+      {
+         // 4-byte big-endian counters: every router fan-out up to 256
+         batch b(st, 0, m);
+         for (uint32_t i = 0; i < 300000; ++i)
+            b.put(be32(i), r.bytes(r.below(24)));
+         b.commit();
+      }
+      {
+         // 8-byte counters from several bases, with gaps of several sizes: fan-outs
+         // between the sparse and the full tiers
+         batch b(st, 0, m);
+         for (uint32_t g = 0; g < 48; ++g)
+         {
+            const uint64_t base = (uint64_t(0x80 + g) << 56) | (r.next() & 0x00FFFFFF00000000ull);
+            const uint32_t step = 1u << (g % 12);
+            const uint32_t n    = 2000 + uint32_t(r.below(6000));
+            for (uint32_t i = 0; i < n; ++i)
+               b.put(be64(base + uint64_t(i) * step), r.bytes(r.below(40)));
+         }
+         b.commit();
+      }
+      {
+         // 2-byte keys: all 65536
+         batch b(st, 1, e.roots[1]);
+         for (uint32_t i = 0; i < 65536; ++i)
+            b.put(be32(i).substr(2), be32(i));
+         b.commit();
+      }
+      {
+         // fan-outs of every size 1..256 at one level, each child a few pages
+         batch b(st, 2, e.roots[2]);
+         for (uint32_t fan = 1; fan <= 256; fan += (fan < 40 ? 1 : 9))
+         {
+            std::vector<uint8_t> bytes(256);
+            for (int i = 0; i < 256; ++i)
+               bytes[size_t(i)] = uint8_t(i);
+            for (int i = 255; i > 0; --i)
+               std::swap(bytes[size_t(i)], bytes[r.below(uint64_t(i) + 1)]);
+            // a narrow window for some, scattered for others
+            if (fan % 2)
+               std::sort(bytes.begin(), bytes.end());
+            const uint32_t at = uint32_t(r.below(257 - fan));
+            for (uint32_t c = 0; c < fan; ++c)
+            {
+               std::string head = be32(fan);
+               head.push_back(char(fan % 2 ? uint8_t(at + c) : bytes[c]));
+               for (uint32_t i = 0; i < 150; ++i)
+                  b.put(head + be32(i), r.bytes(8 + r.below(24)));
+            }
+         }
+         b.commit();
+      }
+      {
+         // 20 to 23 children spread over a window of bytes: the one-cacheline window
+         // nodes (stride 1: 32 wide, 2 and 3: 64 wide, 4 to 6: 128 wide)
+         batch b(st, 3, e.roots[3]);
+         for (uint32_t stride = 1; stride <= 6; ++stride)
+            for (uint32_t count = 20; count <= 23; ++count)
+            {
+               const uint32_t at = uint32_t(r.below(257 - stride * count));
+               for (uint32_t c = 0; c < count; ++c)
+               {
+                  std::string head = "w";
+                  head.push_back(char(stride));
+                  head.push_back(char(count));
+                  head.push_back(char(at + c * stride));
+                  for (uint32_t i = 0; i < 150; ++i)
+                     b.put(head + be32(i), r.bytes(8 + r.below(24)));
+               }
+            }
+         // two runs of adjacent bytes a distance apart: about 20 children in a window
+         // wider than 32 (distance 40) or than 64 (distance 100). A divider between the
+         // runs may add a branch, so several sizes are written.
+         const uint32_t sizes[][2] = {{10, 10}, {10, 9}, {9, 10}, {9, 9}, {11, 9}, {8, 11},
+                                      {10, 8},  {12, 8}, {11, 10}, {7, 12}};
+         uint32_t       id         = 0;
+         for (uint32_t distance : {40u, 100u})
+            for (const auto& size : sizes)
+            {
+               const uint32_t at = uint32_t(r.below(256 - distance - size[1]));
+               for (uint32_t c = 0; c < size[0] + size[1]; ++c)
+               {
+                  std::string head = "g";
+                  head.push_back(char(id));
+                  head.push_back(char(c < size[0] ? at + c : at + distance + (c - size[0])));
+                  for (uint32_t i = 0; i < 150; ++i)
+                     b.put(head + be32(i), r.bytes(8 + r.below(24)));
+               }
+               ++id;
+            }
+         b.commit();
+      }
+   }
+   void shape_large(store& st, expected& e, rng& r)
+   {
+      model& m = e.roots[0];
+      {
+         batch b(st, 0, m);
+         b.put("v/64k", r.bytes(64 * 1024));
+         b.put("v/3m", r.bytes(3 * 1024 * 1024));
+         b.put("v/empty", "");
+         b.put("v/128", r.bytes(128));
+         b.put("v/129", r.bytes(129));
+         b.put("v/4096", r.bytes(4096));
+         b.put("v/4097", r.bytes(4097));
+         b.put("v/2m", r.bytes(2 * 1024 * 1024));
+         b.put("v/2m+1", r.bytes(2 * 1024 * 1024 + 1));
+         b.commit();
+      }
+      {
+         batch b(st, 0, m);
+         // more than a segment: must be chunked
+         b.put("v/33m", r.bytes(33 * 1024 * 1024 + 7));
+         b.put("v/70m", r.bytes(70 * 1024 * 1024 + 12345));
+         // long keys with large and medium values: the key is stored with the value
+         b.put(r.bytes(1024), r.bytes(64 * 1024));
+         b.put(r.bytes(700), r.bytes(3 * 1024 * 1024));
+         b.put(std::string(300, 'k'), r.bytes(40 * 1024 * 1024));
+         for (int i = 0; i < 200; ++i)
+            b.put("m/" + r.bytes(r.below(400)), r.bytes(100 + r.below(9000)));
+         b.commit();
+      }
+      {
+         // replace a large value by a small one and a small one by a large one
+         batch b(st, 0, m);
+         b.put("v/64k", "small now");
+         b.put("v/128", r.bytes(5 * 1024 * 1024));
+         b.commit();
+      }
+      // a second root whose only content is one large value
+      {
+         batch b(st, 1, e.roots[1]);
+         b.put("", r.bytes(3 * 1024 * 1024));
+         b.commit();
+      }
+   }
+   void shape_multiroot(store& st, expected& e, rng& r)
+   {
+      const uint32_t roots[] = {0, 1, 2, 5, 17, 511, 1023};
+      for (uint32_t root : roots)
+      {
+         batch     b(st, root, e.roots[root]);
+         const int n = root == 2 ? 0 : int(1 + r.below(root == 1023 ? 20000 : 3000));
+         for (int i = 0; i < n; ++i)
+            b.put("root" + std::to_string(root) + "/" + r.bytes(r.below(60)),
+                  r.bytes(r.below(200)));
+         b.commit();
+      }
+   }
+   void shape_churn(store& st, expected& e, rng& r)
+   {
+      model&                   m = e.roots[0];
+      std::vector<std::string> keys;
+      {
+         batch b(st, 0, m);
+         for (uint32_t i = 0; i < 120000; ++i)
+         {
+            std::string k = i % 3 == 0 ? be32(uint32_t(r.below(400000)))
+                                       : r.bytes(1 + r.below(i % 7 == 0 ? 300 : 24));
+            b.put(k, r.bytes(r.below(i % 11 == 0 ? 2000 : 150)));
+         }
+         b.commit();
+      }
+      for (auto& kv : m)
+         keys.push_back(kv.first);
+      // remove most of it, in several commits and in a scattered order
+      for (size_t i = keys.size() - 1; i > 0; --i)
+         std::swap(keys[i], keys[r.below(i + 1)]);
+      const size_t remove_n = keys.size() * 9 / 10;
+      for (size_t at = 0; at < remove_n;)
+      {
+         batch        b(st, 0, m);
+         const size_t stop = std::min(remove_n, at + 20000);
+         for (; at < stop; ++at)
+            b.del(keys[at]);
+         b.commit();
+      }
+      // a contiguous range gone entirely: whole pages and routers drop out
+      {
+         batch                    b(st, 0, m);
+         std::vector<std::string> gone;
+         for (auto it = m.lower_bound(std::string(1, '\x40'));
+              it != m.end() && it->first < std::string(1, '\x90'); ++it)
+            gone.push_back(it->first);
+         for (auto& k : gone)
+            b.del(k);
+         b.commit();
+      }
+      // reinsert: half of the removed keys with new values, and new keys
+      {
+         batch b(st, 0, m);
+         for (size_t i = 0; i < remove_n / 2; ++i)
+            b.put(keys[i], r.bytes(r.below(100)));
+         for (uint32_t i = 0; i < 30000; ++i)
+            b.put(r.bytes(1 + r.below(40)), r.bytes(r.below(200)));
+         b.commit();
+      }
+      // root 1: filled, emptied, filled again with other keys
+      model& m1 = e.roots[1];
+      {
+         batch b(st, 1, m1);
+         for (uint32_t i = 0; i < 20000; ++i)
+            b.put(be32(i * 7), "first");
+         b.commit();
+      }
+      {
+         batch b(st, 1, m1);
+         for (uint32_t i = 0; i < 20000; ++i)
+            b.del(be32(i * 7));
+         b.commit();
+      }
+      {
+         batch b(st, 1, m1);
+         for (uint32_t i = 0; i < 5000; ++i)
+            b.put(be32(i * 13 + 1), "second");
+         b.commit();
+      }
+      // root 2: the smallest keys removed. The leftmost page is never dropped while
+      // other pages remain, so it stays, empty, in front of the first key.
+      model& m2 = e.roots[2];
+      {
+         batch b(st, 2, m2);
+         for (uint32_t i = 0; i < 30000; ++i)
+            b.put(be32(i * 3), r.bytes(r.below(40)));
+         b.commit();
+      }
+      {
+         batch b(st, 2, m2);
+         for (uint32_t i = 0; i < 4000 + uint32_t(r.below(500)); ++i)
+            b.del(be32(i * 3));
+         b.commit();
+      }
+   }
+   void shape_commits(store& st, expected& e, rng& r)
+   {
+      model& m0 = e.roots[0];
+      model& m3 = e.roots[3];
+      for (int round = 0; round < 8; ++round)
+      {
+         for (int c = 0; c < 3; ++c)
+         {
+            batch b(st, 0, m0);
+            for (int i = 0; i < 4000; ++i)
+               b.put(r.bytes(1 + r.below(30)), r.bytes(r.below(250)));
+            // update and remove some of what earlier commits wrote
+            int n = 0;
+            for (auto it = m0.begin(); it != m0.end() && n < 600; ++n)
+            {
+               std::string k = it->first;
+               std::advance(it, std::min<size_t>(1 + r.below(40), size_t(std::distance(it, m0.end()))));
+               if (n % 3 == 0)
+                  b.del(k);
+               else
+                  b.put(k, r.bytes(r.below(600)));
+            }
+            b.commit();
+         }
+         {
+            batch b(st, 3, m3);
+            for (int i = 0; i < 1000; ++i)
+               b.put(be64(uint64_t(round) * 1000 + uint64_t(i)), r.bytes(r.below(64)));
+            if (round == 4)
+               b.put("big", r.bytes(1024 * 1024));
+            b.commit();
+         }
+         {
+            // an aborted transaction leaves nothing
+            auto tx = st.ws->start_transaction(0);
+            tx.upsert("aborted/" + std::to_string(round), "never committed");
+            tx.abort();
+         }
+         st.reopen();
+      }
+   }
+   void shape_subtree_typed(store& st, expected& e, rng& r)
+   {
+      model& m = e.roots[0];
+      auto   tx = st.ws->start_transaction(0);
+      for (int i = 0; i < 3000; ++i)
+      {
+         std::string k = "plain/" + r.bytes(r.below(30));
+         std::string v = r.bytes(r.below(100));
+         tx.upsert(k, v);
+         m[k] = value{value::bytes, v, 0, 0};
+      }
+      // typed values: small (in the page) and large tokens (in a record of their own)
+      for (int i = 0; i < 400; ++i)
+      {
+         std::string    k    = "typed/" + r.bytes(r.below(i % 9 == 0 ? 300 : 20));
+         const uint16_t type = uint16_t(1 + r.below(60000));
+         std::string    tok  = r.bytes(i % 5 == 0 ? 130 + r.below(120) : r.below(40));
+         tx.upsert_typed(k, type, tok);
+         m[k] = value{value::typed, tok, type, 0};
+      }
+      // subtrees: empty, small, large (many pages), and one under a long key
+      const size_t sizes[] = {0, 1, 7, 300, 20000};
+      uint32_t     id      = 1;
+      for (size_t n : sizes)
+      {
+         std::string k = "sub/" + std::to_string(n);
+         if (n == 300)
+            k += std::string(400, '/');  // a long key: the record is external
+         auto&  s  = tx.create_subtree(k);
+         model& sm = e.trees[id];
+         for (size_t i = 0; i < n; ++i)
+         {
+            std::string sk = r.bytes(r.below(24));
+            std::string sv = r.bytes(r.below(n == 7 ? 4000 : 80));
+            s.upsert(sk, sv);
+            sm[sk] = value{value::bytes, sv, 0, 0};
+         }
+         m[k] = value{value::subtree, {}, 0, id};
+         ++id;
+      }
+      tx.commit();
+   }
+
+   struct shape_entry
+   {
+      const char* name;
+      void (*fn)(store&, expected&, rng&);
+   };
+   const shape_entry shapes[] = {
+       {"empty", shape_empty},           {"one", shape_one},
+       {"prefix", shape_prefix},         {"random100k", shape_random100k},
+       {"dense", shape_dense},           {"large", shape_large},
+       {"multiroot", shape_multiroot},   {"churn", shape_churn},
+       {"commits", shape_commits},       {"subtree_typed", shape_subtree_typed},
+   };
+
+   // ── the C++ reader's view, compared with the model ──────────────────────────────────
+   template <class Cursor>
+   void check_tree(Cursor c, const model& m, const expected& e, const std::string& what)
+   {
+      auto fail = [&](const std::string& why)
+      { throw std::runtime_error("C++ reader disagrees with the model (" + what + "): " + why); };
+      auto it = m.begin();
+      for (bool ok = c.seek_begin(); ok; ok = c.next(), ++it)
+      {
+         if (it == m.end())
+            fail("the scan has more keys than the model");
+         if (std::string(c.key()) != it->first)
+            fail("key order differs at " + hex(it->first));
+         switch (it->second.kind)
+         {
+            case value::bytes:
+            {
+               auto v = c.template value<std::string>();
+               if (!v || *v != it->second.data)
+                  fail("value of " + hex(it->first));
+               break;
+            }
+            case value::typed:
+            {
+               bool same = false;
+               c.value_any([&](uint16_t t, std::string_view tok)
+                           { same = t == it->second.typenum && tok == it->second.data; });
+               if (!same)
+                  fail("typed value of " + hex(it->first));
+               break;
+            }
+            case value::subtree:
+               if (!c.is_subtree())
+                  fail("not a subtree: " + hex(it->first));
+               check_tree(c.subtree_cursor(), e.trees.at(it->second.tree_id), e,
+                          what + " subtree " + std::to_string(it->second.tree_id));
+               break;
+         }
+      }
+      if (it != m.end())
+         fail("the scan ends before " + hex(it->first));
+   }
+   void verify(const fs::path& dir, const expected& e)
+   {
+      auto db = database::open(dir, psitri::open_mode::read_only);
+      auto rs = db->start_read_session();
+      for (const auto& [idx, m] : e.roots)
+      {
+         check_tree(rs->create_cursor(idx), m, e, "root " + std::to_string(idx));
+         auto c = rs->create_cursor(idx);
+         if (auto a = e.absent.find(idx); a != e.absent.end())
+            for (const auto& k : a->second)
+               if (c.template get<std::string>(k))
+                  throw std::runtime_error("C++ reader finds an absent key");
+      }
+   }
+
+   int bench_get(const fs::path& dir, uint64_t n)
+   {
+      auto                     db = database::open(dir / "db", psitri::open_mode::read_only);
+      auto                     rs = db->start_read_session();
+      auto                     c  = rs->create_cursor(0);
+      std::vector<std::string> keys;
+      for (bool ok = c.seek_begin(); ok; ok = c.next())
+         keys.emplace_back(c.key());
+      if (keys.empty())
+      {
+         std::fprintf(stderr, "root 0 is empty\n");
+         return 2;
+      }
+      rng                   r(42);
+      std::vector<uint32_t> order(n);
+      for (auto& o : order)
+         o = uint32_t(r.below(keys.size()));
+      uint64_t bytes = 0;
+      for (int pass = 0; pass < 3; ++pass)
+      {
+         bytes            = 0;
+         const auto start = std::chrono::steady_clock::now();
+         for (uint32_t o : order)
+            c.get(keys[o], [&](std::string_view v) { bytes += v.size(); });
+         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+         std::printf("cpp get pass %d: %llu keys, %llu reads, %.1f ns/op, %llu value bytes\n", pass,
+                     (unsigned long long)keys.size(), (unsigned long long)n, double(ns) / double(n),
+                     (unsigned long long)bytes);
+      }
+      return 0;
+   }
+}  // namespace
+
+int main(int argc, char** argv)
+{
+   try
+   {
+      if (argc == 2 && std::string(argv[1]) == "--shapes")
+      {
+         for (const auto& s : shapes)
+            std::printf("%s\n", s.name);
+         return 0;
+      }
+      if (argc == 4 && std::string(argv[1]) == "--bench-get")
+         return bench_get(argv[2], std::stoull(argv[3]));
+      if (argc != 4)
+      {
+         std::fprintf(stderr,
+                      "usage: %s <dir> <seed> <shape>\n       %s --shapes\n"
+                      "       %s --bench-get <dir> <reads>\n",
+                      argv[0], argv[0], argv[0]);
+         return 2;
+      }
+      const fs::path    dir   = argv[1];
+      const uint64_t    seed  = std::stoull(argv[2]);
+      const std::string shape = argv[3];
+      const shape_entry* which = nullptr;
+      for (const auto& s : shapes)
+         if (shape == s.name)
+            which = &s;
+      if (!which)
+      {
+         std::fprintf(stderr, "unknown shape %s\n", shape.c_str());
+         return 2;
+      }
+      fs::create_directories(dir);
+      fs::remove_all(dir / "db");
+      fs::remove(dir / "expected.txt");
+      expected e;
+      rng      r(seed * 1000003ull + fnv1a(shape));
+      {
+         store st(dir / "db");
+         which->fn(st, e, r);
+         st.close();
+      }
+      for (auto& [idx, m] : e.roots)
+         add_absent(e, idx, r);
+      if (!database::closed_cleanly(dir / "db"))
+         throw std::runtime_error("the database was not closed cleanly");
+      verify(dir / "db", e);
+      // written last: its presence says the directory is complete
+      write_expected(dir / "expected.txt", shape, seed, e);
+      return 0;
+   }
+   catch (const std::exception& ex)
+   {
+      std::fprintf(stderr, "psitri_interop_gen: %s\n", ex.what());
+      return 3;
+   }
+}

@@ -1,0 +1,3 @@
+cpp get pass 0: 96560 keys, 2000000 reads, 431.4 ns/op, 300444537 value bytes
+cpp get pass 1: 96560 keys, 2000000 reads, 418.9 ns/op, 300444537 value bytes
+cpp get pass 2: 96560 keys, 2000000 reads, 426.5 ns/op, 300444537 value bytes

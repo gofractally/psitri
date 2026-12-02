@@ -1,0 +1,9 @@
+[package]
+name = "sal"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "psitri's segment allocator (libraries/sal): the layout of its mapped files and a read-only view of a store"
+
+[dependencies]
+libc.workspace = true

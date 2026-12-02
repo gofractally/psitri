@@ -1,0 +1,129 @@
+//! `sal/control_block.hpp`: the 64-bit word behind every `ptr_address`.
+
+use crate::location::Location;
+use core::mem::size_of;
+use core::sync::atomic::AtomicU64;
+
+/// `sal::control_block`: one atomic word per object, in `ptrs/zone.bin`, indexed by
+/// `ptr_address`. The read-only view never writes it and reads it as a plain word
+/// (the store is closed; see the crate documentation).
+#[repr(transparent)]
+pub struct ControlBlock {
+    pub data: AtomicU64,
+}
+const _: () = assert!(size_of::<ControlBlock>() == 8); // SAL_PIN_LAYOUT(sizeof(control_block), 8)
+
+/// `sal::control_block::control_block_data`, the bitfields of the word:
+///
+/// ```text
+/// uint64_t ref : 18;               bits  0..17
+/// uint64_t type : 6;               bits 18..23   opaque to SAL (the engine's dispatch hint)
+/// uint64_t cacheline_offset : 38;  bits 24..61
+/// uint64_t active : 1;             bit  62
+/// uint64_t pending_cache : 1;      bit  63
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ControlBlockData(pub u64);
+
+impl ControlBlockData {
+    pub const REF_BITS: u32 = 18;
+    pub const TYPE_BITS: u32 = 6;
+    pub const CACHELINE_OFFSET_BITS: u32 = 38;
+    /// `control_block::location_offset`.
+    pub const LOCATION_OFFSET: u32 = 24;
+    /// `control_block::max_cacheline_offset`.
+    pub const MAX_CACHELINE_OFFSET: u64 = (1 << 38) - 1;
+    /// `control_block::max_ref_count`.
+    pub const MAX_REF_COUNT: u64 = (1 << 18) - crate::config::MAX_THREADS as u64;
+
+    #[inline]
+    pub const fn ref_count(self) -> u32 {
+        (self.0 & ((1 << Self::REF_BITS) - 1)) as u32
+    }
+    /// The 6-bit field SAL does not interpret. The Large Engine keeps the dispatch
+    /// shape in its low 2 bits and the segment-presence map in its high 4, as hints;
+    /// the node is the truth and this reader does not use the hints.
+    #[inline]
+    pub const fn user_type(self) -> u8 {
+        ((self.0 >> Self::REF_BITS) & ((1 << Self::TYPE_BITS) - 1)) as u8
+    }
+    #[inline]
+    pub const fn cacheline_offset(self) -> u64 {
+        (self.0 >> Self::LOCATION_OFFSET) & Self::MAX_CACHELINE_OFFSET
+    }
+    #[inline]
+    pub const fn loc(self) -> Location {
+        Location::from_cacheline(self.cacheline_offset())
+    }
+    #[inline]
+    pub const fn active(self) -> bool {
+        (self.0 >> 62) & 1 != 0
+    }
+    #[inline]
+    pub const fn pending_cache(self) -> bool {
+        (self.0 >> 63) != 0
+    }
+    /// Builds a word from its fields (tests and, later, the writer).
+    pub const fn from_fields(
+        ref_count: u32,
+        user_type: u8,
+        cacheline_offset: u64,
+        active: bool,
+        pending_cache: bool,
+    ) -> Self {
+        ControlBlockData(
+            (ref_count as u64 & ((1 << Self::REF_BITS) - 1))
+                | ((user_type as u64 & 0x3F) << Self::REF_BITS)
+                | ((cacheline_offset & Self::MAX_CACHELINE_OFFSET) << Self::LOCATION_OFFSET)
+                | ((active as u64) << 62)
+                | ((pending_cache as u64) << 63),
+        )
+    }
+}
+
+const _: () = assert!(
+    ControlBlockData::REF_BITS + ControlBlockData::TYPE_BITS == ControlBlockData::LOCATION_OFFSET
+);
+const _: () =
+    assert!(ControlBlockData::LOCATION_OFFSET + ControlBlockData::CACHELINE_OFFSET_BITS == 62);
+// 38 bits of 128-byte cachelines address exactly max_database_size
+const _: () = assert!(
+    (ControlBlockData::MAX_CACHELINE_OFFSET + 1) << crate::config::CACHELINE_SHIFT
+        == crate::config::MAX_DATABASE_SIZE
+);
+const _: () = assert!(ControlBlockData::MAX_REF_COUNT == 262_080);
+
+impl core::fmt::Debug for ControlBlockData {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{{ref:{} type:{} loc:{} active:{} pending_cache:{}}}",
+            self.ref_count(),
+            self.user_type(),
+            self.loc().absolute_address(),
+            self.active() as u8,
+            self.pending_cache() as u8
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bitfields_round_trip() {
+        let d = ControlBlockData::from_fields(0x2_ABCD, 0x2A, 0x12_3456_789A, true, false);
+        assert_eq!(d.ref_count(), 0x2_ABCD);
+        assert_eq!(d.user_type(), 0x2A);
+        assert_eq!(d.cacheline_offset(), 0x12_3456_789A);
+        assert!(d.active());
+        assert!(!d.pending_cache());
+        // ref in the low bits: a fetch_add(1) of the C++ is +1 on the word
+        assert_eq!(ControlBlockData(d.0 + 1).ref_count(), 0x2_ABCE);
+        assert_eq!(ControlBlockData(1).ref_count(), 1);
+        assert_eq!(ControlBlockData(1 << 18).user_type(), 1);
+        assert_eq!(ControlBlockData(1 << 24).cacheline_offset(), 1);
+        assert!(ControlBlockData(1 << 63).pending_cache());
+    }
+}

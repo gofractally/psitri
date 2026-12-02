@@ -432,13 +432,31 @@ impl<E: Engine> DeltaTransaction<E> {
         ))
     }
 
-    /// Apply the changes in key order and publish the root.
+    /// Apply the changes in key order and publish the root. A failure ends
+    /// the transaction (it is aborted: nothing was published); use
+    /// [`DeltaTransaction::try_commit`] to keep it.
     pub fn commit(mut self) -> Result<(), TxError<E::Error>> {
-        let mut inner = self.inner.take().expect("the transaction has not ended");
-        let applied = self.ops.apply_to(&mut inner);
+        self.try_commit()
+        // (on an error `self` is dropped here, which aborts)
+    }
+    /// C++ `commit()` as it behaves when it throws: apply the changes in key
+    /// order and publish the root, and **when applying them fails, leave the
+    /// transaction as it was**. That is the case of a full store
+    /// (`psitri::storage_full` from one of the writes): nothing was published,
+    /// the transaction still reads what it read (its changes are still kept
+    /// aside), and it can be committed again once there is room, changed
+    /// first (a value removed again), or aborted. Committing again applies
+    /// every change again; that is harmless, each is "this key has this value"
+    /// or "this key is gone".
+    ///
+    /// After `Ok` the transaction has ended. An engine error that is not a
+    /// refusal before the write (one that leaves the engine's transaction
+    /// `must_abort`) makes every later attempt fail too: abort then.
+    pub fn try_commit(&mut self) -> Result<(), TxError<E::Error>> {
+        let inner = self.inner.as_mut().expect("the transaction has not ended");
+        self.ops.apply_to(inner).map_err(TxError::Engine)?;
+        let inner = self.inner.take().expect("checked above");
         self.finish();
-        // (a failure to apply drops `inner`, which aborts it)
-        applied.map_err(TxError::Engine)?;
         inner.commit().map_err(TxError::Engine)
     }
     /// Discard the changes. The root is as it was.

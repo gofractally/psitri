@@ -43,7 +43,7 @@
 //! | `psitri::big_engine`, `default_engine` | [`BigEngine`], [`DefaultEngine`]; its role types are in [`big`] |
 //! | `database_for<E>`, `config_for<E>`, `snapshot_for<E>` | [`DatabaseFor`], [`ConfigFor`], [`SnapshotFor`] |
 //! | `open_mode`, `sync_mode` | [`OpenMode`], [`SyncMode`] |
-//! | `storage_full`, `incompatible_store` | [`Error::StorageFull`], [`Error::IncompatibleStore`] ([`is_storage_full`]) |
+//! | `storage_full`, `incompatible_store` | [`Error::StorageFull`] with the C++ fields ([`big::StorageFull`], [`is_storage_full`]), [`Error::IncompatibleStore`] |
 //! | `above_every_key`, `max_key_size`, `read_all`, `api_version` | [`ABOVE_EVERY_KEY`], [`MAX_KEY_SIZE`], [`READ_ALL`], [`API_VERSION`] |
 //! | `delta_store`, `pooled_delta_store` | [`DeltaStore`], [`PooledDeltaStore`] |
 //! | `merged_cursor<Base>` | [`MergedCursor`] (and [`EmptyCursor`] for a null root) |
@@ -61,19 +61,20 @@
 //!   changes aside add their own refusals in [`TxError`].
 //! * **Handles are owned and reference-counted, not borrowed.** A session, a
 //!   transaction, a snapshot and a cursor of [`BigEngine`] each hold the
-//!   database open (`Rc`), as the C++ ones hold `shared_ptr`s, so they can be
-//!   kept in structs and a cursor can be held while its transaction is written
-//!   to. The cost today is in [`big`]'s documentation: one thread, and a
-//!   cursor that keeps a key, not a place in a page.
+//!   database open (`Arc`), as the C++ ones hold `shared_ptr`s, so they can be
+//!   kept in structs, moved to other threads, and a cursor can be held while
+//!   its transaction is written to. What is `Send` and `Sync`, which calls
+//!   wait, and the Rust form of each sharing pattern of the C++ node are in
+//!   [`big`]'s documentation.
 //! * **No overloading or default arguments.** `get(key)` and
 //!   `get_with(key, callback)`; `get_range(key, offset, length)`.
 //! * **`commit(self)` / `abort(self)`** consume the transaction.
 //!
-//! # What waits on the rest of the port
+//! # What is not ported
 //!
-//! Threads (a reader beside a writer, sessions on several threads), recovery
-//! of a store that was not closed, the compactor, checksums, the hooks of
-//! typed values. `docs/rust_port_review_notes.md` has the list and the table
+//! The hooks of typed values, the engine's own savepoints, an editor of a
+//! subtree in place, `pinned_value`, `count_keys`, `set_storage_limits`, the
+//! Small Engine. `docs/rust_port_review_notes.md` has the list and the table
 //! of what the psibase node calls against what exists here.
 #![deny(unsafe_code)]
 
@@ -128,7 +129,10 @@ pub use sal::SyncType as SyncMode;
 
 /// The Large Engine's error type. C++ `psitri::storage_full` is
 /// [`Error::StorageFull`]: returned by a writer's calls only, before the write
-/// has changed anything, with the transaction intact. C++
+/// has changed anything, with the transaction intact. Its fields (`which`,
+/// `limit_bytes`, `size_bytes`, `disk_free_bytes`, `disk_margin_bytes`,
+/// `os_error`) are [`big::StorageFull`]'s, reached with
+/// [`Error::storage_full`]. C++
 /// `psitri::incompatible_store` is [`Error::IncompatibleStore`]: returned by
 /// `open` for a store written by an incompatible version of the storage
 /// format; nothing was read from it or changed.
@@ -183,9 +187,24 @@ pub trait EngineTransaction: AbortableTransaction {
 ///  - A transaction's own cursor shows the root as that transaction has
 ///    changed it so far, in both directions, and is likewise a snapshot.
 ///
-/// `tests/conformance.rs` and `tests/transactions.rs` check these on every
-/// engine listed there (as far as one thread can: see the crate
-/// documentation).
+/// `tests/conformance.rs`, `tests/transactions.rs` and `tests/threads.rs`
+/// check these on every engine listed there.
+///
+/// A transaction of the Large Engine stays on the thread that started it, as
+/// the C++ one does (see [`big`]): it is not `Send`.
+///
+/// ```compile_fail
+/// fn send<T: Send>() {}
+/// send::<psitri::big::Transaction>();
+/// ```
+/// ```
+/// fn send<T: Send + Sync>() {}
+/// send::<psitri::big::Database>();
+/// send::<psitri::big::WriteSession>();
+/// send::<psitri::big::ReadSession>();
+/// send::<psitri::big::SharedTree>();
+/// send::<psitri::big::Cursor>();
+/// ```
 ///
 /// Holds for every bundle that satisfies the bounds, and for nothing else
 /// (C++ `static_assert(!psitri::engine<int>)`):

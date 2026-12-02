@@ -836,6 +836,17 @@ fn handles_follow_the_ownership_rules() {
     assert!(matches!(ws.set_root(5, &foreign), Err(Error::InvalidArgument(_))));
     assert!(!tx.must_abort());
 
+    // Removing a key over the limit is an ordinary miss (the engine's own
+    // answer now, in a transaction and in an editor), as reading one is.
+    let over = vec![b'k'; 1025];
+    assert_eq!(tx.remove(&over).unwrap(), -1);
+    assert!(tx.get(&over).unwrap().is_none());
+    assert!(tx.upsert(&over, b"v").is_err());
+    assert!(!tx.must_abort());
+    let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+    assert_eq!(edit.remove(&over).unwrap(), -1);
+    drop(edit);
+
     // Typed values: the kind is the engine's record, and a byte read of one is
     // an error, not an absence.
     tx.upsert_typed(b"typed", 77, b"token").unwrap();
@@ -933,6 +944,44 @@ fn a_full_store_refuses_the_write_and_keeps_the_transaction() {
     let after = contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap());
     assert_eq!(after.len(), written as usize);
     assert!(after.contains_key(&0u32.to_be_bytes()[..]));
+
+    // `try_commit`, as the C++ `commit()` that throws: the refused transaction
+    // is still there, reads what it read, and commits once it asks for less.
+    let mut tx = DeltaTransaction::<BigEngine>::new(&ws, 0).unwrap();
+    for i in 0..4u32 {
+        tx.upsert(&(1000 + i).to_be_bytes(), &chunk).unwrap();
+    }
+    tx.upsert(b"small", b"kept").unwrap();
+    let shown = contents(tx.snapshot_cursor().unwrap());
+    assert_eq!(shown.len(), written as usize + 5);
+    for attempt in 0..2 {
+        match tx.try_commit() {
+            Err(TxError::Engine(e)) => {
+                assert!(is_storage_full(&e), "{e}");
+                let full = e.storage_full().unwrap();
+                assert_eq!(full.limit_bytes, cfg.max_database_size as u64, "attempt {attempt}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // nothing was published, and the transaction shows what it showed
+        assert_eq!(contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()), after);
+        assert_eq!(contents(tx.snapshot_cursor().unwrap()), shown);
+        assert_eq!(tx.get(b"small").unwrap().as_deref(), Some(&b"kept"[..]));
+        assert_eq!(tx.changed_keys(), 5);
+    }
+    for i in 0..4u32 {
+        tx.remove(&(1000 + i).to_be_bytes()).unwrap();
+    }
+    tx.try_commit().unwrap();
+    let mut expected = after.clone();
+    expected.insert(b"small".to_vec(), b"kept".to_vec());
+    assert_eq!(contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()), expected);
+    // (a remove goes through in a full store; the rest of the test starts
+    // from what was there before)
+    let mut tx = ws.start_transaction(0).unwrap();
+    assert_eq!(tx.remove(b"small").unwrap(), 0);
+    tx.commit().unwrap();
+    assert_eq!(contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()), after);
     // the store stays usable: removes go through, and reads
     let mut tx = DeltaTransaction::<BigEngine>::new(&ws, 0).unwrap();
     assert_eq!(tx.remove_range(&0u32.to_be_bytes(), &2u32.to_be_bytes()).unwrap(), 2.min(written) as u64);
@@ -941,4 +990,78 @@ fn a_full_store_refuses_the_write_and_keeps_the_transaction() {
         contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()).len(),
         written as usize - 2.min(written) as usize
     );
+}
+
+// ── the compactor ──────────────────────────────────────────────────────────────
+
+/// The compactor runs under the public interface, started by `open` and
+/// stopped by `close`, with the node's configuration (`psitriStorage.cpp`: no
+/// read cache, nothing pinned, so the unpinned threshold of 16 MiB of dead
+/// space decides). The same churn is written with it and without it
+/// (`OpenOptions::compactor`), and the store without it is then compacted by
+/// hand.
+#[test]
+fn the_compactor_runs_under_the_public_interface() {
+    fn node_config() -> big::Config {
+        let mut cfg = config(SyncMode::None);
+        cfg.enable_read_cache = 0;
+        cfg.max_pinned_cache_size_mb = 0;
+        cfg
+    }
+    /// 200 rounds that each rewrite 1,500 values of 2,000 bytes: 600 MB
+    /// written, 3 MB alive.
+    fn churn(db: &big::Database) -> (Model, u64) {
+        let ws = db.start_write_session().unwrap();
+        let mut model = Model::new();
+        let mut largest = 0;
+        for round in 0..200u32 {
+            let mut tx = ws.start_transaction(0).unwrap();
+            for i in 0..1500u32 {
+                let (key, value) = (i.to_be_bytes().to_vec(), pattern(2000, (round * 1500 + i) as u64));
+                tx.upsert(&key, &value).unwrap();
+                model.insert(key, value);
+            }
+            tx.commit().unwrap();
+            largest = largest.max(db.usage().unwrap().size_bytes);
+        }
+        (model, largest)
+    }
+    const SEGMENT: u64 = 32 * 1024 * 1024;
+    let with = Scratch::new("big-compactor-on");
+    let without = Scratch::new("big-compactor-off");
+
+    let db = big::Database::open(with.path(), OpenMode::CreateOnly, &node_config()).unwrap();
+    let (model, largest_with) = churn(&db);
+    db.close().unwrap();
+
+    let options = big::OpenOptions {
+        compactor: false,
+        ..Default::default()
+    };
+    let db = big::Database::open_with(without.path(), OpenMode::CreateOnly, &node_config(), options).unwrap();
+    let (_, largest_without) = churn(&db);
+    // by hand: every segment with a megabyte of dead space
+    let stats = db.compact_now(1 << 20).unwrap();
+    assert!(stats.segments >= 4 && stats.objects_moved > 0, "{stats:?}");
+    require_same_scan(db.start_read_session().unwrap().create_cursor(0).unwrap(), &model);
+    db.close().unwrap();
+
+    eprintln!(
+        "600 MB written, 3 MB alive: segment file at most {} MiB with the compactor, {} MiB without;          by hand: {} segments emptied, {} objects moved",
+        largest_with >> 20,
+        largest_without >> 20,
+        stats.segments,
+        stats.objects_moved
+    );
+    assert!(largest_without >= 16 * SEGMENT, "the churn did not fill segments: {largest_without}");
+    assert!(
+        largest_with * 2 <= largest_without,
+        "the compactor did not keep the store small: {largest_with} against {largest_without}"
+    );
+    // both stores hold the same, and close leaves both small
+    for dir in [with.path(), without.path()] {
+        let db = big::Database::open(dir, OpenMode::ReadOnly, &node_config()).unwrap();
+        require_same_scan(db.start_read_session().unwrap().create_cursor(0).unwrap(), &model);
+        assert!(db.usage().unwrap().size_bytes <= 4 * SEGMENT, "{:?}", db.usage().unwrap());
+    }
 }

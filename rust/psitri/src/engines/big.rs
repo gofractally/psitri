@@ -697,7 +697,7 @@ impl Database {
     ) -> Result<Database> {
         let read_only = mode == OpenMode::ReadOnly;
         let db = if read_only {
-            sa::Database::open_read_only(dir)?
+            sa::Database::open_read_only_with(dir, &config.runtime)?
         } else {
             let mode = match mode {
                 OpenMode::CreateOrOpen => sal::OpenMode::CreateOrOpen,
@@ -1083,12 +1083,55 @@ enum Place {
     End,
 }
 
-/// An entry a cursor has read: its key, and its value when that was plain
-/// bytes short enough to take along.
-#[derive(Clone)]
+/// An entry a cursor has read: where its key is in the cursor's buffer, and
+/// its value when that was plain bytes short enough to take along.
+#[derive(Clone, Copy)]
 struct Entry {
-    key: Vec<u8>,
-    value: Option<Vec<u8>>,
+    key: (u32, u32),
+    value: Option<(u32, u32)>,
+}
+
+/// The entries a cursor has read, in the order it was moving, with their
+/// bytes in one buffer (no allocation per entry).
+#[derive(Clone, Default)]
+struct Batch {
+    entries: Vec<Entry>,
+    bytes: Vec<u8>,
+}
+impl Batch {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes.clear();
+    }
+    fn put(&mut self, part: &[u8]) -> (u32, u32) {
+        let start = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(part);
+        (start, self.bytes.len() as u32)
+    }
+    /// Takes along the entry `c` is on.
+    fn push(&mut self, c: &sa::Cursor<'_>) {
+        let key = self.put(c.key());
+        // Anything that is not short plain bytes (a long value, a typed value,
+        // a subtree, an entry that cannot be read) is left to be read where it
+        // is asked for, with whatever that read answers.
+        let value = match c.value_size() {
+            Ok(Some(size)) if size <= PEEK => match c.value() {
+                Ok(Some(value)) => Some(self.put(&value)),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.entries.push(Entry { key, value });
+    }
+    fn key(&self, at: usize) -> &[u8] {
+        let (start, end) = self.entries[at].key;
+        &self.bytes[start as usize..end as usize]
+    }
+    fn value(&self, at: usize) -> Option<&[u8]> {
+        self.entries[at]
+            .value
+            .map(|(start, end)| &self.bytes[start as usize..end as usize])
+    }
 }
 
 /// A value up to this size is copied when a cursor reads the entry it is in,
@@ -1096,20 +1139,6 @@ struct Entry {
 const PEEK: u64 = 512;
 /// The most entries a cursor reads ahead of where it is.
 const READ_AHEAD: usize = 64;
-
-fn entry_at(c: &sa::Cursor<'_>) -> Entry {
-    // Anything that is not short plain bytes (a long value, a typed value, a
-    // subtree, an entry that cannot be read) is left to be read where it is
-    // asked for, with whatever that read answers.
-    let value = match c.value_size() {
-        Ok(Some(size)) if size <= PEEK => c.value().ok().flatten().map(|v| v.into_owned()),
-        _ => None,
-    };
-    Entry {
-        key: c.key().to_vec(),
-        value,
-    }
-}
 
 /// C++ `big_engine::cursor`: a cursor over a tree as it was when the cursor
 /// was made. It holds the tree, so it can be kept across later writes and
@@ -1129,8 +1158,10 @@ pub struct Cursor {
     tree: Attached,
     place: Place,
     /// The entries read, in the order the cursor was moving (`forward`); the
-    /// cursor is on `ahead[at]` when `place` is `Valid`.
-    ahead: Vec<Entry>,
+    /// cursor is on entry `at` of it when `place` is `Valid`.
+    ahead: Batch,
+    /// The batch before, kept for its memory.
+    spare: Batch,
     at: usize,
     forward: bool,
     /// The read that filled `ahead` reached the end it was moving toward.
@@ -1144,7 +1175,8 @@ impl Cursor {
         Cursor {
             tree,
             place: Place::End,
-            ahead: Vec::new(),
+            ahead: Batch::default(),
+            spare: Batch::default(),
             at: 0,
             forward: true,
             exhausted: false,
@@ -1165,19 +1197,25 @@ impl Cursor {
         f: impl for<'a> FnOnce(&mut sa::Cursor<'a>) -> Result<bool>,
     ) -> Result<bool> {
         let root = self.tree.root.root;
+        let ahead = &mut self.ahead;
         let landed = self.tree.session.read(|reader| {
             let mut c = sa::Tree::at(reader, root).cursor();
             Ok(match f(&mut c)? {
-                true => Ok(entry_at(&c)),
+                true => {
+                    ahead.clear();
+                    ahead.push(&c);
+                    Ok(())
+                }
                 false => Err(if c.is_rend() { Place::Rend } else { Place::End }),
             })
         });
         self.batch = 0;
         self.forward = forward;
         match landed {
-            Ok(Ok(entry)) => {
-                self.leave(Place::Valid);
-                self.ahead.push(entry);
+            Ok(Ok(())) => {
+                self.place = Place::Valid;
+                self.at = 0;
+                self.exhausted = false;
                 Ok(true)
             }
             Ok(Err(place)) => {
@@ -1196,7 +1234,7 @@ impl Cursor {
         debug_assert!(self.place == Place::Valid);
         // an entry already read, on either side of the current one
         if forward == self.forward {
-            if self.at + 1 < self.ahead.len() {
+            if self.at + 1 < self.ahead.entries.len() {
                 self.at += 1;
                 return Ok(true);
             }
@@ -1215,7 +1253,9 @@ impl Cursor {
             4
         };
         let (root, batch) = (self.tree.root.root, self.batch);
-        let key = &self.ahead[self.at].key;
+        let key = self.ahead.key(self.at);
+        let next = &mut self.spare;
+        next.clear();
         let read = self.tree.session.read(|reader| {
             let mut c = sa::Tree::at(reader, root).cursor();
             if !c.find(key)? {
@@ -1223,25 +1263,24 @@ impl Cursor {
                     "a cursor's key is no longer in the tree the cursor holds",
                 ));
             }
-            let mut entries = Vec::with_capacity(batch);
             let mut exhausted = false;
-            while entries.len() < batch {
+            while next.entries.len() < batch {
                 if !(if forward { c.next() } else { c.prev() })? {
                     exhausted = true;
                     break;
                 }
-                entries.push(entry_at(&c));
+                next.push(&c);
             }
-            Ok((entries, exhausted))
+            Ok(exhausted)
         });
         match read {
-            Ok((entries, exhausted)) => {
+            Ok(exhausted) => {
                 self.forward = forward;
-                if entries.is_empty() {
+                if self.spare.entries.is_empty() {
                     self.leave(if forward { Place::End } else { Place::Rend });
                     return Ok(false);
                 }
-                self.ahead = entries;
+                std::mem::swap(&mut self.ahead, &mut self.spare);
                 self.at = 0;
                 self.exhausted = exhausted;
                 Ok(true)
@@ -1256,7 +1295,7 @@ impl Cursor {
     /// there.
     fn here<R>(&self, f: impl for<'a> FnOnce(&sa::Cursor<'a>) -> Result<R>) -> Result<R> {
         let root = self.tree.root.root;
-        let key = &self.ahead[self.at].key;
+        let key = self.ahead.key(self.at);
         self.tree.session.read(|reader| {
             let mut c = sa::Tree::at(reader, root).cursor();
             if !c.find(key)? {
@@ -1312,7 +1351,7 @@ impl Cursor {
     /// The key of the entry the cursor is on; empty when it is on none.
     pub fn key(&self) -> &[u8] {
         match self.place {
-            Place::Valid => &self.ahead[self.at].key,
+            Place::Valid => self.ahead.key(self.at),
             _ => &[],
         }
     }
@@ -1327,7 +1366,7 @@ impl Cursor {
         if self.place != Place::Valid {
             return Ok(false);
         }
-        if let Some(value) = &self.ahead[self.at].value {
+        if let Some(value) = self.ahead.value(self.at) {
             callback(adb::value_slice(value, offset, length));
             return Ok(true);
         }
@@ -1368,14 +1407,14 @@ impl Cursor {
         if self.place != Place::Valid {
             return Ok(None);
         }
-        if let Some(value) = &self.ahead[self.at].value {
+        if let Some(value) = self.ahead.value(self.at) {
             return Ok(Some(value.len() as u64));
         }
         self.here(|c| c.value_size())
     }
     /// Whether the entry the cursor is on is a nested tree.
     pub fn is_subtree(&mut self) -> Result<bool> {
-        if self.place != Place::Valid || self.ahead[self.at].value.is_some() {
+        if self.place != Place::Valid || self.ahead.value(self.at).is_some() {
             return Ok(false);
         }
         self.here(|c| c.is_subtree())
@@ -1384,7 +1423,7 @@ impl Cursor {
     /// position, held, bound to the cursor's session. `None` when the entry
     /// is not one.
     pub fn subtree(&mut self) -> Result<Option<Tree>> {
-        if self.place != Place::Valid || self.ahead[self.at].value.is_some() {
+        if self.place != Place::Valid || self.ahead.value(self.at).is_some() {
             return Ok(None);
         }
         let found = self.here(|c| Ok(c.subtree()?.map(|sub| sub.root_address())))?;

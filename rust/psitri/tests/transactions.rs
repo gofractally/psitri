@@ -16,8 +16,8 @@
 //! | "the upper bound above every key is above every key" (3 sections) | `the_upper_bound_above_every_key` |
 //! | "a key over the limit is refused when it is written" | `a_key_over_the_limit_is_refused_when_written` |
 //! | "a transient transaction reads its own changes and leaves the root alone" | `a_transient_transaction_reads_its_own_changes` |
-//! | "a delta transaction commits exactly what it showed" | `a_delta_transaction_commits_exactly_what_it_showed`; the reader *thread* is a read session on the same thread |
-//! | "transient transactions run in parallel on one snapshot" | `transient_transactions_on_read_sessions`: the four workers run one after another, each through its own read session. **Not parallel**: the handles are not `Send` yet |
+//! | "a delta transaction commits exactly what it showed" | `a_delta_transaction_commits_exactly_what_it_showed`, with the reader on another thread |
+//! | "transient transactions run in parallel on one snapshot" | `transient_transactions_on_read_sessions`: four threads at once, each with its own read session |
 //! | "an engine's own transaction reads its own changes" | `an_engines_own_transaction_reads_its_own_changes` |
 //! | "changes kept aside are applied to a tree that is in no root" (Large Engine) | `big_changes_are_applied_to_a_tree_in_no_root` |
 //! | "a nested transaction's changes fold into the outer one" | `a_nested_transactions_changes_fold_into_the_outer_one` |
@@ -440,7 +440,10 @@ fn a_transient_transaction_reads_its_own_changes<E: TestEngine<Error: Debug>>() 
     }
 }
 
-fn a_delta_transaction_commits_exactly_what_it_showed<E: TestEngine<Error: Debug>>() {
+fn a_delta_transaction_commits_exactly_what_it_showed<E: TestEngine<Error: Debug>>()
+where
+    psitri::DatabaseFor<E>: Sync,
+{
     let temp = Scratch::new("tx-delta");
     let (db, writer) = new_db::<E>(&temp);
     let mut committed_model = Model::new();
@@ -451,12 +454,17 @@ fn a_delta_transaction_commits_exactly_what_it_showed<E: TestEngine<Error: Debug
             let mut tx = DeltaTransaction::<E>::new(&writer, 2).unwrap();
             let mut expected = committed_model.clone();
             exercise(&mut tx, &mut expected, &mut rng, 400);
-            // Until commit the root is unchanged for everyone else. (C++: a
-            // reader on another thread.)
-            {
-                let reader = db.start_read_session().unwrap();
-                require_same_scan(reader.create_cursor(2).unwrap(), &committed_model);
-            }
+            // Until commit the root is unchanged for everyone else: a reader
+            // on another thread, with its own read session, as in the C++.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let reader = db.start_read_session().unwrap();
+                        require_same_scan(reader.create_cursor(2).unwrap(), &committed_model);
+                    })
+                    .join()
+                    .unwrap()
+            });
             if keep {
                 tx.commit().unwrap();
                 committed_model = expected;
@@ -487,7 +495,10 @@ impl<E: Engine> KvTree for ReaderSnapshot<E> {
     }
 }
 
-fn transient_transactions_on_read_sessions<E: TestEngine<Error: Debug>>() {
+fn transient_transactions_on_read_sessions<E: TestEngine<Error: Debug>>()
+where
+    psitri::DatabaseFor<E>: Sync,
+{
     let temp = Scratch::new("tx-readers");
     let db = open::<E>(&temp.path().join("db"), OpenMode::CreateOnly, SyncMode::None).unwrap();
     let committed_model;
@@ -497,27 +508,39 @@ fn transient_transactions_on_read_sessions<E: TestEngine<Error: Debug>>() {
         fill::<E>(&writer, 0, &mut rng, 200);
         committed_model = committed::<E>(&writer, 0);
     }
-    for t in 0..4u64 {
-        // Each worker reads through its own read session.
-        let base = ReaderSnapshot::<E>(Rc::new(db.start_read_session().unwrap()));
-        let mut rng = Rng::new(1000 + t);
-        for _round in 0..20 {
-            let mut tx = TransientTransaction::new(base.clone());
-            let mut expected = committed_model.clone();
-            for _ in 0..200 {
-                let key = random_key(&mut rng);
-                if rng.below(3) != 0 {
-                    let value = random_value(&mut rng);
-                    tx.upsert(&key, &value).unwrap();
-                    expected.insert(key, value);
-                } else {
-                    tx.remove(&key).unwrap();
-                    expected.remove(&key);
-                }
-            }
-            require_same_scan(tx.snapshot_cursor().unwrap(), &expected);
+    // Four workers at once, as in the C++ ("transient transactions run in
+    // parallel on one snapshot"): each on its own thread, reading through its
+    // own read session, all over the same committed root.
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4u64)
+            .map(|t| {
+                let (db, committed_model) = (&db, &committed_model);
+                scope.spawn(move || {
+                    let base = ReaderSnapshot::<E>(Rc::new(db.start_read_session().unwrap()));
+                    let mut rng = Rng::new(1000 + t);
+                    for _round in 0..20 {
+                        let mut tx = TransientTransaction::new(base.clone());
+                        let mut expected = committed_model.clone();
+                        for _ in 0..200 {
+                            let key = random_key(&mut rng);
+                            if rng.below(3) != 0 {
+                                let value = random_value(&mut rng);
+                                tx.upsert(&key, &value).unwrap();
+                                expected.insert(key, value);
+                            } else {
+                                tx.remove(&key).unwrap();
+                                expected.remove(&key);
+                            }
+                        }
+                        require_same_scan(tx.snapshot_cursor().unwrap(), &expected);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
         }
-    }
+    });
 }
 
 fn an_engines_own_transaction_reads_its_own_changes<E: TestEngine<Error: Debug>>() {

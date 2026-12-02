@@ -7,7 +7,7 @@
 //! | C++ case | here |
 //! |---|---|
 //! | the `static_assert`s on `psitri::engine` / `range_engine` / `multi_root_transaction` | `the_concepts_hold` (and the constant assertions in `psitri/src/lib.rs`); the negative ones are `compile_fail` doc tests below |
-//! | "bytes, transactions, snapshots, bounds, reopen" | `bytes_transactions_snapshots_bounds_reopen`. The reader *thread* is a reader on the same thread: the Rust handles are not `Send` yet |
+//! | "bytes, transactions, snapshots, bounds, reopen" | `bytes_transactions_snapshots_bounds_reopen`, with the reader on its own thread |
 //! | "root exchange and multi-root rollback" | `root_exchange_and_multi_root_rollback` |
 //! | "value ranges preserve full reads and snapshots" | `value_ranges_preserve_full_reads_and_snapshots`. Not ported: `pinned_value` and the legacy `get(key, std::string*)` overload, which the Rust interface does not have; "the same address" is checked across two reads instead of inside nested callbacks |
 //! | "Big API forwards allocator configuration" | `big_forwards_allocator_configuration` |
@@ -45,6 +45,7 @@ fn bytes_transactions_snapshots_bounds_reopen<E>()
 where
     E: TestEngine,
     E::Error: Debug,
+    psitri::DatabaseFor<E>: Sync,
 {
     let temp = Scratch::new(&format!("conformance-{}", E::NAME));
     let path = temp.path().join("db");
@@ -158,11 +159,19 @@ where
             Some(&b"second"[..])
         );
 
-        // (C++: on a reader thread.) A new read session and a new cursor see
-        // the commit.
-        let rs = db.start_read_session().unwrap();
-        let mut c = rs.create_cursor(0).unwrap();
-        assert_eq!(c.get(b"a").unwrap().as_deref(), Some(&b"second"[..]));
+        // On a reader thread, as in the C++: a new read session and a new
+        // cursor see the commit.
+        let seen = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let rs = db.start_read_session().unwrap();
+                    let mut c = rs.create_cursor(0).unwrap();
+                    c.get(b"a").unwrap()
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(seen.as_deref(), Some(&b"second"[..]));
     }
     {
         let db = open::<E>(&path, OpenMode::OpenExisting, SyncMode::Fsync).unwrap();

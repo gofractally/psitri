@@ -264,6 +264,11 @@ enum Files {
         _segs: Mapping,
         _roots: Mapping,
         _header: Mapping,
+        /// The limits [`Allocator::storage`] reports: `max_database_size`,
+        /// `min_free_disk_space` and the address space a writer with them
+        /// would reserve. From the stored configuration until
+        /// [`Allocator::set_reported_limits`] gives the opener's.
+        limits: Mutex<(i64, i64, u64)>,
     },
     ReadWrite(Box<ReadWrite>),
 }
@@ -515,7 +520,7 @@ impl Allocator {
         let segs = Mapping::open_read_only(&dir.join("segs"))?;
         segs.advise_random();
         let registered_types = read_types(&dir.join("types.bin"));
-        Ok(Allocator {
+        let this = Allocator {
             dir: dir.to_path_buf(),
             segs: segs.region(),
             segs_len: AtomicUsize::new(segs.len()),
@@ -530,8 +535,12 @@ impl Allocator {
                 _segs: segs,
                 _roots: roots,
                 _header: header,
+                limits: Mutex::new((0, 0, 0)),
             },
-        })
+        };
+        let stored = this.config();
+        this.set_reported_limits(&stored);
+        Ok(this)
     }
 
     /// Opens the store in `dir` for writing, creating it as `mode` says: the C++
@@ -679,6 +688,22 @@ impl Allocator {
         match &mut self.files {
             Files::ReadWrite(rw) => rw,
             Files::ReadOnly { .. } => panic!("the store is open read-only"),
+        }
+    }
+    /// For a store opened read-only: the limits [`Allocator::storage`] reports
+    /// are those of `cfg` (`max_database_size`, `min_free_disk_space`), as the
+    /// C++ read-only open reports the limits of the configuration it was
+    /// given. Nothing is written, and nothing is enforced: a read-only store
+    /// does not grow. No effect on a store opened for writing (its limits are
+    /// the ones it was opened with).
+    pub fn set_reported_limits(&self, cfg: &RuntimeConfig) {
+        if let Files::ReadOnly { limits, .. } = &self.files {
+            let address_space = address_space_segments(&self.dir, cfg) as u64 * SEGMENT_SIZE;
+            *limits.lock().unwrap_or_else(|e| e.into_inner()) = (
+                cfg.max_database_size,
+                cfg.min_free_disk_space,
+                address_space,
+            );
         }
     }
     /// Whether the store was opened read-only.
@@ -960,9 +985,15 @@ impl Allocator {
                 rw.cfg,
                 rw.segs.reserves_blocks(),
             ),
-            Files::ReadOnly { .. } => {
-                let size = self.segs_len.load(Acquire) as u64;
-                (size, size.max(SEGMENT_SIZE), self.config(), true)
+            Files::ReadOnly { limits, .. } => {
+                let (max, min_free, address_space) =
+                    *limits.lock().unwrap_or_else(|e| e.into_inner());
+                let cfg = RuntimeConfig {
+                    max_database_size: max,
+                    min_free_disk_space: min_free,
+                    ..RuntimeConfig::default()
+                };
+                (self.segs_len.load(Acquire) as u64, address_space, cfg, true)
             }
         };
         let mut u = StorageUsage {
@@ -975,14 +1006,9 @@ impl Allocator {
             address_space_bytes: address_space,
             ..StorageUsage::default()
         };
-        let read_only = matches!(self.files, Files::ReadOnly { .. });
         // the configured bound, itself bounded by the address space reserved at
-        // open (a store opened read-only reserved none: the configuration alone)
-        let configured = if read_only {
-            u.max_database_size
-        } else {
-            u.max_database_size.min(address_space)
-        };
+        // open (for a store opened read-only: what a writer would reserve)
+        let configured = u.max_database_size.min(address_space);
         u.configured_bytes = configured;
         // the disk bound
         let mut disk = u64::MAX;
@@ -1005,7 +1031,7 @@ impl Allocator {
             let keep = u.min_free_disk_space.saturating_sub(reserve);
             room = room.min(u.disk_free_bytes.saturating_sub(keep) / SEGMENT_SIZE);
         }
-        u.room_segments = if read_only { 0 } else { room };
+        u.room_segments = room;
         u
     }
     /// What admission compares: segments free and not promised, and segments
@@ -1019,19 +1045,19 @@ impl Allocator {
     pub fn storage(&self) -> StorageUsage {
         let mut u = self.evaluate_limits();
         u.allocated_objects = self.ptrs.total_allocations();
+        let mut free = 0;
         if let Files::ReadWrite(rw) = &self.files {
-            let free = self.free_segment_count();
-            let promised = self.provider().promised;
-            u.free_segments = free;
-            u.available_segments = free as i64;
-            u.promised_segments = promised as i64;
-            // what claim_segments admits an ordinary write against
-            u.ordinary_segments_left = (free + u.room_segments).saturating_sub(RESERVE_SEGMENTS);
-            u.ordinary_bytes_left = u.ordinary_segments_left * SEGMENT_SIZE;
-            u.reserve_bytes_held = free.min(RESERVE_SEGMENTS) * SEGMENT_SIZE;
+            free = self.free_segment_count();
+            u.promised_segments = self.provider().promised as i64;
             u.last_reservation_error = rw.last_reservation_error.load(Relaxed);
             u.cannot_grow = rw.grow_refused.load(Relaxed);
         }
+        u.free_segments = free;
+        u.available_segments = free as i64;
+        // what claim_segments admits an ordinary write against
+        u.ordinary_segments_left = (free + u.room_segments).saturating_sub(RESERVE_SEGMENTS);
+        u.ordinary_bytes_left = u.ordinary_segments_left * SEGMENT_SIZE;
+        u.reserve_bytes_held = free.min(RESERVE_SEGMENTS) * SEGMENT_SIZE;
         // every file of the store (a dozen: one stat each)
         fn add(dir: &Path, u: &mut StorageUsage) {
             use std::os::unix::fs::MetadataExt;

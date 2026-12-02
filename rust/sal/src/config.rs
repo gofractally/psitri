@@ -77,6 +77,29 @@ pub struct RuntimeConfig {
     pub max_database_size: i64,
     pub min_free_disk_space: i64,
 }
+impl Default for RuntimeConfig {
+    /// `sal::runtime_config()`.
+    fn default() -> Self {
+        RuntimeConfig {
+            read_only: 0,
+            max_pinned_cache_size_mb: 1024 * 8,
+            read_cache_window_sec: 60 * 60 * 5,
+            enable_read_cache: 1,
+            sync_mode: SyncType::None as i32,
+            write_protect_on_commit: 1,
+            checksum_on_commit: 0,
+            checksum_on_compact: 1,
+            update_checksum_on_upsert: 0,
+            validate_checksum_on_compact: 1,
+            update_checksum_on_compact: 1,
+            update_checksum_on_modify: 0,
+            compact_pinned_unused_threshold_mb: 4,
+            compact_unpinned_unused_threshold_mb: 16,
+            max_database_size: MAX_DATABASE_SIZE as i64,
+            min_free_disk_space: GB as i64,
+        }
+    }
+}
 // Read only field by field (see mapped_memory::allocator_state), never as a whole:
 // the struct has padding.
 const _: () = assert!(size_of::<RuntimeConfig>() == 64); // SAL_PIN_LAYOUT(sizeof(runtime_config), 64)

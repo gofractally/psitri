@@ -1,0 +1,4 @@
+    Checking sal v0.1.0 (/Users/dlarimer/psitri-rust/rust/sal)
+    Checking sal_art_ref v0.1.0 (/Users/dlarimer/psitri-rust/rust/sal_art_ref)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 0.46s
+exit 0

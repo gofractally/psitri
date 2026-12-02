@@ -1,4 +1,4 @@
-//! Errors of the read-only view. The C++ throws `std::runtime_error`,
+//! Errors of the store. The C++ throws `std::runtime_error`,
 //! `sal::incompatible_store` and `std::system_error` in the same places.
 
 use std::fmt;
@@ -32,6 +32,13 @@ pub enum Error {
     Unsupported(String),
     /// A typed value was read as plain bytes (C++ `sal_art_ref::invalid_type`).
     InvalidType { stored: u16 },
+    /// `sal::storage_full`: the store cannot give the room a write asked for
+    /// (`max_database_size`, the disk, or the control-block files). It is returned
+    /// before the write has changed anything: the tree is as it was, reads go on,
+    /// and removes may still succeed (they may use the reserve).
+    StorageFull { what: String },
+    /// `sal::reference_limit_error`: an object cannot have more than 262,080 references.
+    ReferenceLimit,
     /// An argument outside the contract (a key longer than 1,024 bytes, a root index
     /// beyond 1,023).
     InvalidArgument(String),
@@ -76,6 +83,10 @@ impl fmt::Display for Error {
             Error::Unsupported(what) => write!(f, "sal: unsupported: {what}"),
             Error::InvalidType { stored } => {
                 write!(f, "sal_art_ref: value is type {stored}, read as type 0")
+            }
+            Error::StorageFull { what } => write!(f, "sal: store full: {what}"),
+            Error::ReferenceLimit => {
+                write!(f, "sal: an object cannot have more than 262,080 references")
             }
             Error::InvalidArgument(what) => write!(f, "sal: invalid argument: {what}"),
         }

@@ -3,7 +3,7 @@ name = "sal_art_ref"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "psitri's Large Engine (libraries/sal_art_ref, psitri::big_engine): node formats and a read-only reader"
+description = "psitri's Large Engine (libraries/sal_art_ref, psitri::big_engine): node formats, a read-only reader and a writer"
 
 [dependencies]
 sal = { path = "../sal" }

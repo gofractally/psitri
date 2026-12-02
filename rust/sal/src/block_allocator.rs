@@ -1,0 +1,291 @@
+//! `sal/block_allocator.hpp`, read-write: a file of equal blocks mapped at one
+//! address that never moves while the file grows.
+//!
+//! The C++ reserves address space for the largest size the file may reach
+//! (`PROT_NONE`, anonymous) and maps the file over the start of the reservation
+//! with `MAP_FIXED`; growing maps the new blocks behind the old ones. The same is
+//! done here, so that a pointer into a block stays valid for the life of the open.
+//! The exclusive `flock` is the writer's lock on the store.
+
+use crate::error::{Error, Result};
+use crate::mapping::{flock_exclusive, fsync_file, MemRegion};
+use std::fs::File;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+
+pub(crate) struct BlockAllocator {
+    file: File,
+    path: PathBuf,
+    base: *mut u8,
+    reserved: usize,
+    block_size: usize,
+    file_size: usize,
+}
+// SAFETY: the raw pointer is the start of a mapping this value owns; see MemRegion
+// for what governs access through it.
+unsafe impl Send for BlockAllocator {}
+unsafe impl Sync for BlockAllocator {}
+
+/// `ENOSPC`, `EDQUOT`, `EFBIG`: the filesystem has no room (C++
+/// `zone_growth_gate::is_full`).
+pub(crate) fn is_full_errno(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSPC) | Some(libc::EDQUOT) | Some(libc::EFBIG)
+    )
+}
+
+impl BlockAllocator {
+    /// Opens (creating it if absent) `path`, a file of blocks of `block_size`
+    /// bytes that may grow to `max_blocks`, and maps what it holds. A partial last
+    /// block (an owner that died while growing) is trimmed, as in C++.
+    pub(crate) fn open(path: &Path, block_size: usize, max_blocks: u32) -> Result<BlockAllocator> {
+        assert!(block_size.is_power_of_two());
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| Error::io(path, e))?;
+        flock_exclusive(&file, path)?;
+        let mut file_size = file.metadata().map_err(|e| Error::io(path, e))?.len() as usize;
+        if file_size % block_size != 0 {
+            file_size -= file_size % block_size;
+            file.set_len(file_size as u64)
+                .map_err(|e| Error::io(path, e))?;
+        }
+        // reserve: the whole range if the system gives it, else half, and so on
+        let mut want = (max_blocks as usize).max(1) * block_size;
+        let base = loop {
+            // SAFETY: an anonymous PROT_NONE reservation; nothing is at the address
+            // the kernel chooses.
+            let p = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    want,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if p != libc::MAP_FAILED {
+                break p as *mut u8;
+            }
+            if want / 2 < file_size.max(block_size) {
+                return Err(Error::io(path, std::io::Error::last_os_error()));
+            }
+            want = (want / 2 / block_size) * block_size;
+        };
+        let mut this = BlockAllocator {
+            file,
+            path: path.to_path_buf(),
+            base,
+            reserved: want,
+            block_size,
+            file_size: 0,
+        };
+        if file_size > this.reserved {
+            return Err(Error::corrupt(format!(
+                "{} is {file_size} bytes, more than the address space reserved for it",
+                path.display()
+            )));
+        }
+        if file_size != 0 {
+            this.map_range(0, file_size)?;
+            this.file_size = file_size;
+        }
+        Ok(this)
+    }
+
+    /// Maps `[offset, offset + len)` of the file at the same offset of the reservation.
+    fn map_range(&self, offset: usize, len: usize) -> Result<()> {
+        assert!(offset + len <= self.reserved);
+        // SAFETY: MAP_FIXED inside this value's own reservation, replacing
+        // PROT_NONE pages nothing refers to.
+        let p = unsafe {
+            libc::mmap(
+                self.base.add(offset) as *mut _,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                self.file.as_raw_fd(),
+                offset as libc::off_t,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(Error::io(&self.path, std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn num_blocks(&self) -> u32 {
+        (self.file_size / self.block_size) as u32
+    }
+    pub(crate) fn max_blocks(&self) -> u32 {
+        (self.reserved / self.block_size) as u32
+    }
+    pub(crate) fn file_size(&self) -> usize {
+        self.file_size
+    }
+    /// The mapped blocks. Stays valid (and its start unchanged) while the file grows.
+    pub(crate) fn region(&self) -> MemRegion {
+        // SAFETY: `[base, base + file_size)` is mapped read-write until the file is
+        // truncated or this value dropped; callers re-fetch the region after either.
+        unsafe { MemRegion::new(self.base, self.file_size) }
+    }
+
+    /// `reserve` + `resize`: grows the file to `blocks` blocks. The blocks are asked
+    /// of the filesystem now (`reserve_blocks_on_growth`), so that "no space" is
+    /// reported here and not at the first write to a page. Returns false when the
+    /// filesystem has no room (and leaves the file as it was).
+    pub(crate) fn grow(&mut self, blocks: u32) -> Result<bool> {
+        let new_size = blocks as usize * self.block_size;
+        if new_size <= self.file_size {
+            return Ok(true);
+        }
+        if new_size > self.reserved {
+            return Ok(false);
+        }
+        let old = self.file_size;
+        if let Err(e) = self.extend_file(old, new_size) {
+            let _ = self.file.set_len(old as u64);
+            return if is_full_errno(&e) {
+                Ok(false)
+            } else {
+                Err(Error::io(&self.path, e))
+            };
+        }
+        self.map_range(old, new_size - old)?;
+        self.file_size = new_size;
+        Ok(true)
+    }
+
+    fn extend_file(&self, old: usize, new_size: usize) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: fallocate on a descriptor this value owns.
+            let r = unsafe {
+                libc::fallocate(
+                    self.file.as_raw_fd(),
+                    0,
+                    old as libc::off_t,
+                    (new_size - old) as libc::off_t,
+                )
+            };
+            if r == 0 {
+                return Ok(());
+            }
+            let e = std::io::Error::last_os_error();
+            if !matches!(
+                e.raw_os_error(),
+                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) | Some(libc::EINVAL)
+            ) {
+                return Err(e);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut store = libc::fstore_t {
+                fst_flags: libc::F_ALLOCATEALL,
+                fst_posmode: libc::F_PEOFPOSMODE,
+                fst_offset: 0,
+                fst_length: (new_size - old) as libc::off_t,
+                fst_bytesalloc: 0,
+            };
+            // SAFETY: fcntl(F_PREALLOCATE) with a valid fstore_t on a descriptor this
+            // value owns.
+            let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
+            if r != 0 {
+                let e = std::io::Error::last_os_error();
+                if is_full_errno(&e) {
+                    return Err(e);
+                }
+                // not supported by this filesystem: the plain extension below
+            }
+        }
+        let _ = old;
+        self.file.set_len(new_size as u64)
+    }
+
+    /// `truncate`: shrinks the file to `blocks` blocks; the address range goes back
+    /// to the reservation.
+    pub(crate) fn truncate(&mut self, blocks: u32) -> Result<()> {
+        let new_size = blocks as usize * self.block_size;
+        if new_size >= self.file_size {
+            return Ok(());
+        }
+        // SAFETY: MAP_FIXED over the tail of this value's own mapping; the caller
+        // (the allocator, at close) holds no reference into the blocks it gives up.
+        let p = unsafe {
+            libc::mmap(
+                self.base.add(new_size) as *mut _,
+                self.file_size - new_size,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(Error::io(&self.path, std::io::Error::last_os_error()));
+        }
+        self.file
+            .set_len(new_size as u64)
+            .map_err(|e| Error::io(&self.path, e))?;
+        self.file_size = new_size;
+        Ok(())
+    }
+
+    /// `mprotect` over `[offset, offset + len)` of the mapping.
+    pub(crate) fn protect(&self, offset: usize, len: usize, writable: bool) -> Result<()> {
+        assert!(offset + len <= self.file_size);
+        let prot = if writable {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
+        // SAFETY: mprotect inside this value's own mapping; the pages made
+        // read-only hold synced objects, which are never written again (a session
+        // modifies only what lies at or after `_first_writable_page`).
+        if unsafe { libc::mprotect(self.base.add(offset) as *mut _, len, prot) } != 0 {
+            return Err(Error::io(&self.path, std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    /// `msync(MS_SYNC)` over `[offset, offset + len)`.
+    pub(crate) fn msync(&self, offset: usize, len: usize) -> Result<()> {
+        assert!(offset + len <= self.file_size);
+        // SAFETY: msync inside this value's own mapping.
+        if unsafe { libc::msync(self.base.add(offset) as *mut _, len, libc::MS_SYNC) } != 0 {
+            return Err(Error::io(&self.path, std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    /// `fsync` (`F_FULLFSYNC` when `full`).
+    pub(crate) fn fsync(&self, full: bool) -> Result<()> {
+        fsync_file(&self.file, &self.path, full)
+    }
+    /// `block_allocator::sync`: the whole mapping, then the file.
+    pub(crate) fn sync(&self, full: bool) -> Result<()> {
+        if self.file_size != 0 {
+            self.msync(0, self.file_size)?;
+        }
+        self.fsync(full)
+    }
+    /// `MADV_RANDOM` over the mapping (advice; failure ignored).
+    pub(crate) fn advise_random(&self) {
+        if self.file_size != 0 {
+            // SAFETY: advice on this value's own mapping.
+            unsafe { libc::madvise(self.base as *mut _, self.file_size, libc::MADV_RANDOM) };
+        }
+    }
+}
+
+impl Drop for BlockAllocator {
+    fn drop(&mut self) {
+        // SAFETY: unmaps the whole reservation, which contains the file mapping.
+        unsafe { libc::munmap(self.base as *mut _, self.reserved) };
+    }
+}

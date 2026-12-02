@@ -160,3 +160,126 @@ pub const fn layout_of_stamp(stamp: u64) -> Option<usize> {
         None
     }
 }
+
+// ── the layout this target's C++ uses, by offset (for the writer) ──────────────
+//
+// A writer reads and writes the `header` file through atomics at these offsets
+// (see `crate::mapping::MemRegion`); the opaque blocks above only pin the sizes.
+
+macro_rules! native {
+    ($field:ident) => {
+        if HARDWARE_CACHELINE_SIZE == 128 {
+            offset_of!(AllocatorState128, $field)
+        } else {
+            offset_of!(AllocatorState64, $field)
+        }
+    };
+}
+/// `ucc::hardware_cacheline_size`.
+pub const LINE: usize = HARDWARE_CACHELINE_SIZE;
+/// `sizeof(allocator_state)` on this target.
+pub const NATIVE_STATE_SIZE: usize = if LINE == 128 {
+    size_of::<AllocatorState128>()
+} else {
+    size_of::<AllocatorState64>()
+};
+pub const OFFSET_SEGMENT_PROVIDER: usize = native!(segment_provider);
+pub const OFFSET_CACHE_DIFFICULTY: usize = native!(cache_difficulty_state);
+pub const OFFSET_READ_LOCK_QUEUE: usize = native!(read_lock_queue);
+pub const OFFSET_SESSION_DATA: usize = native!(session_data);
+pub const OFFSET_SEGMENT_DATA: usize = native!(segment_data);
+
+/// `mapped_memory::segment_provider`:
+/// `[ ready_pinned | ready_unpinned | free_segments | mlock_segments | 4 counters | _next_alloc_seq ]`.
+pub mod provider {
+    use super::OFFSET_SEGMENT_PROVIDER as BASE;
+    /// `sizeof(ucc::poly_buffer<segment_number>)`: 64 slots, then the occupancy
+    /// bitmap, the producer count and the consumer count.
+    pub const POLY_BUFFER_SIZE: usize = 64 * 4 + 3 * 8;
+    pub const POLY_BITMAP: usize = 256;
+    pub const POLY_PRODUCER: usize = 264;
+    pub const POLY_CONSUMER: usize = 272;
+    pub const READY_PINNED: usize = BASE;
+    pub const READY_UNPINNED: usize = BASE + POLY_BUFFER_SIZE;
+    /// `ucc::hierarchical_bitmap<max_segment_count>`: four levels, each aligned to
+    /// 64 bytes; level 0 has one bit per segment.
+    pub const BITMAP_L0_WORDS: usize = (crate::config::MAX_SEGMENT_COUNT / 64) as usize;
+    pub const BITMAP_SIZE: usize = BITMAP_L0_WORDS * 8 + (BITMAP_L0_WORDS / 64) * 8 + 64 + 64;
+    pub const FREE_SEGMENTS: usize = BASE + 576;
+    pub const MLOCK_SEGMENTS: usize = FREE_SEGMENTS + BITMAP_SIZE;
+    pub const COUNTERS: usize = MLOCK_SEGMENTS + BITMAP_SIZE;
+    pub const NEXT_ALLOC_SEQ: usize = COUNTERS + 4 * 8;
+    const _: () = assert!(BITMAP_SIZE == 133_248);
+    const _: () = assert!(2 * POLY_BUFFER_SIZE <= 576);
+    // the provider ends with the sequence counter, padded to its 64-byte alignment
+    const _: () = assert!((NEXT_ALLOC_SEQ + 4 - BASE).next_multiple_of(64) == 267_136);
+}
+
+/// `mapped_memory::cache_difficulty_state`: the fields a new header has set.
+pub mod cache_difficulty {
+    use super::OFFSET_CACHE_DIFFICULTY as BASE;
+    pub const TOTAL_CACHE_SIZE: usize = BASE;
+    pub const LAST_UPDATE: usize = BASE + 16;
+    pub const FREQUENCY_WINDOW_MS: usize = BASE + 24;
+    pub const CACHE_DIFFICULTY: usize = BASE + 152;
+    /// `uint64_t(-1) - (uint64_t(-1) >> 10)`, the constructor's difficulty.
+    pub const INITIAL_DIFFICULTY: u64 = 0xFFC0_0000_0000_0000;
+}
+
+/// `mapped_memory::read_lock_queue`:
+/// `[ recycled_segments: circular_buffer<segment_number, 1024> | session_rlock[64] ]`.
+pub mod read_lock_queue {
+    use super::{LINE, OFFSET_READ_LOCK_QUEUE as BASE};
+    pub const RECYCLED_BUF: usize = BASE;
+    pub const RECYCLED_CAPACITY: usize = 1024;
+    pub const RECYCLED_PUSH_POS: usize = BASE + 4096;
+    pub const RECYCLED_READ_POS: usize = RECYCLED_PUSH_POS + LINE;
+    /// `session_rlock[i]` is one padded 64-bit word: the low half is the position
+    /// the session has locked (all ones = not locked), the high half the queue's end.
+    pub const SESSION_LOCKS: usize = RECYCLED_READ_POS + LINE;
+    pub const SESSION_LOCK_STRIDE: usize = LINE;
+    const _: () = assert!(SESSION_LOCKS + 64 * LINE == super::OFFSET_SESSION_DATA);
+}
+
+/// `mapped_memory::session_data`.
+pub mod session_data {
+    use super::{LINE, OFFSET_SESSION_DATA as BASE};
+    pub const SESSION_CAP: usize = 64;
+    pub const FREE_SESSIONS: usize = BASE;
+    /// `rcache_queue_type = circular_buffer<ptr_address, 1024 * 256>`.
+    pub const RCACHE_QUEUE: usize = BASE + LINE;
+    pub const RCACHE_QUEUE_SIZE: usize = (1 << 20) + 2 * LINE;
+    /// `release_queue_type = circular_buffer<ptr_address, 1024 * 32>`.
+    pub const RELEASE_QUEUE: usize = RCACHE_QUEUE + SESSION_CAP * RCACHE_QUEUE_SIZE;
+    pub const RELEASE_QUEUE_SIZE: usize = (1 << 17) + 2 * LINE;
+    /// `dirty_segment_queue`: 4,096 segment numbers and the count in use.
+    pub const DIRTY_SEGMENTS: usize = RELEASE_QUEUE + SESSION_CAP * RELEASE_QUEUE_SIZE;
+    pub const DIRTY_SEGMENTS_SIZE: usize = 4096 * 4 + 4;
+    pub const SESSION_SEG_SEQ: usize = DIRTY_SEGMENTS + SESSION_CAP * DIRTY_SEGMENTS_SIZE;
+    pub const TOTAL_BYTES_WRITTEN: usize = SESSION_SEG_SEQ + SESSION_CAP * 4;
+    const _: () = assert!(TOTAL_BYTES_WRITTEN + SESSION_CAP * 8 == super::OFFSET_SEGMENT_DATA);
+    /// Offsets of a circular buffer's two positions from its start, given its
+    /// payload bytes.
+    pub const fn positions(payload: usize) -> (usize, usize) {
+        (payload, payload + LINE)
+    }
+}
+
+/// `mapped_memory::segment_meta`, one per possible segment from
+/// [`OFFSET_SEGMENT_DATA`]: `{ atomic<u64> vage; atomic<u32> freed_space; atomic<u32> flags }`.
+pub mod segment_meta {
+    pub const SIZE: usize = 16;
+    pub const VAGE: usize = 0;
+    pub const FREED_SPACE: usize = 8;
+    pub const FLAGS: usize = 12;
+    /// `segment_meta::segment_flags`.
+    pub const READ_ONLY: u32 = 1 << 0;
+    pub const PINNED: u32 = 1 << 1;
+    pub const ACTIVE: u32 = 1 << 2;
+    pub const PENDING: u32 = 1 << 3;
+    pub const FREE: u32 = 1 << 4;
+    pub const QUEUED: u32 = 1 << 5;
+    const _: () = assert!(
+        SIZE * crate::config::MAX_SEGMENT_COUNT as usize == core::mem::size_of::<super::SegmentData>()
+    );
+}

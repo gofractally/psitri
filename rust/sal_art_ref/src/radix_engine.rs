@@ -275,6 +275,93 @@ fn route_to_page<'a>(alloc: &'a Allocator, root: PtrAddress, key: &[u8]) -> Resu
     Err(corrupt("a path in the radix is longer than any key"))
 }
 
+/// C++ `route_to_page`'s captured divider: the path that leads to the page that
+/// owns `key` under the router `root`, as the routers spell it (node prefixes and
+/// branch bytes; what a directly attached page carries beyond its branch byte is
+/// not part of it). The currency of the mutating descents.
+pub(crate) fn route_divider(alloc: &Allocator, root: PtrAddress, key: &[u8]) -> Result<Vec<u8>> {
+    fn max_path(alloc: &Allocator, mut addr: PtrAddress, mut div: Vec<u8>) -> Result<Vec<u8>> {
+        for _ in 0..MAX_DEPTH {
+            match open_node(alloc, addr)? {
+                Node::Page(_) => return Ok(div),
+                Node::Router(r) => {
+                    div.extend_from_slice(r.prefix());
+                    let c = r.last();
+                    if c >= 0 {
+                        div.push(r.cell(c) as u8);
+                        addr = child(r.branch(c))?;
+                    } else {
+                        addr = child(r.term())?;
+                    }
+                }
+            }
+        }
+        Err(corrupt("a path in the radix is longer than any key"))
+    }
+    let mut div = Vec::new();
+    let mut addr = root;
+    let mut depth = 0usize;
+    // the deepest node on the exact path with a divider below the key under it:
+    // (node, position, length of the path up to and including its prefix)
+    let mut fallback: Option<(Router<'_>, i32, usize)> = None;
+    let take = |fallback: Option<(Router<'_>, i32, usize)>, mut div: Vec<u8>| {
+        let Some((r, li, dlen)) = fallback else {
+            return Err(corrupt(
+                "no fallback: the radix root must hold the \"\" divider",
+            ));
+        };
+        div.truncate(dlen);
+        let less = r.prev(li);
+        if less < 0 {
+            return Ok(div); // the node's term page
+        }
+        div.push(r.cell(less) as u8);
+        max_path(alloc, child(r.branch(less))?, div)
+    };
+    for _ in 0..MAX_DEPTH {
+        let r = match open_node(alloc, addr)? {
+            Node::Page(pg) => {
+                let dtail = pg.divider().get(depth..).unwrap_or(&[]);
+                if cmp_path(&key[depth.min(key.len())..], dtail) == Ordering::Less
+                    && fallback.is_some()
+                {
+                    return take(fallback, div);
+                }
+                return Ok(div);
+            }
+            Node::Router(r) => r,
+        };
+        match with_router!(&r, |n| route_step(n, key, depth)) {
+            Step::Descend {
+                child: next,
+                depth: d,
+                li,
+                has_fallback,
+            } => {
+                div.extend_from_slice(r.prefix());
+                if has_fallback {
+                    fallback = Some((r, li, div.len()));
+                }
+                div.push(r.cell(li) as u8);
+                addr = child(next)?;
+                depth = d;
+            }
+            Step::TermPage(_) => {
+                div.extend_from_slice(r.prefix());
+                return Ok(div);
+            }
+            Step::MaxUnder { child: under, pos } => {
+                div.extend_from_slice(r.prefix());
+                div.push(r.cell(pos) as u8);
+                return max_path(alloc, child(under)?, div);
+            }
+            Step::MaxHere => return max_path(alloc, addr, div),
+            Step::Fallback => return take(fallback, div),
+        }
+    }
+    Err(corrupt("a path in the radix is longer than any key"))
+}
+
 #[cold]
 fn take_fallback<'a>(
     alloc: &'a Allocator,
@@ -370,6 +457,10 @@ impl std::fmt::Debug for Tree<'_> {
 }
 
 impl<'a> Tree<'a> {
+    /// The tree whose root node is at `root` (null: the empty tree).
+    pub(crate) fn new(alloc: &'a Allocator, root: PtrAddress) -> Self {
+        Tree { alloc, root }
+    }
     /// The address of the root node; null for the empty tree.
     pub fn root_address(&self) -> PtrAddress {
         self.root
@@ -929,6 +1020,10 @@ impl<'a> Cursor<'a> {
 /// opened with `open_mode::read_only`).
 pub struct Database {
     alloc: Allocator,
+    /// The sync mode of a database opened for writing (see
+    /// [`crate::radix_engine_mut`]); `None` when it is open read-only.
+    writer: Option<sal::SyncType>,
+    closed: bool,
 }
 
 impl Database {
@@ -947,7 +1042,37 @@ impl Database {
                 )));
             }
         }
-        Ok(Database { alloc })
+        Ok(Database {
+            alloc,
+            writer: None,
+            closed: false,
+        })
+    }
+    pub(crate) fn from_writer(alloc: Allocator, sync: sal::SyncType) -> Database {
+        Database {
+            alloc,
+            writer: Some(sync),
+            closed: false,
+        }
+    }
+    pub(crate) fn writer_sync(&self) -> Option<sal::SyncType> {
+        self.writer.filter(|_| !self.closed)
+    }
+    pub(crate) fn allocator_mut(&mut self) -> &mut Allocator {
+        &mut self.alloc
+    }
+    /// C++ `clean_close`: the allocator flushes and closes, then the clean
+    /// `shutdown` record is written.
+    pub(crate) fn close_writer(&mut self) -> Result<()> {
+        let Some(sync) = self.writer else {
+            return Ok(());
+        };
+        if self.closed {
+            return Ok(());
+        }
+        self.alloc.close_in_place()?;
+        self.closed = true;
+        sal::shutdown_record::mark_clean(self.alloc.dir(), sync)
     }
     /// The store's files.
     pub fn allocator(&self) -> &Allocator {
@@ -967,6 +1092,18 @@ impl Database {
             alloc: &self.alloc,
             root,
         })
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        // A writer that is dropped closes cleanly, as the C++ destructors do;
+        // unless the thread is unwinding from a panic, which may have left a write
+        // half done: the store then stays marked open and the next read-write
+        // owner (a C++ one: recovery is not ported) recovers it.
+        if !std::thread::panicking() {
+            let _ = self.close_writer();
+        }
     }
 }
 

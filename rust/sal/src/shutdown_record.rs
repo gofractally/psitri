@@ -40,6 +40,96 @@ pub fn read(dir: &Path) -> ShutdownState {
     }
 }
 
+/// `shutdown_record::boot_session`: what tells one boot of the machine from the
+/// next (a record that says "open" from this boot is a process that stopped; from
+/// another boot, the system stopped).
+pub fn boot_session() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buffer = [0u8; 64];
+        let mut size = buffer.len() - 1;
+        // SAFETY: sysctlbyname with a buffer of `size` bytes and a NUL-terminated name.
+        let r = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buffer.as_mut_ptr() as *mut _,
+                &mut size,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if r != 0 {
+            return String::new();
+        }
+        trim(&buffer[..size.min(buffer.len())])
+    }
+    #[cfg(target_os = "linux")]
+    {
+        fs::read("/proc/sys/kernel/random/boot_id")
+            .map(|b| trim(b.split(|&c| c == b'\n').next().unwrap_or(&[])))
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        String::new()
+    }
+}
+fn trim(value: &[u8]) -> String {
+    let mut end = value.len();
+    while end > 0 && matches!(value[end - 1], b'\n' | b' ' | 0) {
+        end -= 1;
+    }
+    if end > 64 {
+        return String::new();
+    }
+    String::from_utf8_lossy(&value[..end]).into_owned()
+}
+
+/// `shutdown_record::write`: the 128-byte record, written in place and flushed
+/// (file, and directory when the file is new) when `durable`.
+fn write(dir: &Path, state: &str, durable: bool, full: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut record = String::from(MAGIC);
+    record.push_str("state=");
+    record.push_str(state);
+    record.push_str("\nboot=");
+    record.push_str(&boot_session());
+    record.push('\n');
+    while record.len() < RECORD_SIZE {
+        record.push('\n');
+    }
+    let path = dir.join(FILENAME);
+    let created = !path.exists();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    file.write_all_at(&record.as_bytes()[..RECORD_SIZE], 0)?;
+    if durable {
+        crate::mapping::fsync_file(&file, &path, full).map_err(std::io::Error::other)?;
+        if created {
+            let d = fs::File::open(dir)?;
+            crate::mapping::fsync_file(&d, dir, full).map_err(std::io::Error::other)?;
+        }
+    }
+    Ok(())
+}
+/// `shutdown_record::mark_open`: from here on, a stop without the matching clean
+/// record is detected by the next open.
+pub fn mark_open(dir: &Path, sync: crate::config::SyncType) -> crate::Result<()> {
+    use crate::config::SyncType;
+    write(dir, "open", sync >= SyncType::Fsync, sync == SyncType::Full)
+        .map_err(|e| crate::Error::io(&dir.join(FILENAME), e))
+}
+/// `shutdown_record::mark_clean`: written once the allocator has flushed and
+/// closed every file.
+pub fn mark_clean(dir: &Path, sync: crate::config::SyncType) -> crate::Result<()> {
+    use crate::config::SyncType;
+    write(dir, "clean", sync >= SyncType::Fsync, sync == SyncType::Full)
+        .map_err(|e| crate::Error::io(&dir.join(FILENAME), e))
+}
+
 fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let begin = text.find(name)? + name.len();
     let rest = &text[begin..];

@@ -88,6 +88,13 @@ impl Mapping {
         // excludes).
         unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
     }
+    /// The mapping as a region for atomic loads (nothing is written through it:
+    /// the pages are `PROT_READ`).
+    pub(crate) fn region(&self) -> MemRegion {
+        // SAFETY: the mapping lives as long as `self`; callers keep `self` beside
+        // the region.
+        unsafe { MemRegion::new(self.ptr as *mut u8, self.len) }
+    }
     #[inline]
     pub fn len(&self) -> usize {
         self.len
@@ -117,4 +124,217 @@ impl Drop for Mapping {
             unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
         }
     }
+}
+
+/// A span of mapped memory that is read and written through raw pointers: the
+/// files a writer maps `PROT_READ | PROT_WRITE` and shares with whoever else maps
+/// them (later: reader sessions, the compactor).
+///
+/// # The invariant every accessor relies on
+///
+/// Nothing ever holds a `&[u8]` or `&mut [u8]` over the bytes these accessors
+/// touch: they are used for the bookkeeping words of the files (the `header`
+/// file, the control blocks, the free maps, the root records, the segment
+/// footers and sync headers), never for the bytes of an object. Objects are
+/// handed out as slices by [`crate::Allocator::resolve`] and by the session's
+/// allocation and modification closures, under the borrow rules described there.
+#[derive(Clone, Copy)]
+pub(crate) struct MemRegion {
+    ptr: *mut u8,
+    len: usize,
+}
+// SAFETY: a pointer and a length; what is done through them is governed by the
+// invariant above, which does not depend on the thread.
+unsafe impl Send for MemRegion {}
+unsafe impl Sync for MemRegion {}
+
+macro_rules! atomic_accessor {
+    ($name:ident, $ty:ty) => {
+        /// The atomic at `offset`. Panics if it does not lie inside the region or
+        /// is misaligned (both are constants of the layout, not data).
+        #[inline(always)]
+        pub(crate) fn $name(&self, offset: usize) -> &$ty {
+            assert!(
+                offset % core::mem::align_of::<$ty>() == 0
+                    && offset + core::mem::size_of::<$ty>() <= self.len
+            );
+            // SAFETY: in bounds and aligned (just checked, the mapping is page
+            // aligned); the memory is mapped for as long as the owner of this
+            // region lives, which outlives every borrow of `self`; an atomic may
+            // be shared and written through a shared reference; no `&mut` to
+            // these bytes exists (the invariant of MemRegion).
+            unsafe { &*(self.ptr.add(offset) as *const $ty) }
+        }
+    };
+}
+
+impl MemRegion {
+    pub(crate) const EMPTY: MemRegion = MemRegion {
+        ptr: core::ptr::null_mut(),
+        len: 0,
+    };
+    /// # Safety
+    /// `[ptr, ptr + len)` must stay mapped readable (and writable, if anything is
+    /// written through the region) for as long as the region or anything borrowed
+    /// from it is used.
+    pub(crate) unsafe fn new(ptr: *mut u8, len: usize) -> Self {
+        MemRegion { ptr, len }
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+    pub(crate) fn ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+    atomic_accessor!(atomic_u64, core::sync::atomic::AtomicU64);
+    atomic_accessor!(atomic_u32, core::sync::atomic::AtomicU32);
+    atomic_accessor!(atomic_u16, core::sync::atomic::AtomicU16);
+    atomic_accessor!(atomic_u8, core::sync::atomic::AtomicU8);
+
+    /// An unaligned load of plain data.
+    #[inline(always)]
+    pub(crate) fn read<T: crate::pod::Pod>(&self, offset: usize) -> T {
+        assert!(offset + core::mem::size_of::<T>() <= self.len);
+        // SAFETY: in bounds (just checked), `T: Pod`, unaligned read; the bytes are
+        // bookkeeping words no reference covers (the invariant of MemRegion).
+        unsafe { core::ptr::read_unaligned(self.ptr.add(offset) as *const T) }
+    }
+    /// An unaligned store of plain data.
+    #[inline(always)]
+    pub(crate) fn write<T: crate::pod::Pod>(&self, offset: usize, value: T) {
+        assert!(offset + core::mem::size_of::<T>() <= self.len);
+        // SAFETY: as `read`; the mapping is writable (only writers store).
+        unsafe { core::ptr::write_unaligned(self.ptr.add(offset) as *mut T, value) }
+    }
+    pub(crate) fn fill(&self, offset: usize, len: usize, byte: u8) {
+        assert!(offset.checked_add(len).is_some_and(|end| end <= self.len));
+        // SAFETY: in bounds; bookkeeping bytes no reference covers.
+        unsafe { core::ptr::write_bytes(self.ptr.add(offset), byte, len) }
+    }
+    pub(crate) fn copy_in(&self, offset: usize, bytes: &[u8]) {
+        assert!(offset
+            .checked_add(bytes.len())
+            .is_some_and(|end| end <= self.len));
+        // SAFETY: in bounds; `bytes` is not part of this region's bookkeeping words.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len()) }
+    }
+    /// # Safety
+    /// No `&mut [u8]` overlapping `[offset, offset + len)` may exist while the
+    /// returned slice is alive, and nothing may write those bytes through this
+    /// region meanwhile.
+    #[inline(always)]
+    pub(crate) unsafe fn slice<'a>(&self, offset: usize, len: usize) -> &'a [u8] {
+        debug_assert!(offset + len <= self.len);
+        core::slice::from_raw_parts(self.ptr.add(offset), len)
+    }
+    /// # Safety
+    /// No other reference overlapping `[offset, offset + len)` may exist while the
+    /// returned slice is alive.
+    #[inline(always)]
+    pub(crate) unsafe fn slice_mut<'a>(&self, offset: usize, len: usize) -> &'a mut [u8] {
+        debug_assert!(offset + len <= self.len);
+        core::slice::from_raw_parts_mut(self.ptr.add(offset), len)
+    }
+}
+
+pub(crate) fn flock_exclusive(file: &File, path: &Path) -> Result<()> {
+    // SAFETY: flock on a descriptor the caller owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Error::Locked {
+                path: path.to_path_buf(),
+            }
+        } else {
+            Error::io(path, err)
+        });
+    }
+    Ok(())
+}
+
+/// `sal::mapping` opened `access_mode::read_write`: a file of a fixed size mapped
+/// shared and writable, with the exclusive lock the C++ takes (`LOCK_EX`).
+pub(crate) struct MappingRw {
+    region: MemRegion,
+    path: PathBuf,
+    file: File,
+    /// The file had no bytes when it was opened.
+    created: bool,
+}
+impl MappingRw {
+    /// Opens (creating it if absent) `path`, takes the exclusive lock, makes the
+    /// file at least `min_size` bytes and maps all of it.
+    pub(crate) fn open(path: &Path, min_size: usize) -> Result<MappingRw> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| Error::io(path, e))?;
+        flock_exclusive(&file, path)?;
+        let mut len = file.metadata().map_err(|e| Error::io(path, e))?.len() as usize;
+        let created = len == 0;
+        if len < min_size {
+            file.set_len(min_size as u64).map_err(|e| Error::io(path, e))?;
+            len = min_size;
+        }
+        // SAFETY: a fresh shared mapping of `len` bytes of a file this value keeps
+        // open; the kernel chooses the address.
+        let ptr = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(Error::io(path, std::io::Error::last_os_error()));
+        }
+        Ok(MappingRw {
+            // SAFETY: the mapping lives until Drop.
+            region: unsafe { MemRegion::new(ptr as *mut u8, len) },
+            path: path.to_path_buf(),
+            file,
+            created,
+        })
+    }
+    pub(crate) fn region(&self) -> MemRegion {
+        self.region
+    }
+    pub(crate) fn created(&self) -> bool {
+        self.created
+    }
+    /// `mapping::sync`: `msync(MS_SYNC)` and `fsync` (`F_FULLFSYNC` when `full`).
+    pub(crate) fn sync(&self, full: bool) -> Result<()> {
+        // SAFETY: msync over this value's own mapping.
+        if unsafe { libc::msync(self.region.ptr() as *mut _, self.region.len(), libc::MS_SYNC) } != 0
+        {
+            return Err(Error::io(&self.path, std::io::Error::last_os_error()));
+        }
+        fsync_file(&self.file, &self.path, full)
+    }
+}
+impl Drop for MappingRw {
+    fn drop(&mut self) {
+        // SAFETY: unmaps exactly the mapping made in `open`.
+        unsafe { libc::munmap(self.region.ptr() as *mut _, self.region.len()) };
+    }
+}
+
+/// `durable_fsync`.
+pub(crate) fn fsync_file(file: &File, path: &Path, full: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if full {
+        // SAFETY: fcntl on a descriptor the caller owns.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } != 0 {
+            return Err(Error::io(path, std::io::Error::last_os_error()));
+        }
+        return Ok(());
+    }
+    let _ = full;
+    file.sync_all().map_err(|e| Error::io(path, e))
 }

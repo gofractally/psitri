@@ -6,6 +6,30 @@
 //   psitri_interop_gen --shapes                 list the shape names
 //   psitri_interop_gen --bench-get <dir> <n>    time n random point reads of root 0 of
 //                                               <dir>/db through the C++ reader
+//   psitri_interop_gen --verify <db> <expected> check a store somebody else wrote (the Rust
+//                                               writer) against an expected file: first as it
+//                                               is (read-only: the control blocks as written),
+//                                               then after recovery_mode::full_verify (control
+//                                               blocks rebuilt from the segments; checksums of
+//                                               reachable objects checked). The number of
+//                                               objects allocated before must be the number
+//                                               reachable after. Prints "objects <before>
+//                                               <after>"; any difference is exit code 3.
+//   psitri_interop_gen --check <db> <expected>  only the first part of --verify: the store
+//                                               read as written, through a read-only open
+//                                               that changes nothing in it
+//   psitri_interop_gen --verify-power-loss <db> <expected>
+//                                               the same with recovery_mode::power_loss
+//                                               (the store opened with sync_mode fsync):
+//                                               each segment is cut back to its last sync
+//                                               header and the roots are rebuilt from the
+//                                               root information the commits wrote into
+//                                               the sync headers
+//   psitri_interop_gen --continue <dir> <seed>  open <dir>/db read-write, apply random
+//                                               upserts and removes to the roots listed in
+//                                               <dir>/expected.txt, close, rewrite the file
+//   psitri_interop_gen --bench-write <dir> <n>  time n inserts and n reads in a new store
+//   psitri_interop_gen --fresh-header           the non-zero bytes of a new `header` file
 //
 // After writing, the database is closed, reopened read-only with the C++ reader and
 // every root is scanned and compared with the model the expected file was written
@@ -36,6 +60,7 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -759,6 +784,406 @@ namespace
       }
    }
 
+   std::string unhex(const std::string& h)
+   {
+      if (h == "-")
+         return {};
+      auto nib = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+      std::string out(h.size() / 2, '\0');
+      for (size_t i = 0; i < out.size(); ++i)
+         out[i] = char((nib(h[2 * i]) << 4) | nib(h[2 * i + 1]));
+      return out;
+   }
+   // A value the expected file only gives the length and hash of.
+   struct hashed
+   {
+      uint64_t len, hash;
+   };
+   struct loaded
+   {
+      std::string                                              shape;
+      uint64_t                                                 seed = 0;
+      expected                                                 e;
+      std::map<std::pair<bool, uint32_t>, std::map<std::string, hashed>> hashed_values;
+   };
+   loaded read_expected(const fs::path& file)
+   {
+      std::ifstream in(file, std::ios::binary);
+      if (!in)
+         throw std::runtime_error("cannot read " + file.string());
+      loaded      l;
+      std::string line;
+      model*      cur      = nullptr;
+      bool        is_tree  = false;
+      uint32_t    cur_id   = 0;
+      bool        finished = false;
+      while (std::getline(in, line))
+      {
+         std::istringstream ls(line);
+         std::string        tag;
+         ls >> tag;
+         if (tag == "shape")
+         {
+            std::string seed_word;
+            ls >> l.shape >> seed_word >> l.seed;
+         }
+         else if (tag == "root" || tag == "tree")
+         {
+            ls >> cur_id;
+            is_tree = tag == "tree";
+            cur     = is_tree ? &l.e.trees[cur_id] : &l.e.roots[cur_id];
+         }
+         else if (tag == "end")
+            finished = true;
+         else if (!cur)
+            throw std::runtime_error("expected file: an entry before any root");
+         else if (tag == "kv")
+         {
+            std::string k, v;
+            ls >> k >> v;
+            (*cur)[unhex(k)] = value{value::bytes, unhex(v), 0, 0};
+         }
+         else if (tag == "kvh")
+         {
+            std::string k;
+            hashed      h{};
+            ls >> k >> h.len >> h.hash;
+            (*cur)[unhex(k)]                               = value{value::bytes, {}, 0, 0};
+            l.hashed_values[{is_tree, cur_id}][unhex(k)] = h;
+         }
+         else if (tag == "typed")
+         {
+            std::string k, tok;
+            uint32_t    type = 0;
+            ls >> k >> type >> tok;
+            (*cur)[unhex(k)] = value{value::typed, unhex(tok), uint16_t(type), 0};
+         }
+         else if (tag == "sub")
+         {
+            std::string k;
+            uint32_t    id = 0;
+            ls >> k >> id;
+            (*cur)[unhex(k)] = value{value::subtree, {}, 0, id};
+         }
+         else if (tag == "absent")
+         {
+            std::string k;
+            ls >> k;
+            l.e.absent[cur_id].insert(unhex(k));
+         }
+         else
+            throw std::runtime_error("expected file: unknown line " + line);
+      }
+      if (!finished)
+         throw std::runtime_error("expected file is incomplete: " + file.string());
+      return l;
+   }
+
+   // check_tree for a model some of whose values are known by length and hash only.
+   template <class Cursor>
+   void check_loaded(Cursor c, const loaded& l, bool is_tree, uint32_t id, const model& m,
+                     const std::string& what)
+   {
+      auto fail = [&](const std::string& why)
+      { throw std::runtime_error("C++ reads something else (" + what + "): " + why); };
+      const auto  hv_it = l.hashed_values.find({is_tree, id});
+      auto        it    = m.begin();
+      for (bool ok = c.seek_begin(); ok; ok = c.next(), ++it)
+      {
+         if (it == m.end())
+            fail("the store has more keys than expected, first " + hex(c.key()));
+         if (std::string(c.key()) != it->first)
+            fail("found key " + hex(c.key()) + " where " + hex(it->first) + " was expected");
+         switch (it->second.kind)
+         {
+            case value::bytes:
+            {
+               auto v = c.template value<std::string>();
+               if (!v)
+                  fail("no plain value at " + hex(it->first));
+               const hashed* h = nullptr;
+               if (hv_it != l.hashed_values.end())
+                  if (auto f = hv_it->second.find(it->first); f != hv_it->second.end())
+                     h = &f->second;
+               if (h ? (v->size() != h->len || fnv1a(*v) != h->hash) : *v != it->second.data)
+                  fail("value of " + hex(it->first));
+               break;
+            }
+            case value::typed:
+            {
+               bool same = false;
+               c.value_any([&](uint16_t t, std::string_view tok)
+                           { same = t == it->second.typenum && tok == it->second.data; });
+               if (!same)
+                  fail("typed value of " + hex(it->first));
+               break;
+            }
+            case value::subtree:
+               if (!c.is_subtree())
+                  fail("not a subtree: " + hex(it->first));
+               check_loaded(c.subtree_cursor(), l, true, it->second.tree_id,
+                            l.e.trees.at(it->second.tree_id),
+                            what + " subtree " + std::to_string(it->second.tree_id));
+               break;
+         }
+      }
+      if (it != m.end())
+         fail("the store ends before " + hex(it->first));
+   }
+   template <class Session>
+   void check_store(Session& rs, const loaded& l, const std::string& when)
+   {
+      // every root: those the file lists must match, the others must be empty
+      for (uint32_t idx = 0; idx < 1024; ++idx)
+      {
+         auto r = l.e.roots.find(idx);
+         if (r == l.e.roots.end())
+         {
+            auto c = rs->create_cursor(idx);
+            if (c.seek_begin())
+               throw std::runtime_error(when + ": root " + std::to_string(idx) +
+                                        " holds keys and the expected file does not list it");
+            continue;
+         }
+         check_loaded(rs->create_cursor(idx), l, false, idx, r->second,
+                      when + ", root " + std::to_string(idx));
+         auto c = rs->create_cursor(idx);
+         for (const auto& [k, v] : r->second)
+            if (v.kind == value::bytes && !c.template get<std::string>(k))
+               throw std::runtime_error(when + ": get misses " + hex(k));
+         if (auto a = l.e.absent.find(idx); a != l.e.absent.end())
+            for (const auto& k : a->second)
+               if (c.template get<std::string>(k))
+                  throw std::runtime_error(when + ": get finds the absent key " + hex(k));
+      }
+   }
+   int verify_foreign(const fs::path& dir, const fs::path& expected_file,
+                      sal::recovery_mode recovery = sal::recovery_mode::full_verify,
+                      bool               recover  = true)
+   {
+      const char* name =
+          recovery == sal::recovery_mode::power_loss ? "power-loss recovery" : "full_verify";
+      const loaded l = read_expected(expected_file);
+      if (!database::closed_cleanly(dir))
+         throw std::runtime_error("the store was not closed cleanly");
+      uint64_t before = 0, after = 0;
+      {
+         auto db = database::open(dir, psitri::open_mode::read_only);
+         before  = db->underlying_allocator().total_allocated_objects();
+         auto rs = db->start_read_session();
+         check_store(rs, l, "as written");
+      }
+      if (!recover)
+      {
+         // (read-only: nothing in the store was changed, and the next owner finds the
+         // control blocks, the free maps and the segment metadata as its writer left them)
+         std::printf("objects %llu %llu\n", (unsigned long long)before,
+                     (unsigned long long)before);
+         return 0;
+      }
+      {
+         engine::config cfg;
+         // (power-loss recovery keeps only what a commit flushed, which it takes
+         // every commit to have synced: the store is opened as a durable one)
+         if (recovery == sal::recovery_mode::power_loss)
+            cfg.sync_mode = sal::sync_type::fsync;
+         auto db = database::open(dir, psitri::open_mode::open_existing, cfg, recovery);
+         if (db->recovery_performed() != recovery)
+            throw std::runtime_error(std::string(name) + " did not run");
+         {
+            auto rs = db->start_read_session();
+            check_store(rs, l, std::string("after ") + name);
+         }
+         db->wait_for_compactor();
+         after = db->underlying_allocator().total_allocated_objects();
+      }
+      std::printf("objects %llu %llu\n", (unsigned long long)before, (unsigned long long)after);
+      if (before != after)
+         throw std::runtime_error(
+             "the store had " + std::to_string(before) + " objects allocated and " +
+             std::to_string(after) + " are reachable from its roots (" +
+             (before > after ? "objects were leaked" : "reference counts were short") + ")");
+      // and once more as the recovery left it, read-only
+      {
+         auto db = database::open(dir, psitri::open_mode::read_only);
+         auto rs = db->start_read_session();
+         check_store(rs, l, std::string("after ") + name + ", reopened");
+      }
+      return 0;
+   }
+
+   // Random upserts and removes on every root the expected file lists (and one it may
+   // not), through the C++ writer, on a store somebody else may have written.
+   int continue_store(const fs::path& dir, uint64_t seed)
+   {
+      loaded l = read_expected(dir / "expected.txt");
+      rng    r(seed * 7919ull + 0xC0FFEEull + l.seed);
+      // values known only by hash cannot be carried over unless they are read back
+      {
+         auto db = database::open(dir / "db", psitri::open_mode::read_only);
+         auto rs = db->start_read_session();
+         for (auto& [where, values] : l.hashed_values)
+         {
+            if (where.first)
+               continue;  // (a subtree's large values are left as they are: see below)
+            auto c = rs->create_cursor(where.second);
+            for (auto& [k, h] : values)
+            {
+               auto v = c.template get<std::string>(k);
+               if (!v || v->size() != h.len || fnv1a(*v) != h.hash)
+                  throw std::runtime_error("continue: cannot read back " + hex(k));
+               l.e.roots[where.second][k].data = std::move(*v);
+            }
+         }
+      }
+      bool tree_hashes = false;
+      for (auto& [where, values] : l.hashed_values)
+         tree_hashes |= where.first && !values.empty();
+      if (tree_hashes)
+         throw std::runtime_error("continue: a subtree holds a value listed by hash only");
+      {
+         store st(dir / "db");
+         std::vector<uint32_t> roots;
+         for (auto& [idx, m] : l.e.roots)
+            roots.push_back(idx);
+         const uint32_t extra = uint32_t(600 + r.below(300));
+         if (!l.e.roots.count(extra))
+            roots.push_back(extra);
+         for (uint32_t idx : roots)
+         {
+            model& m = l.e.roots[idx];
+            std::vector<std::string> keys;
+            for (auto& kv : m)
+               keys.push_back(kv.first);
+            const int commits = 1 + int(r.below(3));
+            for (int c = 0; c < commits; ++c)
+            {
+               batch     b(st, idx, m);
+               const int ops = int(200 + r.below(1500));
+               for (int i = 0; i < ops; ++i)
+               {
+                  std::string k;
+                  const auto  pick = r.below(10);
+                  if (!keys.empty() && pick < 6)
+                  {
+                     k = keys[r.below(keys.size())];
+                     if (pick >= 4)
+                     {  // a neighbour of an existing key
+                        if (r.below(2) && !k.empty())
+                           k.pop_back();
+                        k += r.bytes(r.below(6));
+                        if (k.size() > 1024)
+                           k.resize(1024);
+                     }
+                  }
+                  else
+                     k = pick == 9 ? r.text(r.below(40), 3) : r.bytes(mixed_key_len(r));
+                  auto have = m.find(k);
+                  if (have != m.end() && r.below(3) == 0)
+                  {
+                     b.del(k);
+                     continue;
+                  }
+                  if (have != m.end() && have->second.kind != value::bytes)
+                     continue;  // subtrees and typed values are replaced by nobody here
+                  size_t vlen = r.below(120);
+                  if (const auto big = r.below(1000); big < 20)
+                     vlen = 129 + r.below(4000);
+                  else if (big == 20)
+                     vlen = 70000 + r.below(300000);
+                  else if (big == 21 && i % 7 == 0)
+                     vlen = 2 * 1024 * 1024 + r.below(1024 * 1024);
+                  b.put(k, r.bytes(vlen));
+                  keys.push_back(k);
+               }
+               b.commit();
+            }
+         }
+         st.close();
+      }
+      l.e.absent.clear();
+      for (auto& [idx, m] : l.e.roots)
+         add_absent(l.e, idx, r);
+      if (!database::closed_cleanly(dir / "db"))
+         throw std::runtime_error("the database was not closed cleanly");
+      verify(dir / "db", l.e);
+      fs::remove(dir / "expected.txt");
+      write_expected(dir / "expected.txt", l.shape, l.seed, l.e);
+      return 0;
+   }
+
+   // Smoke timing of the write path: n inserts of 8-byte big-endian keys in a random
+   // order with 24-byte values, committed every 10,000, then n point reads.
+   int bench_write(const fs::path& dir, uint64_t n)
+   {
+      fs::remove_all(dir / "db");
+      fs::create_directories(dir);
+      rng                   r(42);
+      std::vector<uint64_t> order(n);
+      for (uint64_t i = 0; i < n; ++i)
+         order[i] = i * 0x9E3779B97F4A7C15ull;
+      for (uint64_t i = n; i > 1; --i)
+         std::swap(order[i - 1], order[r.below(i)]);
+      const std::string val(24, 'v');
+      store             st(dir / "db");
+      auto              t0 = std::chrono::steady_clock::now();
+      for (uint64_t at = 0; at < n;)
+      {
+         auto           tx   = st.ws->start_transaction(0);
+         const uint64_t stop = std::min(n, at + 10000);
+         for (; at < stop; ++at)
+            tx.upsert(be64(order[at]), val);
+         tx.commit();
+      }
+      auto t1 = std::chrono::steady_clock::now();
+      uint64_t found = 0;
+      {
+         auto tx = st.ws->start_transaction(0);
+         for (uint64_t i = 0; i < n; ++i)
+            found += tx.get<std::string>(be64(order[(i * 7919) % n])).has_value();
+         tx.abort();
+      }
+      auto t2  = std::chrono::steady_clock::now();
+      auto sec = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+      std::printf("cpp write: %llu inserts in %.3f s (%.0f/s), %llu gets in %.3f s (%.0f/s), found %llu\n",
+                  (unsigned long long)n, sec(t0, t1), double(n) / sec(t0, t1),
+                  (unsigned long long)n, sec(t1, t2), double(n) / sec(t1, t2),
+                  (unsigned long long)found);
+      st.close();
+      return 0;
+   }
+
+   // What `new (zeroed memory) allocator_state()` leaves that is not zero: the initial
+   // content of a `header` file, as runs of "<offset> <hex bytes>". The Rust allocator
+   // builds the same bytes when it creates a store (rust/sal/src/mapped_memory).
+   int fresh_header()
+   {
+      using state      = sal::mapped_memory::allocator_state;
+      const size_t n   = sizeof(state);
+      auto*        mem = static_cast<unsigned char*>(std::calloc(n + 128, 1));
+      auto*        at  = mem + ((128 - (reinterpret_cast<uintptr_t>(mem) & 127)) & 127);
+      new (at) state();
+      std::printf("size %zu\n", n);
+      for (size_t i = 0; i < n;)
+      {
+         if (at[i] == 0)
+         {
+            ++i;
+            continue;
+         }
+         size_t j = i;
+         while (j < n && j - i < 64 && at[j] != 0)
+            ++j;
+         std::printf("%zu ", i);
+         for (size_t k = i; k < j; ++k)
+            std::printf("%02x", at[k]);
+         std::printf("\n");
+         i = j;
+      }
+      std::free(mem);
+      return 0;
+   }
+
    int bench_get(const fs::path& dir, uint64_t n)
    {
       auto                     db = database::open(dir / "db", psitri::open_mode::read_only);
@@ -806,12 +1231,28 @@ int main(int argc, char** argv)
       }
       if (argc == 4 && std::string(argv[1]) == "--bench-get")
          return bench_get(argv[2], std::stoull(argv[3]));
+      if (argc == 2 && std::string(argv[1]) == "--fresh-header")
+         return fresh_header();
+      if (argc == 4 && std::string(argv[1]) == "--verify")
+         return verify_foreign(argv[2], argv[3]);
+      if (argc == 4 && std::string(argv[1]) == "--check")
+         return verify_foreign(argv[2], argv[3], sal::recovery_mode::none, false);
+      if (argc == 4 && std::string(argv[1]) == "--verify-power-loss")
+         return verify_foreign(argv[2], argv[3], sal::recovery_mode::power_loss);
+      if (argc == 4 && std::string(argv[1]) == "--continue")
+         return continue_store(argv[2], std::stoull(argv[3]));
+      if (argc == 4 && std::string(argv[1]) == "--bench-write")
+         return bench_write(argv[2], std::stoull(argv[3]));
       if (argc != 4)
       {
          std::fprintf(stderr,
                       "usage: %s <dir> <seed> <shape>\n       %s --shapes\n"
-                      "       %s --bench-get <dir> <reads>\n",
-                      argv[0], argv[0], argv[0]);
+                      "       %s --bench-get <dir> <reads>\n"
+                      "       %s --verify[-power-loss] <db> <expected file>\n"
+                      "       %s --check <db> <expected file>\n"
+                      "       %s --continue <dir> <seed>\n"
+                      "       %s --bench-write <dir> <inserts>\n",
+                      argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
          return 2;
       }
       const fs::path    dir   = argv[1];

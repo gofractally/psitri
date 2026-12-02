@@ -41,3 +41,148 @@ const _: () = assert!(FOOT + offset_of!(SegmentFooter, session_id) == SEG - 58);
 const _: () = assert!(FOOT + offset_of!(SegmentFooter, provider_sequence) == SEG - 32);
 const _: () = assert!(FOOT + offset_of!(SegmentFooter, last_aheader_pos) == SEG - 28);
 const _: () = assert!(FOOT + offset_of!(SegmentFooter, age_accumulator) == SEG - 16);
+
+// ── a segment as a writer sees it ──────────────────────────────────────────────
+
+use crate::mapping::MemRegion;
+use core::sync::atomic::Ordering::{Relaxed, Release};
+
+/// `sal::system_config::os_page_size()`.
+pub fn os_page_size() -> usize {
+    // SAFETY: sysconf has no preconditions.
+    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if n > 0 {
+        n as usize
+    } else {
+        4096
+    }
+}
+
+/// The footer of one segment of the mapped `segs` file: `mapped_memory::segment`'s
+/// members after `data[]`, through the atomics and unaligned words the C++ uses.
+#[derive(Clone, Copy)]
+pub(crate) struct Segment {
+    segs: MemRegion,
+    /// Byte offset of the segment in the file.
+    base: usize,
+}
+const O_ALLOC_POS: usize = FOOT + offset_of!(SegmentFooter, alloc_pos);
+const O_FIRST_WRITABLE_PAGE: usize = FOOT + offset_of!(SegmentFooter, first_writable_page);
+const O_SESSION_ID: usize = FOOT + offset_of!(SegmentFooter, session_id);
+const O_SEG_SEQUENCE: usize = FOOT + offset_of!(SegmentFooter, seg_sequence);
+const O_OPEN_TIME: usize = FOOT + offset_of!(SegmentFooter, open_time_usec);
+const O_CLOSE_TIME: usize = FOOT + offset_of!(SegmentFooter, close_time_usec);
+const O_PROVIDER_SEQUENCE: usize = FOOT + offset_of!(SegmentFooter, provider_sequence);
+const O_LAST_AHEADER_POS: usize = FOOT + offset_of!(SegmentFooter, last_aheader_pos);
+const O_AGE: usize = FOOT + offset_of!(SegmentFooter, age_accumulator);
+
+impl Segment {
+    pub(crate) fn new(segs: MemRegion, number: u32) -> Segment {
+        let base = number as usize * SEG;
+        assert!(base + SEG <= segs.len());
+        Segment { segs, base }
+    }
+    /// Byte offset of the segment's first object in the `segs` file.
+    pub(crate) fn base(&self) -> usize {
+        self.base
+    }
+    /// `get_alloc_pos()`.
+    pub(crate) fn alloc_pos(&self) -> u32 {
+        self.segs.atomic_u32(self.base + O_ALLOC_POS).load(Relaxed)
+    }
+    /// `set_alloc_pos()`.
+    pub(crate) fn set_alloc_pos(&self, pos: u32) {
+        debug_assert!(pos as u64 <= SEGMENT_END_POS);
+        self.segs
+            .atomic_u32(self.base + O_ALLOC_POS)
+            .store(pos, Release);
+    }
+    pub(crate) fn first_writable_page(&self) -> u16 {
+        self.segs
+            .atomic_u16(self.base + O_FIRST_WRITABLE_PAGE)
+            .load(Relaxed)
+    }
+    pub(crate) fn set_first_writable_page(&self, page: u16) {
+        self.segs
+            .atomic_u16(self.base + O_FIRST_WRITABLE_PAGE)
+            .store(page, Relaxed);
+    }
+    /// `get_first_write_pos()`.
+    pub(crate) fn first_write_pos(&self) -> u64 {
+        self.first_writable_page() as u64 * os_page_size() as u64
+    }
+    pub(crate) fn session_id(&self) -> u32 {
+        self.segs.read::<u32>(self.base + O_SESSION_ID)
+    }
+    pub(crate) fn set_session_id(&self, id: u32) {
+        self.segs.write::<u32>(self.base + O_SESSION_ID, id);
+    }
+    pub(crate) fn set_seg_sequence(&self, seq: u32) {
+        self.segs.write::<u32>(self.base + O_SEG_SEQUENCE, seq);
+    }
+    pub(crate) fn set_open_time(&self, ms: u64) {
+        self.segs.write::<u64>(self.base + O_OPEN_TIME, ms);
+    }
+    pub(crate) fn close_time(&self) -> u64 {
+        self.segs.read::<u64>(self.base + O_CLOSE_TIME)
+    }
+    pub(crate) fn set_close_time(&self, ms: u64) {
+        self.segs.write::<u64>(self.base + O_CLOSE_TIME, ms);
+    }
+    /// `is_finalized()`.
+    pub(crate) fn is_finalized(&self) -> bool {
+        self.close_time() != 0
+    }
+    /// `is_read_only()`: the whole segment is.
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.first_writable_page() as usize == SEG / os_page_size()
+    }
+    pub(crate) fn set_provider_sequence(&self, seq: u32) {
+        self.segs.write::<u32>(self.base + O_PROVIDER_SEQUENCE, seq);
+    }
+    pub(crate) fn last_aheader_pos(&self) -> u32 {
+        self.segs.read::<u32>(self.base + O_LAST_AHEADER_POS)
+    }
+    pub(crate) fn set_last_aheader_pos(&self, pos: u32) {
+        self.segs.write::<u32>(self.base + O_LAST_AHEADER_POS, pos);
+    }
+    /// `age_accumulator.reset(vage)`.
+    pub(crate) fn age_reset(&self, vage: u64) {
+        self.segs.write::<u64>(self.base + O_AGE, vage);
+        self.segs.write::<u32>(self.base + O_AGE + 8, 1);
+    }
+    /// `age_accumulator.add(bytes, vage)`.
+    pub(crate) fn age_add(&self, bytes: u32, vage: u64) {
+        let sum = self.segs.read::<u64>(self.base + O_AGE);
+        let size = self.segs.read::<u32>(self.base + O_AGE + 8);
+        self.segs.write::<u64>(
+            self.base + O_AGE,
+            sum.wrapping_add(vage.wrapping_mul(bytes as u64)),
+        );
+        self.segs
+            .write::<u32>(self.base + O_AGE + 8, size.wrapping_add(bytes));
+    }
+    /// `age_accumulator.average()`.
+    pub(crate) fn age_average(&self) -> u64 {
+        let sum = self.segs.read::<u64>(self.base + O_AGE);
+        let size = self.segs.read::<u32>(self.base + O_AGE + 8);
+        if size != 0 {
+            sum / size as u64
+        } else {
+            0
+        }
+    }
+    /// What the provider's `new (sp) segment()` and the stores after it leave: an
+    /// empty segment that no session has.
+    pub(crate) fn reset_for_reuse(&self, now_ms: u64) {
+        self.set_alloc_pos(0);
+        self.set_first_writable_page(0);
+        self.set_session_id(u32::MAX);
+        self.set_seg_sequence(u32::MAX);
+        self.set_open_time(0);
+        self.set_close_time(0);
+        self.set_provider_sequence(0);
+        self.set_last_aheader_pos(0);
+        self.age_reset(now_ms);
+    }
+}

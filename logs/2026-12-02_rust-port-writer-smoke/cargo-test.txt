@@ -1,0 +1,146 @@
+   Compiling sal v0.1.0 (/Users/dlarimer/psitri-rust/rust/sal)
+   Compiling sal_art_ref v0.1.0 (/Users/dlarimer/psitri-rust/rust/sal_art_ref)
+    Finished `test` profile [optimized + debuginfo] target(s) in 2.96s
+     Running unittests src/lib.rs (target/debug/build/sal/f202c364ef1074e7/out/sal-f202c364ef1074e7)
+
+running 6 tests
+test alloc_header::tests::size_and_type_share_a_word ... ok
+test allocator::tests::empty_root_record_checks ... ok
+test control_block::tests::bitfields_round_trip ... ok
+test pod::tests::reads_are_bounded ... ok
+test shutdown_record::tests::field_parsing ... ok
+test allocator::tests::stamps ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/sal_art_ref/ad91f38db30c4d2c/out/sal_art_ref-ad91f38db30c4d2c)
+
+running 10 tests
+test bitset::tests::rank_next_prev ... ok
+test leaf_page::tests::fingerprint_matches_the_cpp_function ... ok
+test leaf_page::tests::a_short_or_inconsistent_page_is_refused ... ok
+test radix_nodes::tests::bitset_and_full ... ok
+test radix_nodes::tests::c1_window ... ok
+test radix_nodes::tests::setlist_layout ... ok
+test leaf_page_mut::tests::a_split_gives_two_valid_halves ... ok
+test leaf_page_mut::tests::in_place_inserts_updates_and_removes_keep_the_invariants ... ok
+test radix_nodes_mut::tests::every_tier_round_trips_and_grows_by_the_rules ... ok
+test leaf_page::tests::find_byte_agrees_with_a_plain_search ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/interop.rs (target/debug/build/sal_art_ref/08a3a5367c31316a/out/interop-08a3a5367c31316a)
+
+running 12 tests
+test interop_churn ... ok
+test interop_dense ... ok
+test a_damaged_store_gives_errors_not_panics has been running for over 60 seconds
+test interop_commits has been running for over 60 seconds
+test interop_empty has been running for over 60 seconds
+test interop_large has been running for over 60 seconds
+test interop_multiroot has been running for over 60 seconds
+test interop_one has been running for over 60 seconds
+test interop_prefix has been running for over 60 seconds
+test interop_random100k has been running for over 60 seconds
+test interop_subtree_typed has been running for over 60 seconds
+test refuses_stores_it_must_not_read has been running for over 60 seconds
+test interop_commits ... ok
+test interop_empty ... ok
+test interop_large ... ok
+test interop_multiroot ... ok
+test interop_one ... ok
+test interop_prefix ... ok
+test interop_random100k ... ok
+test interop_subtree_typed ... ok
+test a_damaged_store_gives_errors_not_panics ... ok
+test refuses_stores_it_must_not_read ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 77.28s
+
+     Running tests/writer_interop.rs (target/debug/build/sal_art_ref/bb01e0c778650204/out/writer_interop-bb01e0c778650204)
+
+running 20 tests
+test cpp_written_store::churn ... ok
+test cpp_written_store::commits has been running for over 60 seconds
+test cpp_written_store::dense has been running for over 60 seconds
+test cpp_written_store::empty has been running for over 60 seconds
+test cpp_written_store::large has been running for over 60 seconds
+test cpp_written_store::multiroot has been running for over 60 seconds
+test cpp_written_store::one has been running for over 60 seconds
+test cpp_written_store::prefix has been running for over 60 seconds
+test cpp_written_store::random100k has been running for over 60 seconds
+test cpp_written_store::subtree_typed has been running for over 60 seconds
+test rust_written_store::churn has been running for over 60 seconds
+test rust_written_store::commits has been running for over 60 seconds
+test rust_written_store::dense has been running for over 60 seconds
+test rust_written_store::empty has been running for over 60 seconds
+test rust_written_store::large has been running for over 60 seconds
+test rust_written_store::multiroot has been running for over 60 seconds
+test rust_written_store::one has been running for over 60 seconds
+test rust_written_store::prefix has been running for over 60 seconds
+test rust_written_store::random100k has been running for over 60 seconds
+test cpp_written_store::commits ... ok
+test rust_written_store::subtree_typed has been running for over 60 seconds
+test cpp_written_store::dense ... ok
+test cpp_written_store::empty ... ok
+test cpp_written_store::large ... ok
+test cpp_written_store::multiroot ... ok
+test cpp_written_store::random100k ... ok
+test cpp_written_store::prefix ... ok
+test cpp_written_store::one ... ok
+test cpp_written_store::subtree_typed ... ok
+test rust_written_store::churn ... ok
+test rust_written_store::dense ... ok
+test rust_written_store::commits ... ok
+test rust_written_store::empty ... ok
+test rust_written_store::one ... ok
+test rust_written_store::multiroot ... ok
+test rust_written_store::large ... ok
+test rust_written_store::prefix ... ok
+test rust_written_store::random100k ... ok
+test rust_written_store::subtree_typed ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 691.08s
+
+     Running tests/writer_limits.rs (target/debug/build/sal_art_ref/66147c74a9ee60e3/out/writer_limits-66147c74a9ee60e3)
+
+running 2 tests
+test nothing_is_left_when_everything_is_removed ... ok
+test a_full_store_refuses_writes_and_nothing_else ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.75s
+
+     Running tests/writer_model.rs (target/debug/build/sal_art_ref/c6511356de57e905/out/writer_model-c6511356de57e905)
+
+running 1 test
+test random_operations_against_a_btreemap ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.38s
+
+     Running tests/writer_smoke.rs (target/debug/build/sal_art_ref/c5845f895a8b7347/out/writer_smoke-c5845f895a8b7347)
+
+running 3 tests
+test a_new_header_is_what_the_cpp_constructs ... ok
+test an_empty_store_and_a_small_one_are_accepted_by_the_cpp ... ok
+test a_durable_store_survives_the_cpp_power_loss_recovery ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.58s
+
+   Doc-tests sal
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sal_art_ref
+
+running 2 tests
+test sal_art_ref/src/lib.rs - (line 10) - compile ... ok
+test sal_art_ref/src/lib.rs - (line 24) - compile ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+real 786.56
+user 542.06
+sys 238.63
+exit 0

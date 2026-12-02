@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-02T070838-SMOKE-rust-writer-1000000-rep1-3f738073",
+  "label": "SMOKE rust-writer 1000000 rep1",
+  "started_at": "2026-12-02T07:08:38.325964+00:00",
+  "status": "passed",
+  "command": [
+    "perl",
+    "-e",
+    "alarm 300; exec @ARGV",
+    "rust/target/release/examples/bench_write",
+    "/tmp/psitri_writer_bench/rust",
+    "1000000"
+  ],
+  "cwd": "/Users/dlarimer/psitri-rust",
+  "revision": "878a870ab67c8f3e3cd4d592afb3994486cdae48",
+  "branch": "rust-port",
+  "dirty": true,
+  "tracked_diff_sha256": "4ed217715654be84e19d29efb4d6c8f4a4aeff8905c95cdd822cef796582a7f8",
+  "untracked_files": [
+    "logs/2026-12-02_rust-port-writer-smoke/cargo-clippy.txt",
+    "logs/2026-12-02_rust-port-writer-smoke/cargo-test.txt",
+    "logs/2026-12-02_rust-port-writer-smoke/cargo-test_run1_three-rounds-verify-after-each.txt",
+    "logs/2026-12-02_rust-port-writer-smoke/run1/cpp-1000000-rep1/2026-12-02T070836-SMOKE-cpp-writer-1000000-rep1-62c4e285/README.md",
+    "logs/2026-12-02_rust-port-writer-smoke/run1/cpp-1000000-rep1/2026-12-02T070836-SMOKE-cpp-writer-1000000-rep1-62c4e285/run.json",
+    "logs/2026-12-02_rust-port-writer-smoke/run1/cpp-1000000-rep1/2026-12-02T070836-SMOKE-cpp-writer-1000000-rep1-62c4e285/stderr.log",
+    "logs/2026-12-02_rust-port-writer-smoke/run1/cpp-1000000-rep1/2026-12-02T070836-SMOKE-cpp-writer-1000000-rep1-62c4e285/stdout.log",
+    "rust/sal/src/allocator_session.rs",
+    "rust/sal/src/block_allocator.rs",
+    "rust/sal/src/implicit_ref_pool.rs",
+    "rust/sal_art_ref/examples/bench_write.rs",
+    "rust/sal_art_ref/src/leaf_page_mut.rs",
+    "rust/sal_art_ref/src/radix_engine_mut.rs",
+    "rust/sal_art_ref/src/radix_nodes_mut.rs",
+    "rust/sal_art_ref/tests/common/mod.rs",
+    "rust/sal_art_ref/tests/common/shapes.rs",
+    "rust/sal_art_ref/tests/writer_interop.rs",
+    "rust/sal_art_ref/tests/writer_limits.rs",
+    "rust/sal_art_ref/tests/writer_model.rs",
+    "rust/sal_art_ref/tests/writer_smoke.rs"
+  ],
+  "comparison": {
+    "workload": "bench-write: 1000000 inserts of random 8-byte keys, 24-byte values, commit every 10000, then 1000000 gets",
+    "machine_id": "Apple M5 Max, macOS 26.3.1 (not quiet)",
+    "hardware": {
+      "system": "Darwin",
+      "release": "25.3.0",
+      "architecture": "arm64",
+      "model": "Mac17,6",
+      "cpu": "Apple M5 Max",
+      "memory_bytes": "137438953472",
+      "logical_cpus": 18
+    },
+    "build": "cargo build --release --examples (opt-level 3, debug 1)",
+    "compiler": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "durability": "sync_mode none",
+    "parameters": {
+      "n": "1000000",
+      "rep": "1"
+    },
+    "environment": {},
+    "parser": "none",
+    "command": [
+      "perl",
+      "-e",
+      "alarm 300; exec @ARGV",
+      "rust/target/release/examples/bench_write",
+      "/tmp/psitri_writer_bench/rust",
+      "1000000"
+    ]
+  },
+  "notes": "",
+  "exit_code": 0,
+  "metrics": [],
+  "elapsed_seconds": 1.97415,
+  "finished_at": "2026-12-02T07:08:40.417512+00:00"
+}

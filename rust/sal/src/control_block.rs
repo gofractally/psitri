@@ -3,6 +3,7 @@
 use crate::location::Location;
 use core::mem::size_of;
 use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 
 /// `sal::control_block`: one atomic word per object, in `ptrs/zone.bin`, indexed by
 /// `ptr_address`. The read-only view never writes it and reads it as a plain word
@@ -12,6 +13,121 @@ pub struct ControlBlock {
     pub data: AtomicU64,
 }
 const _: () = assert!(size_of::<ControlBlock>() == 8); // SAL_PIN_LAYOUT(sizeof(control_block), 8)
+
+/// What [`ControlBlock::retain`] and [`ControlBlock::release`] found wrong. The
+/// C++ aborts on the two "dead" cases (a reference taken to, or released from, an
+/// object whose count is zero): here they are errors, since they mean a damaged
+/// store or a bug, and the store's owner decides.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RefError {
+    /// `reference_limit_error`.
+    Limit,
+    /// `sal_retain_of_dead_abort`.
+    RetainOfDead,
+    /// `sal_release_underflow_abort`.
+    ReleaseOfDead,
+}
+
+impl ControlBlock {
+    /// `load()`.
+    #[inline(always)]
+    pub fn load(&self) -> ControlBlockData {
+        ControlBlockData(self.data.load(Acquire))
+    }
+    /// `store()`: used when a control block is first given its object.
+    #[inline]
+    pub fn store(&self, value: ControlBlockData) {
+        self.data.store(value.0, Release);
+    }
+    /// `retain()`: one more reference. Returns the word before.
+    #[inline]
+    pub fn retain(&self) -> Result<ControlBlockData, RefError> {
+        let prior = ControlBlockData(self.data.fetch_add(1, Relaxed));
+        if prior.ref_count() as u64 >= ControlBlockData::MAX_REF_COUNT {
+            self.data.fetch_sub(1, Relaxed);
+            return Err(RefError::Limit);
+        }
+        if prior.ref_count() == 0 {
+            self.data.fetch_sub(1, Relaxed);
+            return Err(RefError::RetainOfDead);
+        }
+        Ok(prior)
+    }
+    /// `release_if_shared()`: drops a reference unless it is the last. `Ok(true)`
+    /// when it dropped one.
+    #[inline]
+    pub fn release_if_shared(&self) -> Result<bool, RefError> {
+        let mut expected = self.data.load(Relaxed);
+        loop {
+            let prior = ControlBlockData(expected);
+            match prior.ref_count() {
+                0 => return Err(RefError::ReleaseOfDead),
+                1 => return Ok(false),
+                _ => {}
+            }
+            match self
+                .data
+                .compare_exchange_weak(expected, expected - 1, Relaxed, Relaxed)
+            {
+                Ok(_) => return Ok(true),
+                Err(now) => expected = now,
+            }
+        }
+    }
+    /// `release()`: drops a reference. Returns whether it was the last, and the
+    /// word: the one before, or for the last reference the one after (count zero,
+    /// `active` and `pending_cache` cleared), which carries the object's location.
+    #[inline]
+    pub fn release(&self) -> Result<(bool, ControlBlockData), RefError> {
+        let prior = ControlBlockData(self.data.fetch_sub(1, Relaxed));
+        if prior.ref_count() == 0 {
+            self.data.fetch_add(1, Relaxed);
+            return Err(RefError::ReleaseOfDead);
+        }
+        if prior.ref_count() == 1 {
+            if prior.pending_cache() || prior.active() {
+                self.clear_pending_cache();
+            }
+            return Ok((true, ControlBlockData(self.data.load(Acquire))));
+        }
+        Ok((false, prior))
+    }
+    /// `clear_pending_cache()`: clears `active` and `pending_cache`, unless the
+    /// word is a custom control block's marker.
+    pub fn clear_pending_cache(&self) {
+        let mut expected = self.data.load(Relaxed);
+        loop {
+            let cur = ControlBlockData(expected);
+            if !cur.active() && cur.pending_cache() {
+                return;
+            }
+            let updated = expected & !(3u64 << 62);
+            match self
+                .data
+                .compare_exchange_weak(expected, updated, Release, Relaxed)
+            {
+                Ok(_) => return,
+                Err(now) => expected = now,
+            }
+        }
+    }
+    /// `move(loc)`: the object's bytes are now at `loc`. Returns the word before.
+    pub fn move_to(&self, loc: Location) -> ControlBlockData {
+        let mut expected = self.data.load(Relaxed);
+        loop {
+            let updated = (expected
+                & !(ControlBlockData::MAX_CACHELINE_OFFSET << ControlBlockData::LOCATION_OFFSET))
+                | (loc.cacheline() << ControlBlockData::LOCATION_OFFSET);
+            match self
+                .data
+                .compare_exchange_weak(expected, updated, SeqCst, Relaxed)
+            {
+                Ok(_) => return ControlBlockData(expected),
+                Err(now) => expected = now,
+            }
+        }
+    }
+}
 
 /// `sal::control_block::control_block_data`, the bitfields of the word:
 ///
@@ -63,6 +179,12 @@ impl ControlBlockData {
     #[inline]
     pub const fn pending_cache(self) -> bool {
         (self.0 >> 63) != 0
+    }
+    /// `allocator_session::is_custom_cb`: a control block with no object behind it
+    /// (`active` clear, `pending_cache` set); its location field is a user value.
+    #[inline]
+    pub const fn is_custom(self) -> bool {
+        !self.active() && self.pending_cache()
     }
     /// Builds a word from its fields (tests and, later, the writer).
     pub const fn from_fields(

@@ -1,5 +1,11 @@
-//! `sal/allocator.hpp`, read-only: a store's files, its roots, and the resolution of
-//! a `ptr_address` to an object.
+//! `sal/allocator.hpp` and `src/allocator.cpp`: a store's files, its roots, the
+//! resolution of a `ptr_address` to an object, and, for a writer, the segments.
+//!
+//! What a C++ writer's background threads do is not here: there is no segment
+//! provider (a session takes a free segment, or grows the file, itself), no
+//! compactor (a segment whose objects have all died stays as it is until a C++
+//! owner compacts it), no release thread (the last reference to an object destroys
+//! it at once) and no read-bit decay (nothing is promoted to a pinned cache).
 //!
 //! Files of a store directory (C++ `allocator::allocator`):
 //!
@@ -15,17 +21,22 @@
 //! | `session_ops.bin` | statistics (not read) |
 
 use crate::alloc_header::{AllocHeader, HeaderType};
-use crate::config::SEGMENT_SIZE;
+use crate::block_allocator::BlockAllocator;
+use crate::config::{RuntimeConfig, SyncType, GB, MAX_DATABASE_SIZE, MB, SEGMENT_SIZE};
 use crate::control_block::ControlBlockData;
 use crate::control_block_alloc::ControlBlockAlloc;
 use crate::error::{Error, Result};
+use crate::implicit_ref_pool::ImplicitRefPool;
 use crate::mapped_memory::allocator_state as state;
-use crate::mapped_memory::segment::SEGMENT_END_POS;
-use crate::mapping::Mapping;
-use crate::numbers::{PtrAddress, TreeId};
+use crate::mapped_memory::segment::{os_page_size, Segment, SEGMENT_END_POS};
+use crate::mapping::{Mapping, MappingRw, MemRegion};
+use crate::numbers::{PtrAddress, TreeId, NULL_PTR_ADDRESS};
 use crate::pod;
 use crate::shutdown_record::{self, ShutdownState};
 use core::mem::{offset_of, size_of};
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use core::sync::atomic::{AtomicU32, AtomicU64};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// `allocator::root_object_record`: one slot of the `roots` file. Atomics in C++.
@@ -99,17 +110,133 @@ impl<'a> Object<'a> {
     }
 }
 
-/// A store opened read-only: `sal::allocator` without sessions, allocation or
-/// background threads.
+/// C++ `object_type_ops`, as far as a writer without a compactor needs it: what an
+/// object of the engine's owns. Registered once, when the store is opened for
+/// writing (`register_type_ops`).
+pub trait ObjectTypeOps: Send + Sync {
+    /// `destroy`: the last reference to `obj` is gone. Give up every reference the
+    /// object owns through `ctx`. The object's bytes are still intact; its space is
+    /// counted as freed and its control block released when this returns.
+    fn destroy(&self, obj: Object<'_>, ctx: &mut DestroyContext<'_>) -> Result<()>;
+    /// The header types this engine writes, bit `t` for type `t` (`types.bin`).
+    fn registered_types(&self) -> u128;
+}
+
+/// What [`ObjectTypeOps::destroy`] releases through.
+pub struct DestroyContext<'a> {
+    pending: &'a mut Vec<PtrAddress>,
+    iref: &'a ImplicitRefPool,
+}
+impl DestroyContext<'_> {
+    /// `session->release(child)`: the dying object's reference to `child`. Carried
+    /// out when `destroy` has returned (the cascade is a loop, not a recursion).
+    pub fn release(&mut self, child: PtrAddress) {
+        self.pending.push(child);
+    }
+    /// `session->rr_release(counter)`: gives up one share of a dense node's
+    /// per-range counter. True when it was the last: the caller then owns that
+    /// range's branches and releases them.
+    pub fn rr_release(&mut self, counter: PtrAddress) -> Result<bool> {
+        self.iref.release(counter)
+    }
+}
+
+/// How a store is opened for writing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenMode {
+    /// Open the store, creating it if the directory holds none.
+    CreateOrOpen,
+    /// Create a store; an existing one is an error.
+    CreateNew,
+    /// Open a store that exists.
+    OpenExisting,
+}
+
+/// The files of a store opened for writing, and what the C++ keeps in process
+/// state beside them.
+struct ReadWrite {
+    segs: BlockAllocator,
+    roots: MappingRw,
+    header: MappingRw,
+    _session_ops: MappingRw,
+    iref: ImplicitRefPool,
+    cfg: RuntimeConfig,
+    ops: Box<dyn ObjectTypeOps>,
+    /// Segments that are nobody's and hold nothing: the provider's free map. Kept
+    /// here; in the files a free segment is one whose state word says `free` and
+    /// whose footer says nothing is allocated (what `repair_provider_state`
+    /// rebuilds the map from on every open).
+    free: BTreeSet<u32>,
+    /// A session exists (this step of the port has one at a time).
+    session_active: bool,
+    /// Segment pages were made read-only (a sync mode above `none`).
+    protected: bool,
+    closed: bool,
+}
+
+enum Files {
+    ReadOnly {
+        _segs: Mapping,
+        _roots: Mapping,
+        _header: Mapping,
+    },
+    ReadWrite(Box<ReadWrite>),
+}
+
+/// `sal::allocator`: a store's files, its roots, and the resolution of a
+/// `ptr_address` to an object. Opened read-only (nothing is written anywhere) or
+/// read-write (one [`crate::AllocatorSession`] at a time allocates, counts
+/// references and commits; there are no background threads).
 pub struct Allocator {
     dir: PathBuf,
-    segs: Mapping,
-    roots: Mapping,
+    segs: MemRegion,
+    roots: MemRegion,
+    header: MemRegion,
     ptrs: ControlBlockAlloc,
     layout_stamp: u64,
     registered_types: Option<u128>,
-    // Held for the shared lock and for `config()`.
-    header: Mapping,
+    /// The address of the object a session is changing in place, which `resolve`
+    /// refuses meanwhile (see [`crate::AllocatorSession::modify`]); null otherwise.
+    writing: AtomicU32,
+    files: Files,
+}
+
+/// `storage_usage`, as far as this port works it out.
+#[derive(Clone, Copy, Debug)]
+pub struct StorageUsage {
+    /// Bytes of the segment file.
+    pub size_bytes: u64,
+    /// `max_database_size`, bounded by the address space reserved at open.
+    pub configured_bytes: u64,
+    /// Segments that exist and are free.
+    pub free_segments: u64,
+    /// Segments the file could still grow by, within the configured size and the disk.
+    pub growable_segments: u64,
+    /// Control blocks in use.
+    pub allocated_objects: u64,
+}
+
+fn round_to_page(n: usize) -> usize {
+    n.next_multiple_of(os_page_size())
+}
+
+/// `steady_clock` in milliseconds (`get_current_time_msec`): what the C++ stamps
+/// segments with. Only differences and order matter.
+pub(crate) fn now_usec() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_MONOTONIC_RAW;
+    #[cfg(not(target_os = "macos"))]
+    let clock = libc::CLOCK_MONOTONIC;
+    // SAFETY: clock_gettime with a valid timespec.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+}
+pub(crate) fn now_msec() -> u64 {
+    now_usec() / 1000
 }
 
 impl Allocator {
@@ -150,13 +277,596 @@ impl Allocator {
         let registered_types = read_types(&dir.join("types.bin"));
         Ok(Allocator {
             dir: dir.to_path_buf(),
-            segs,
-            roots,
+            segs: segs.region(),
+            roots: roots.region(),
+            header: header.region(),
             ptrs,
             layout_stamp: stamp,
             registered_types,
-            header,
+            writing: AtomicU32::new(u32::MAX),
+            files: Files::ReadOnly {
+                _segs: segs,
+                _roots: roots,
+                _header: header,
+            },
         })
+    }
+
+    /// Opens the store in `dir` for writing, creating it as `mode` says: the C++
+    /// `allocator::allocator` with `start_threads_now` false, followed by what
+    /// `start_background_threads` does to `types.bin`. Every file is opened
+    /// read-write under the exclusive lock the C++ writer takes.
+    ///
+    /// The caller decides what to make of the `shutdown` record (the engine does,
+    /// as in C++): this function does not read it, and does no recovery.
+    pub fn open_read_write(
+        dir: impl AsRef<Path>,
+        cfg: RuntimeConfig,
+        mode: OpenMode,
+        ops: Box<dyn ObjectTypeOps>,
+    ) -> Result<Allocator> {
+        let dir = dir.as_ref();
+        let exists = dir.join("roots").is_file();
+        match mode {
+            OpenMode::CreateNew if exists => {
+                return Err(Error::InvalidArgument(format!(
+                    "a store already exists at {}",
+                    dir.display()
+                )))
+            }
+            OpenMode::OpenExisting if !exists => {
+                return Err(Error::io(
+                    &dir.join("roots"),
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "database does not exist"),
+                ))
+            }
+            _ => {}
+        }
+        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        // check_store_format: before any file of the store is mapped
+        let header_path = dir.join("header");
+        let recreate_header = check_store_format_rw(dir, &header_path)?;
+        if let Ok(md) = std::fs::metadata(dir.join("roots")) {
+            if md.len() != 0 && (md.len() as usize) < ROOTS_BYTES {
+                return Err(Error::corrupt(format!(
+                    "the roots file is {} bytes, smaller than the root table ({ROOTS_BYTES})",
+                    md.len()
+                )));
+            }
+        }
+        let ptrs = ControlBlockAlloc::open_read_write(&dir.join("ptrs"))?;
+        let iref = ImplicitRefPool::open(&dir.join("iref"))?;
+        let segs = BlockAllocator::open(
+            &dir.join("segs"),
+            SEGMENT_SIZE as usize,
+            address_space_segments(dir, &cfg),
+        )?;
+        let header = MappingRw::open(&header_path, round_to_page(state::NATIVE_STATE_SIZE))?;
+        let roots = MappingRw::open(&dir.join("roots"), round_to_page(ROOTS_BYTES))?;
+        let session_ops = MappingRw::open(
+            &dir.join("session_ops.bin"),
+            round_to_page(SESSION_OPS_BYTES),
+        )?;
+        let h = header.region();
+        if recreate_header || header.created() {
+            fresh_allocator_state(h);
+        }
+        if roots.created() {
+            // root_object_array(): every record is store(null_tree_id, 0)
+            let null = TreeId {
+                root: NULL_PTR_ADDRESS,
+            }
+            .pack();
+            for i in 0..ROOT_COUNT as usize {
+                let at = i * size_of::<RootObjectRecord>();
+                roots.region().atomic_u64(at + 8).store(0, Relaxed);
+                roots
+                    .region()
+                    .atomic_u64(at + 16)
+                    .store(root_object_check(null, 0), Relaxed);
+                roots.region().atomic_u64(at).store(null, Relaxed);
+            }
+        }
+        reset_session_ops(session_ops.region());
+        // types.bin: a store written with a type this engine does not register is
+        // not opened (start_background_threads' check); else the union is stored.
+        let types_file = dir.join("types.bin");
+        let stored = read_types(&types_file);
+        let registered = ops.registered_types();
+        if let Some(stored) = stored {
+            let missing = stored & !registered;
+            if missing != 0 {
+                return Err(Error::Unsupported(format!(
+                    "the store was created with object types (bits {missing:#x}) that this \
+                     engine does not register"
+                )));
+            }
+        }
+        let merged = stored.unwrap_or(0) | registered;
+        let mut types = Vec::with_capacity(24);
+        types.extend_from_slice(&TYPES_FILE_MAGIC.to_le_bytes());
+        types.extend_from_slice(&(merged as u64).to_le_bytes());
+        types.extend_from_slice(&((merged >> 64) as u64).to_le_bytes());
+        std::fs::write(&types_file, &types).map_err(|e| Error::io(&types_file, e))?;
+
+        let mut this = Allocator {
+            dir: dir.to_path_buf(),
+            segs: segs.region(),
+            roots: roots.region(),
+            header: h,
+            ptrs,
+            layout_stamp: state::NATIVE_LAYOUT_STAMP,
+            registered_types: Some(merged),
+            writing: AtomicU32::new(u32::MAX),
+            files: Files::ReadWrite(Box::new(ReadWrite {
+                segs,
+                roots,
+                header,
+                _session_ops: session_ops,
+                iref,
+                cfg,
+                ops,
+                free: BTreeSet::new(),
+                session_active: false,
+                protected: false,
+                closed: false,
+            })),
+        };
+        this.store_config(&cfg);
+        this.reset_process_state();
+        this.process_recycled_segments();
+        this.repair_provider_state();
+        if let Files::ReadWrite(rw) = &this.files {
+            rw.segs.advise_random();
+        }
+        Ok(this)
+    }
+
+    fn rw(&self) -> &ReadWrite {
+        match &self.files {
+            Files::ReadWrite(rw) => rw,
+            Files::ReadOnly { .. } => panic!("the store is open read-only"),
+        }
+    }
+    fn rw_mut(&mut self) -> &mut ReadWrite {
+        match &mut self.files {
+            Files::ReadWrite(rw) => rw,
+            Files::ReadOnly { .. } => panic!("the store is open read-only"),
+        }
+    }
+    /// Whether the store was opened read-only.
+    pub fn read_only(&self) -> bool {
+        matches!(self.files, Files::ReadOnly { .. })
+    }
+
+    /// `_mapped_state->_config = cfg`, field by field (the padding is left zero),
+    /// and `configure_cache`.
+    fn store_config(&self, cfg: &RuntimeConfig) {
+        use crate::config::RuntimeConfig as C;
+        let h = self.header;
+        let at = state::OFFSET_CONFIG;
+        h.fill(at, size_of::<C>(), 0);
+        h.write::<u8>(at + offset_of!(C, read_only), cfg.read_only);
+        h.write::<u64>(
+            at + offset_of!(C, max_pinned_cache_size_mb),
+            cfg.max_pinned_cache_size_mb,
+        );
+        h.write::<u64>(
+            at + offset_of!(C, read_cache_window_sec),
+            cfg.read_cache_window_sec,
+        );
+        h.write::<u8>(at + offset_of!(C, enable_read_cache), cfg.enable_read_cache);
+        h.write::<u32>(at + offset_of!(C, sync_mode), cfg.sync_mode as u32);
+        h.write::<u8>(
+            at + offset_of!(C, write_protect_on_commit),
+            cfg.write_protect_on_commit,
+        );
+        h.write::<u8>(at + offset_of!(C, checksum_on_commit), cfg.checksum_on_commit);
+        h.write::<u8>(at + offset_of!(C, checksum_on_compact), cfg.checksum_on_compact);
+        h.write::<u8>(
+            at + offset_of!(C, update_checksum_on_upsert),
+            cfg.update_checksum_on_upsert,
+        );
+        h.write::<u8>(
+            at + offset_of!(C, validate_checksum_on_compact),
+            cfg.validate_checksum_on_compact,
+        );
+        h.write::<u8>(
+            at + offset_of!(C, update_checksum_on_compact),
+            cfg.update_checksum_on_compact,
+        );
+        h.write::<u8>(
+            at + offset_of!(C, update_checksum_on_modify),
+            cfg.update_checksum_on_modify,
+        );
+        h.write::<u8>(
+            at + offset_of!(C, compact_pinned_unused_threshold_mb),
+            cfg.compact_pinned_unused_threshold_mb,
+        );
+        h.write::<u8>(
+            at + offset_of!(C, compact_unpinned_unused_threshold_mb),
+            cfg.compact_unpinned_unused_threshold_mb,
+        );
+        h.write::<i64>(at + offset_of!(C, max_database_size), cfg.max_database_size);
+        h.write::<i64>(at + offset_of!(C, min_free_disk_space), cfg.min_free_disk_space);
+        h.write::<u64>(
+            state::cache_difficulty::TOTAL_CACHE_SIZE,
+            cfg.max_pinned_cache_size_mb.wrapping_mul(MB),
+        );
+        h.write::<u64>(
+            state::cache_difficulty::FREQUENCY_WINDOW_MS,
+            cfg.read_cache_window_sec.wrapping_mul(1000),
+        );
+    }
+
+    /// `session_data::reset_process_state` and
+    /// `read_lock_queue::reset_all_session_locks`: no session of an earlier owner
+    /// is alive.
+    fn reset_process_state(&self) {
+        use state::{read_lock_queue as rlq, session_data as sd};
+        let h = self.header;
+        h.atomic_u64(sd::FREE_SESSIONS).store(!0, Relaxed);
+        for i in 0..sd::SESSION_CAP {
+            let (push, read) = sd::positions(1 << 20);
+            let q = sd::RCACHE_QUEUE + i * sd::RCACHE_QUEUE_SIZE;
+            h.atomic_u64(q + read).store(0, Relaxed);
+            h.atomic_u64(q + push).store(0, Relaxed);
+            let (push, read) = sd::positions(1 << 17);
+            let q = sd::RELEASE_QUEUE + i * sd::RELEASE_QUEUE_SIZE;
+            h.atomic_u64(q + read).store(0, Relaxed);
+            h.atomic_u64(q + push).store(0, Relaxed);
+            h.write::<u32>(
+                sd::DIRTY_SEGMENTS + i * sd::DIRTY_SEGMENTS_SIZE + 4096 * 4,
+                0,
+            );
+            h.write::<u32>(sd::SESSION_SEG_SEQ + i * 4, 0);
+            h.write::<u64>(sd::TOTAL_BYTES_WRITTEN + i * 8, 0);
+        }
+        let end = h.atomic_u64(rlq::RECYCLED_PUSH_POS).load(Relaxed) as u32;
+        for i in 0..64 {
+            // unlock (low half all ones), then broadcast_end_ptr (high half)
+            h.atomic_u64(rlq::SESSION_LOCKS + i * rlq::SESSION_LOCK_STRIDE)
+                .store(((end as u64) << 32) | u32::MAX as u64, Relaxed);
+        }
+    }
+
+    fn meta_flags(&self, seg: u32) -> &AtomicU32 {
+        use state::segment_meta as m;
+        self.header
+            .atomic_u32(state::OFFSET_SEGMENT_DATA + seg as usize * m::SIZE + m::FLAGS)
+    }
+    fn meta_freed(&self, seg: u32) -> &AtomicU32 {
+        use state::segment_meta as m;
+        self.header
+            .atomic_u32(state::OFFSET_SEGMENT_DATA + seg as usize * m::SIZE + m::FREED_SPACE)
+    }
+    fn meta_vage(&self, seg: u32) -> &AtomicU64 {
+        use state::segment_meta as m;
+        self.header
+            .atomic_u64(state::OFFSET_SEGMENT_DATA + seg as usize * m::SIZE + m::VAGE)
+    }
+    /// `segment_meta::enter`: moves the segment to a state of its life cycle,
+    /// keeping `pinned`.
+    fn meta_enter(&self, seg: u32, new_state: u32) {
+        use state::segment_meta::PINNED;
+        let flags = self.meta_flags(seg);
+        let mut cur = flags.load(Relaxed);
+        while let Err(now) =
+            flags.compare_exchange_weak(cur, (cur & PINNED) | new_state, Release, Relaxed)
+        {
+            cur = now;
+        }
+    }
+    pub(crate) fn segment(&self, seg: u32) -> Segment {
+        Segment::new(self.segs, seg)
+    }
+    /// Number of segments in the `segs` file.
+    pub fn segment_count(&self) -> u64 {
+        self.segs.len() as u64 / SEGMENT_SIZE
+    }
+
+    /// `provider_process_recycled_segments`, at open: segments the compactor of an
+    /// earlier owner emptied and queued for the provider become free. No reader of
+    /// this process holds a lock (there is no session yet), so all of them may.
+    fn process_recycled_segments(&mut self) {
+        use state::read_lock_queue as rlq;
+        let h = self.header;
+        let push = h.atomic_u64(rlq::RECYCLED_PUSH_POS).load(Relaxed);
+        let mut read = h.atomic_u64(rlq::RECYCLED_READ_POS).load(Relaxed);
+        let count = self.segment_count();
+        while read < push && push - read <= rlq::RECYCLED_CAPACITY as u64 {
+            let seg = h.read::<u32>(rlq::RECYCLED_BUF + 4 * (read as usize % rlq::RECYCLED_CAPACITY));
+            read += 1;
+            if (seg as u64) < count {
+                self.segment(seg).set_alloc_pos(0);
+                self.meta_enter(seg, state::segment_meta::FREE);
+            }
+        }
+        h.atomic_u64(rlq::RECYCLED_READ_POS).store(read, Relaxed);
+    }
+
+    /// `repair_provider_state`: which segments are free. A segment is free when its
+    /// bit of the free map is set, or when its state word says free, queued or
+    /// nothing and its footer says nothing is allocated in it. Each gets an empty
+    /// footer and the state `free`; the ready queues and both maps are then
+    /// emptied (this port keeps the free set in process memory, and pins nothing),
+    /// which leaves exactly what the next `repair_provider_state`, here or in C++,
+    /// rebuilds the same set from.
+    fn repair_provider_state(&mut self) {
+        use state::provider as p;
+        use state::segment_meta as m;
+        let h = self.header;
+        let count = self.segment_count() as u32;
+        let mut free = BTreeSet::new();
+        for seg in 0..count {
+            let bit = h
+                .atomic_u64(p::FREE_SEGMENTS + (seg as usize / 64) * 8)
+                .load(Relaxed)
+                >> (seg % 64)
+                & 1
+                != 0;
+            let state = self.meta_flags(seg).load(Relaxed) & !m::PINNED;
+            let unclaimed = state == m::FREE || state == m::QUEUED || state == 0;
+            if bit || (unclaimed && self.segment(seg).alloc_pos() == 0) {
+                free.insert(seg);
+            }
+        }
+        for &seg in &free {
+            if self.segment(seg).alloc_pos() != 0 {
+                self.segment(seg).set_alloc_pos(0);
+            }
+            self.meta_enter(seg, m::FREE);
+        }
+        for q in [p::READY_PINNED, p::READY_UNPINNED] {
+            h.atomic_u64(q + p::POLY_CONSUMER).store(0, Relaxed);
+            h.atomic_u64(q + p::POLY_PRODUCER).store(0, Relaxed);
+            h.atomic_u64(q + p::POLY_BITMAP).store(0, Release);
+        }
+        h.fill(p::FREE_SEGMENTS, p::BITMAP_SIZE, 0);
+        h.fill(p::MLOCK_SEGMENTS, p::BITMAP_SIZE, 0);
+        for seg in 0..count {
+            self.meta_flags(seg).fetch_and(!m::PINNED, Relaxed);
+        }
+        self.rw_mut().free = free;
+    }
+
+    /// Where the store stands against its limits (`evaluate_limits`).
+    pub fn storage(&self) -> StorageUsage {
+        let rw = self.rw();
+        let size = rw.segs.file_size() as u64;
+        let address_space = rw.segs.max_blocks() as u64 * SEGMENT_SIZE;
+        let configured = (rw.cfg.max_database_size.max(0) as u64).min(address_space);
+        let mut room = configured.saturating_sub(size) / SEGMENT_SIZE;
+        if let Some(disk_free) = disk_free_bytes(&self.dir) {
+            // provider_publish_room: all but the part of the margin the reserve may use
+            let reserve = RESERVE_SEGMENTS * SEGMENT_SIZE;
+            let min_free = rw.cfg.min_free_disk_space.max(0) as u64;
+            let keep = min_free.saturating_sub(reserve);
+            room = room.min(disk_free.saturating_sub(keep) / SEGMENT_SIZE);
+        }
+        StorageUsage {
+            size_bytes: size,
+            configured_bytes: configured,
+            free_segments: rw.free.len() as u64,
+            growable_segments: room,
+            allocated_objects: self.ptrs.total_allocations(),
+        }
+    }
+
+    /// Makes a free segment exist: one more block of the file. False when the
+    /// limits or the filesystem do not allow it.
+    pub(crate) fn grow_one_segment(&mut self) -> Result<bool> {
+        if self.storage().growable_segments == 0 {
+            return Ok(false);
+        }
+        let n = self.segment_count() as u32;
+        if !self.rw_mut().segs.grow(n + 1)? {
+            return Ok(false);
+        }
+        self.segs = self.rw().segs.region();
+        // a block the file grew by: nothing in it, nobody's
+        self.segment(n).set_alloc_pos(0);
+        self.meta_enter(n, state::segment_meta::FREE);
+        self.meta_freed(n).store(0, Relaxed);
+        self.rw_mut().free.insert(n);
+        Ok(true)
+    }
+    pub(crate) fn free_segment_count(&self) -> u64 {
+        self.rw().free.len() as u64
+    }
+
+    /// `provider_prepare_segment` and `get_new_segment`: takes the free segment of
+    /// the lowest number and hands it out empty, sequenced, in the state `active`.
+    /// `None` when no segment is free (the session's admission makes them exist).
+    pub(crate) fn take_segment(&mut self) -> Result<Option<u32>> {
+        let Some(seg) = self.rw_mut().free.pop_first() else {
+            return Ok(None);
+        };
+        if self.rw().protected {
+            // disable_segment_write_protection
+            self.rw()
+                .segs
+                .protect(seg as usize * SEGMENT_SIZE as usize, SEGMENT_SIZE as usize, true)?;
+        }
+        let now = now_msec();
+        let s = self.segment(seg);
+        s.reset_for_reuse(now);
+        s.age_reset(now);
+        s.set_provider_sequence(
+            self.header
+                .atomic_u32(state::provider::NEXT_ALLOC_SEQ)
+                .fetch_add(1, Relaxed),
+        );
+        // allocated_by_session
+        self.meta_enter(seg, state::segment_meta::ACTIVE);
+        self.meta_freed(seg).store(0, Relaxed);
+        Ok(Some(seg))
+    }
+
+    /// `record_freed_space`: `size` bytes of segment `seg` no longer hold a live
+    /// object (what the compactor chooses segments by).
+    pub(crate) fn add_freed_space(&self, seg: u32, size: u32) {
+        self.meta_freed(seg).fetch_add(size, Relaxed);
+    }
+    /// `segment_data::prepare_for_compaction`: the segment is wholly read-only and
+    /// the compactor's to take.
+    pub(crate) fn prepare_for_compaction(&self, seg: u32, vage: u64) {
+        self.meta_vage(seg).store(vage, Relaxed);
+        self.meta_enter(seg, state::segment_meta::READ_ONLY);
+    }
+    /// Bytes of segment `seg` counted as freed.
+    pub fn segment_freed_space(&self, seg: u32) -> u32 {
+        self.meta_freed(seg).load(Relaxed)
+    }
+    /// The state word of segment `seg` (`segment_meta::flags`).
+    pub fn segment_flags(&self, seg: u32) -> u32 {
+        self.meta_flags(seg).load(Relaxed)
+    }
+
+    pub(crate) fn rw_parts(&mut self) -> RwParts<'_> {
+        let Files::ReadWrite(rw) = &mut self.files else {
+            panic!("the store is open read-only");
+        };
+        RwParts {
+            segs: &rw.segs,
+            protected: &mut rw.protected,
+        }
+    }
+    pub(crate) fn ops_and_iref(&self) -> (&dyn ObjectTypeOps, &ImplicitRefPool) {
+        let rw = self.rw();
+        (rw.ops.as_ref(), &rw.iref)
+    }
+    pub(crate) fn config_rw(&self) -> RuntimeConfig {
+        self.rw().cfg
+    }
+    pub(crate) fn iref(&self) -> &ImplicitRefPool {
+        &self.rw().iref
+    }
+    pub(crate) fn ptrs_mut(&mut self) -> &mut ControlBlockAlloc {
+        &mut self.ptrs
+    }
+    pub(crate) fn segs_region(&self) -> MemRegion {
+        self.segs
+    }
+    pub(crate) fn roots_region(&self) -> MemRegion {
+        self.roots
+    }
+    pub(crate) fn set_writing(&self, address: PtrAddress) {
+        self.writing.store(address.0, Relaxed);
+    }
+
+    /// `alloc_session_num` for the one session this port has at a time.
+    pub(crate) fn begin_session(&mut self) -> Result<u32> {
+        if self.rw().session_active || self.rw().closed {
+            return Err(Error::InvalidArgument(
+                "this port of the allocator has one session at a time, and none after close".into(),
+            ));
+        }
+        let free = self.header.atomic_u64(state::session_data::FREE_SESSIONS);
+        let mut bits = free.load(Relaxed);
+        let num = loop {
+            if bits == 0 {
+                return Err(Error::InvalidArgument(
+                    "all 64 allocator sessions are in use".into(),
+                ));
+            }
+            let n = bits.trailing_zeros();
+            match free.compare_exchange_weak(bits, bits & !(1u64 << n), Relaxed, Relaxed) {
+                Ok(_) => break n,
+                Err(now) => bits = now,
+            }
+        };
+        self.rw_mut().session_active = true;
+        Ok(num)
+    }
+    /// `release_session_num`.
+    pub(crate) fn end_session(&mut self, num: u32) {
+        self.header
+            .atomic_u64(state::session_data::FREE_SESSIONS)
+            .fetch_or(1u64 << num, Relaxed);
+        self.rw_mut().session_active = false;
+    }
+    /// `session_data::next_session_segment_seq`.
+    pub(crate) fn next_session_segment_seq(&self, session: u32) -> u32 {
+        let at = state::session_data::SESSION_SEG_SEQ + session as usize * 4;
+        let next = self.header.read::<u32>(at).wrapping_add(1);
+        self.header.write::<u32>(at, next);
+        next
+    }
+    /// `session_data::add_bytes_written`.
+    pub(crate) fn add_bytes_written(&self, session: u32, bytes: u64) {
+        let at = state::session_data::TOTAL_BYTES_WRITTEN + session as usize * 8;
+        let total = self.header.read::<u64>(at).wrapping_add(bytes);
+        self.header.write::<u64>(at, total);
+    }
+    /// The read-lock word of a session (`read_lock_queue::get_session_lock`).
+    pub(crate) fn session_rlock(&self, session: u32) -> &AtomicU64 {
+        use state::read_lock_queue as rlq;
+        self.header
+            .atomic_u64(rlq::SESSION_LOCKS + session as usize * rlq::SESSION_LOCK_STRIDE)
+    }
+
+    /// `allocator::sync(st)`: the commit's flush of what is not per session. The
+    /// segment file's `fsync` for `fsync` and above, and the roots file.
+    pub(crate) fn sync_roots_and_data(&self, st: SyncType) -> Result<()> {
+        if st < SyncType::MsyncSync {
+            return Ok(());
+        }
+        let rw = self.rw();
+        if st >= SyncType::Fsync {
+            rw.segs.fsync(false)?;
+        }
+        rw.roots.sync(st == SyncType::Full)
+    }
+
+    /// Closes the store as `allocator::~allocator` does with its threads stopped:
+    /// trailing free segments are cut from the segment file, and the control
+    /// state is flushed when the sync mode asks for it (`sync_control_state`).
+    /// No session may be alive. The engine writes the clean `shutdown` record
+    /// after this returns.
+    pub fn close(mut self) -> Result<()> {
+        self.close_impl()
+    }
+    /// [`Allocator::close`] for an owner that keeps the value (to drop it after
+    /// writing its own closing record). Reads of the store remain possible; no
+    /// further session may be started.
+    pub fn close_in_place(&mut self) -> Result<()> {
+        self.close_impl()
+    }
+    fn close_impl(&mut self) -> Result<()> {
+        if self.read_only() || self.rw().closed {
+            return Ok(());
+        }
+        if self.rw().session_active {
+            return Err(Error::InvalidArgument(
+                "a session outlived its allocator's close".into(),
+            ));
+        }
+        // truncate_free_tail_stopped
+        let mut keep = self.segment_count() as u32;
+        while keep > 0 && self.rw().free.contains(&(keep - 1)) {
+            keep -= 1;
+        }
+        if (keep as u64) < self.segment_count() {
+            let count = self.segment_count() as u32;
+            self.rw_mut().free.retain(|&s| s < keep);
+            let _ = count;
+            self.rw_mut().segs.truncate(keep)?;
+            self.segs = self.rw().segs.region();
+        }
+        // sync_control_state
+        let st = SyncType::from_raw(self.rw().cfg.sync_mode).unwrap_or(SyncType::None);
+        if st >= SyncType::Fsync {
+            let full = st == SyncType::Full;
+            self.ptrs.sync(full)?;
+            let rw = self.rw();
+            rw.iref.sync(full)?;
+            rw.header.sync(full)?;
+            rw.segs.sync(full)?;
+            rw.roots.sync(full)?;
+        }
+        self.rw_mut().closed = true;
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -174,43 +884,34 @@ impl Allocator {
     /// `allocator_state::_config` as the last writer left it.
     pub fn config(&self) -> crate::config::RuntimeConfig {
         use crate::config::RuntimeConfig as C;
-        let b = self.header.bytes();
+        let h = self.header;
         let at = state::OFFSET_CONFIG;
-        let u8_at = |o: usize| b.get(at + o).copied().unwrap_or(0);
+        if h.len() < at + size_of::<C>() {
+            return C::default();
+        }
         C {
-            read_only: u8_at(offset_of!(C, read_only)),
-            max_pinned_cache_size_mb: pod::u64_at(b, at + offset_of!(C, max_pinned_cache_size_mb))
-                .unwrap_or(0),
-            read_cache_window_sec: pod::u64_at(b, at + offset_of!(C, read_cache_window_sec))
-                .unwrap_or(0),
-            enable_read_cache: u8_at(offset_of!(C, enable_read_cache)),
-            sync_mode: pod::u32_at(b, at + offset_of!(C, sync_mode)).unwrap_or(0) as i32,
-            write_protect_on_commit: u8_at(offset_of!(C, write_protect_on_commit)),
-            checksum_on_commit: u8_at(offset_of!(C, checksum_on_commit)),
-            checksum_on_compact: u8_at(offset_of!(C, checksum_on_compact)),
-            update_checksum_on_upsert: u8_at(offset_of!(C, update_checksum_on_upsert)),
-            validate_checksum_on_compact: u8_at(offset_of!(C, validate_checksum_on_compact)),
-            update_checksum_on_compact: u8_at(offset_of!(C, update_checksum_on_compact)),
-            update_checksum_on_modify: u8_at(offset_of!(C, update_checksum_on_modify)),
-            compact_pinned_unused_threshold_mb: u8_at(offset_of!(
-                C,
-                compact_pinned_unused_threshold_mb
-            )),
-            compact_unpinned_unused_threshold_mb: u8_at(offset_of!(
-                C,
-                compact_unpinned_unused_threshold_mb
-            )),
-            max_database_size: pod::read::<i64>(b, at + offset_of!(C, max_database_size))
-                .unwrap_or(0),
-            min_free_disk_space: pod::read::<i64>(b, at + offset_of!(C, min_free_disk_space))
-                .unwrap_or(0),
+            read_only: h.read::<u8>(at + offset_of!(C, read_only)),
+            max_pinned_cache_size_mb: h.read::<u64>(at + offset_of!(C, max_pinned_cache_size_mb)),
+            read_cache_window_sec: h.read::<u64>(at + offset_of!(C, read_cache_window_sec)),
+            enable_read_cache: h.read::<u8>(at + offset_of!(C, enable_read_cache)),
+            sync_mode: h.read::<u32>(at + offset_of!(C, sync_mode)) as i32,
+            write_protect_on_commit: h.read::<u8>(at + offset_of!(C, write_protect_on_commit)),
+            checksum_on_commit: h.read::<u8>(at + offset_of!(C, checksum_on_commit)),
+            checksum_on_compact: h.read::<u8>(at + offset_of!(C, checksum_on_compact)),
+            update_checksum_on_upsert: h.read::<u8>(at + offset_of!(C, update_checksum_on_upsert)),
+            validate_checksum_on_compact: h
+                .read::<u8>(at + offset_of!(C, validate_checksum_on_compact)),
+            update_checksum_on_compact: h.read::<u8>(at + offset_of!(C, update_checksum_on_compact)),
+            update_checksum_on_modify: h.read::<u8>(at + offset_of!(C, update_checksum_on_modify)),
+            compact_pinned_unused_threshold_mb: h
+                .read::<u8>(at + offset_of!(C, compact_pinned_unused_threshold_mb)),
+            compact_unpinned_unused_threshold_mb: h
+                .read::<u8>(at + offset_of!(C, compact_unpinned_unused_threshold_mb)),
+            max_database_size: h.read::<i64>(at + offset_of!(C, max_database_size)),
+            min_free_disk_space: h.read::<i64>(at + offset_of!(C, min_free_disk_space)),
         }
     }
 
-    /// Number of segments in the `segs` file.
-    pub fn segment_count(&self) -> u64 {
-        self.segs.len() as u64 / SEGMENT_SIZE
-    }
     /// The control blocks.
     pub fn control_blocks(&self) -> &ControlBlockAlloc {
         &self.ptrs
@@ -223,14 +924,18 @@ impl Allocator {
                 "root index {index} out of range"
             )));
         }
-        pod::read::<RootObjectRecord>(
-            self.roots.bytes(),
-            index as usize * size_of::<RootObjectRecord>(),
-        )
-        .ok_or_else(|| Error::corrupt("roots file shorter than the root table"))
+        let at = index as usize * size_of::<RootObjectRecord>();
+        if at + size_of::<RootObjectRecord>() > self.roots.len() {
+            return Err(Error::corrupt("roots file shorter than the root table"));
+        }
+        Ok(RootObjectRecord {
+            tree: self.roots.atomic_u64(at).load(Acquire),
+            version: self.roots.atomic_u64(at + 8).load(Relaxed),
+            check: self.roots.atomic_u64(at + 16).load(Relaxed),
+        })
     }
-    /// `allocator_session::get_root`: the address of root `index`'s tree, null for
-    /// an empty root.
+    /// `allocator_session::get_root`, without the reference a session takes: the
+    /// address of root `index`'s tree, null for an empty root.
     pub fn get_root(&self, index: u32) -> Result<PtrAddress> {
         Ok(TreeId::unpack(self.root_record(index)?.tree).root)
     }
@@ -256,6 +961,14 @@ impl Allocator {
     /// segment; and
     /// the header carries `address` (every object records the address it was
     /// allocated for). Not checked: the object's checksum.
+    ///
+    /// # Who may hold the bytes
+    ///
+    /// The slice is borrowed from the allocator. In a store open read-only nothing
+    /// writes. In a store open read-write the only writer is the session, which
+    /// holds the allocator mutably: its reads borrow it shared and end before its
+    /// next write, and the one object a write changes in place is refused here
+    /// while it is being changed.
     #[inline(always)]
     pub fn resolve(&self, address: PtrAddress) -> Result<Object<'_>> {
         let Some(cb) = self.ptrs.get(address) else {
@@ -264,19 +977,26 @@ impl Allocator {
         if cb.ref_count() == 0 {
             return Err(self.bad_address(address, "names a freed object (reference count 0)"));
         }
-        let offset = cb.loc().absolute_address();
-        let segs = self.segs.bytes();
-        let Some(tail) = usize::try_from(offset).ok().and_then(|o| segs.get(o..)) else {
+        if address.0 == self.writing.load(Relaxed) {
+            return Err(self.bad_address(address, "is being modified"));
+        }
+        self.object_at(address, cb.loc().absolute_address())
+    }
+
+    /// The object at byte `offset` of the segment file, which must carry `address`.
+    #[inline(always)]
+    pub(crate) fn object_at(&self, address: PtrAddress, offset: u64) -> Result<Object<'_>> {
+        let len = self.segs.len() as u64;
+        if offset >= len || len - offset < AllocHeader::SIZE as u64 {
             return Err(self.bad_address(address, "is located beyond the segment file"));
-        };
-        let Some(header) = AllocHeader::read(tail) else {
-            return Err(self.bad_address(address, "is located beyond the segment file"));
-        };
+        }
+        let offset = offset as usize;
+        let header = self.segs.read::<AllocHeader>(offset);
         let size = header.size() as u64;
         if size < AllocHeader::SIZE as u64
             || size % crate::config::CACHELINE_SIZE as u64 != 0
-            || offset % SEGMENT_SIZE + size > SEGMENT_END_POS
-            || size as usize > tail.len()
+            || offset as u64 % SEGMENT_SIZE + size > SEGMENT_END_POS
+            || size > len - offset as u64
         {
             return Err(self.bad_address(address, "has a size that does not fit its segment"));
         }
@@ -284,7 +1004,12 @@ impl Allocator {
             return Err(self.bad_address(address, "is located at another object"));
         }
         Ok(Object {
-            bytes: &tail[..size as usize],
+            // SAFETY: the range lies inside the mapped segment file (just checked).
+            // No `&mut` to it exists: object bytes are only written by a session's
+            // allocation (bytes no control block points at yet) and modification
+            // (refused above through `writing`), both of which hold the allocator
+            // mutably and so cannot overlap a borrow of this slice from outside.
+            bytes: unsafe { self.segs.slice(offset, size as usize) },
             header_type: header.header_type(),
         })
     }
@@ -294,6 +1019,185 @@ impl Allocator {
     fn bad_address(&self, address: PtrAddress, why: &str) -> Error {
         Error::corrupt(format!("address {} {why}", address.0))
     }
+}
+
+impl Drop for Allocator {
+    fn drop(&mut self) {
+        // A store dropped without `close` is closed the same way, unless the thread
+        // is unwinding: a panic in the middle of a write must not look like a clean
+        // close. (The engine writes the clean record; see its `Drop`.)
+        if !std::thread::panicking() {
+            let _ = self.close_impl();
+        }
+    }
+}
+
+/// What a session needs of the allocator's segment file while it holds it.
+pub(crate) struct RwParts<'a> {
+    pub(crate) segs: &'a BlockAllocator,
+    pub(crate) protected: &'a mut bool,
+}
+
+pub(crate) fn destroy_context<'a>(
+    pending: &'a mut Vec<PtrAddress>,
+    iref: &'a ImplicitRefPool,
+) -> DestroyContext<'a> {
+    DestroyContext { pending, iref }
+}
+
+/// `allocator::reserve_segments`: segments kept out of ordinary writes once the
+/// store cannot grow, `COMPACTOR_RESERVE_SEGMENTS` of them for the compactor alone
+/// and the rest for removes.
+pub const RESERVE_SEGMENTS: u64 = COMPACTOR_RESERVE_SEGMENTS + REMOVE_RESERVE_SEGMENTS;
+pub const COMPACTOR_RESERVE_SEGMENTS: u64 = 2;
+pub const REMOVE_RESERVE_SEGMENTS: u64 = 2;
+/// `allocator::metadata_slots_per_write`.
+pub const METADATA_SLOTS_PER_WRITE: u64 = 8192;
+
+/// `sizeof(mapped_memory::session_operation_stats)`: a header and 64 slots of 25
+/// counters, each aligned to the cache line.
+const SESSION_OPS_BYTES: usize = state::LINE + 64 * 256;
+const SESSION_OPS_MAGIC: u64 = 0x7073_6974_7269_6f70; // "psitriop"
+/// `session_operation_count`.
+const SESSION_OPERATION_COUNT: u32 = 25;
+
+/// `session_operation_stats::reset()`.
+fn reset_session_ops(r: MemRegion) {
+    r.fill(0, SESSION_OPS_BYTES.min(r.len()), 0);
+    r.write::<u64>(0, SESSION_OPS_MAGIC);
+    r.write::<u32>(8, 1); // schema_version
+    r.write::<u32>(12, 64); // session_cap
+    r.write::<u32>(16, SESSION_OPERATION_COUNT);
+}
+
+/// `new (file) allocator_state()` and the stamp: what a header file holds before
+/// its first opener configures it. Everything is zero except what is set here
+/// (checked against the C++ constructor by `psitri_interop_gen --fresh-header`,
+/// see `tests/`). The stamp's magic is stored last, as in C++.
+fn fresh_allocator_state(h: MemRegion) {
+    use state::{cache_difficulty as cd, read_lock_queue as rlq, session_data as sd};
+    h.atomic_u64(state::OFFSET_MAGIC).store(0, Relaxed);
+    h.fill(0, state::NATIVE_STATE_SIZE, 0);
+    // runtime_config(): replaced by the opener's configuration right after
+    // cache_difficulty_state(): 32 segments of cache, now, the default window
+    h.write::<u64>(cd::TOTAL_CACHE_SIZE, 32 * SEGMENT_SIZE);
+    h.write::<u64>(
+        cd::LAST_UPDATE,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as u64),
+    );
+    h.write::<u64>(cd::FREQUENCY_WINDOW_MS, 60_000);
+    h.write::<u64>(cd::CACHE_DIFFICULTY, cd::INITIAL_DIFFICULTY);
+    // session_rlock: not locked
+    for i in 0..64 {
+        h.atomic_u64(rlq::SESSION_LOCKS + i * rlq::SESSION_LOCK_STRIDE)
+            .store(u32::MAX as u64, Relaxed);
+    }
+    // session_data: every session number free
+    h.atomic_u64(sd::FREE_SESSIONS).store(!0, Relaxed);
+    h.atomic_u64(state::OFFSET_LAYOUT)
+        .store(state::NATIVE_LAYOUT_STAMP, Relaxed);
+    h.atomic_u64(state::OFFSET_MAGIC)
+        .store(state::HEADER_MAGIC, Release);
+}
+
+/// The bytes of a new `header` file that are not zero, as `(offset, bytes)` runs:
+/// for the test that compares them with the C++ constructor's.
+#[doc(hidden)]
+pub fn fresh_header_image() -> Vec<u8> {
+    let mut image = vec![0u8; state::NATIVE_STATE_SIZE];
+    // SAFETY: the vector outlives the region, which is used only in this function.
+    let region = unsafe { MemRegion::new(image.as_mut_ptr(), image.len()) };
+    fresh_allocator_state(region);
+    image
+}
+
+/// `address_space_for`: how many segments of address space to reserve for the
+/// segment file. No limit configured: what the filesystem could ever hold. A
+/// limit: four times it, at least 64 GiB. Never less than the file already is.
+fn address_space_segments(dir: &Path, cfg: &RuntimeConfig) -> u32 {
+    let most = MAX_DATABASE_SIZE;
+    let mut want = most;
+    if cfg.max_database_size > 0 && (cfg.max_database_size as u64) < most {
+        let limit = cfg.max_database_size as u64;
+        want = most.min((if limit > most / 4 { most } else { limit * 4 }).max(64 * GB));
+    } else if let Some(capacity) = disk_capacity_bytes(dir) {
+        if capacity != 0 {
+            want = capacity.min(most);
+        }
+    }
+    if let Ok(md) = std::fs::metadata(dir.join("segs")) {
+        want = want.max(md.len().min(most));
+    }
+    ((want / SEGMENT_SIZE).max(8)) as u32
+}
+
+fn statvfs(dir: &Path) -> Option<libc::statvfs> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a zeroed statvfs is a valid out-parameter; `path` is NUL-terminated.
+    let mut vfs: libc::statvfs = unsafe { core::mem::zeroed() };
+    // SAFETY: as above.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut vfs) } != 0 {
+        return None;
+    }
+    Some(vfs)
+}
+// (the fields of `statvfs` are of different integer types on different systems)
+#[allow(clippy::unnecessary_cast)]
+fn disk_free_bytes(dir: &Path) -> Option<u64> {
+    statvfs(dir).map(|v| v.f_bavail as u64 * v.f_frsize as u64)
+}
+#[allow(clippy::unnecessary_cast)]
+fn disk_capacity_bytes(dir: &Path) -> Option<u64> {
+    statvfs(dir).map(|v| v.f_blocks as u64 * v.f_frsize as u64)
+}
+
+/// C++ `check_store_format`, for a writer: `Ok(true)` when the header is to be
+/// built anew (absent, empty, or never stamped: its creation was interrupted),
+/// `Ok(false)` when it carries this target's stamp.
+fn check_store_format_rw(dir: &Path, header_path: &Path) -> Result<bool> {
+    let Ok(md) = std::fs::metadata(header_path) else {
+        return Ok(true);
+    };
+    if md.len() == 0 {
+        return Ok(true);
+    }
+    use std::io::Read;
+    let mut head = [0u8; 256];
+    let mut got = 0;
+    let mut file = std::fs::File::open(header_path).map_err(|e| Error::io(header_path, e))?;
+    while got < head.len() {
+        match file.read(&mut head[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) => return Err(Error::io(header_path, e)),
+        }
+    }
+    let incompatible = |magic, layout| Error::IncompatibleStore {
+        path: dir.to_path_buf(),
+        found_magic: magic,
+        found_layout: layout,
+    };
+    if got < 16 {
+        return Err(incompatible(!0, 0));
+    }
+    let magic = pod::u64_at(&head, 0).unwrap_or(0);
+    let layout = pod::u64_at(&head, 8).unwrap_or(0);
+    if magic == state::HEADER_MAGIC
+        && layout == state::NATIVE_LAYOUT_STAMP
+        && md.len() as usize >= state::NATIVE_STATE_SIZE
+    {
+        return Ok(false);
+    }
+    if magic == 0 && layout == state::NATIVE_LAYOUT_STAMP {
+        return Ok(true); // this layout was being created when its owner died
+    }
+    if magic == 0 && layout == 0 && head[16..got].iter().all(|&b| b == 0) {
+        return Ok(true); // never stamped
+    }
+    Err(incompatible(magic, layout))
 }
 
 /// C++ `check_store_format`, for a reader: the stamp must be a known one and the

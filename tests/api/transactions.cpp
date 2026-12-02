@@ -887,3 +887,105 @@ TEMPLATE_TEST_CASE("Bench: a small discarded transaction, kept aside versus in t
                us(t0, t1), us(t1, t2), sink);
    SUCCEED();
 }
+
+namespace
+{
+   // An engine whose transaction refuses a range remove on request, as an
+   // engine's own does with psitri::storage_full when the store has no room.
+   // Everything else is the engine `E`.
+   template <psitri::engine E>
+   struct refusing_engine
+   {
+      using config       = typename E::config;
+      using read_session = typename E::read_session;
+      using cursor       = typename E::cursor;
+      struct transaction : E::transaction
+      {
+         transaction(typename E::transaction&& inner) : E::transaction(std::move(inner)) {}
+         static inline bool refuse = false;
+         std::uint64_t      remove_range_counted(std::string_view lower, std::string_view upper)
+         {
+            if (refuse)
+               throw std::runtime_error("the range remove was refused");
+            return E::transaction::remove_range_counted(lower, upper);
+         }
+      };
+      struct write_session
+      {
+         std::shared_ptr<typename E::write_session> inner;
+         transaction start_transaction(std::uint32_t root)
+         {
+            return transaction(inner->start_transaction(root));
+         }
+         auto get_root(std::uint32_t root) { return inner->get_root(root); }
+      };
+      struct database
+      {
+         std::shared_ptr<typename E::database> inner;
+         static std::shared_ptr<database> open(const std::filesystem::path& path,
+                                               psitri::open_mode mode, const config& cfg)
+         {
+            return std::make_shared<database>(database{E::database::open(path, mode, cfg)});
+         }
+         std::shared_ptr<write_session> start_write_session()
+         {
+            return std::make_shared<write_session>(write_session{inner->start_write_session()});
+         }
+         std::shared_ptr<read_session> start_read_session() { return inner->start_read_session(); }
+      };
+   };
+}  // namespace
+
+// A range remove with both bounds first writes the changes made so far to the
+// engine's transaction. If the engine then refuses the removal, those changes
+// are in the engine's transaction all the same, and every read must find them:
+// a point read as well as a cursor.
+TEMPLATE_TEST_CASE("Transactions: after a refused range remove, point reads and cursors agree",
+                   "[api][transactions]",
+                   psitri::small_engine,
+                   psitri::big_engine)
+{
+   using E  = TestType;
+   using R  = refusing_engine<E>;
+   static_assert(psitri::engine<R>);
+   temporary_directory temp;
+   auto db = R::database::open(temp.path / "db", psitri::open_mode::create_only, config<E>());
+   auto writer = db->start_write_session();
+   {
+      psitri::delta_transaction<R> setup(*writer, 2);
+      setup.upsert("base", "committed");
+      setup.upsert("gone", "committed");
+      setup.commit();
+   }
+   model expected{{"base", "committed"}, {"mine", "pending"}, {"other", "pending"}};
+   for (bool read_first : {false, true})
+   {
+      psitri::delta_transaction<R> tx(*writer, 2);
+      tx.upsert("mine", "pending");
+      tx.upsert("other", "pending");
+      tx.remove("gone");
+      if (read_first)
+      {
+         // A point read that goes past the changes: the reader on the root is made.
+         REQUIRE(tx.template get<std::string>("base") == "committed");
+         REQUIRE(!tx.template get<std::string>("absent"));
+      }
+      R::transaction::refuse = true;
+      REQUIRE_THROWS(tx.remove_range_counted("x", "z"));
+      R::transaction::refuse = false;
+
+      require_same_scan(tx.snapshot_cursor(), expected);
+      for (const auto& [key, value] : expected)
+      {
+         INFO(key);
+         REQUIRE(tx.template get<std::string>(key) == value);
+      }
+      REQUIRE(!tx.template get<std::string>("gone"));
+      // And it carries on: a range remove that is not refused, then more reads.
+      REQUIRE(tx.remove_range_counted("o", "p") == 1);
+      REQUIRE(!tx.template get<std::string>("other"));
+      REQUIRE(tx.template get<std::string>("mine") == "pending");
+      tx.abort();
+   }
+   require_same_scan(writer->get_root(2).snapshot_cursor(), model{{"base", "committed"}, {"gone", "committed"}});
+}

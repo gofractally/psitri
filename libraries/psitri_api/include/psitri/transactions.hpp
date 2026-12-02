@@ -746,9 +746,12 @@ namespace psitri
          this->apply_to(_inner);
          _store->drop_contents();
          _written = true;
-         const auto removed = _inner.remove_range_counted(lower, upper);
-         _reader.reset();  // what the changes sit on has moved
-         return removed;
+         // What the changes sit on has moved, whether or not the removal below
+         // is refused (the engine's transaction throws storage_full when the
+         // store has no room): the changes made so far are in the engine's
+         // transaction now, and a point read must look there.
+         _reader.reset();
+         return _inner.remove_range_counted(lower, upper);
       }
       /// The name the engines' transactions use.
       std::uint64_t remove_range_counted(std::string_view lower, std::string_view upper)

@@ -77,24 +77,35 @@ pub struct RecoveryStats {
     pub segments_free: u64,
     /// Roots taken from a sync header (power loss).
     pub roots_from_sync_headers: u64,
+    /// Copies of objects the rebuild from the segments did not take because
+    /// they were not whole (a checksum that does not match, or a header with
+    /// nothing behind it), where another copy of the same sequence was there to
+    /// take: what a process leaves that dies while it copies a live object, if
+    /// it advanced the allocation position first.
+    pub passed_over: u64,
 }
 
 /// `recovery_location_index`: which copy of an address the segment scan keeps.
 struct LocationIndex {
     seen: Vec<u64>,
+    /// the copy held was asked about and is whole
+    whole: Vec<u64>,
     sequence: Vec<u64>,
     location: Vec<u64>,
     newest_sequence: u64,
     any_sequence: bool,
+    passed_over: u64,
 }
 impl LocationIndex {
     fn new() -> Self {
         LocationIndex {
             seen: Vec::new(),
+            whole: Vec::new(),
             sequence: Vec::new(),
             location: Vec::new(),
             newest_sequence: 0,
             any_sequence: false,
+            passed_over: 0,
         }
     }
     fn sequence_newer(candidate: u64, current: u64) -> bool {
@@ -103,10 +114,31 @@ impl LocationIndex {
         candidate != current && (candidate as u32).wrapping_sub(current as u32) as i32 > 0
     }
     /// Whether the copy at `new_loc` (cachelines) with `sequence` is the one to
-    /// keep for `addr`: the newest sequence wins; among copies of one sequence,
-    /// the first segment scanned (segments are scanned newest first), and within
-    /// a segment the later one.
-    fn should_store(&mut self, addr: PtrAddress, sequence: u64, new_loc: Location) -> bool {
+    /// keep for `addr`. Segments are offered newest first, and the objects of a
+    /// segment in the order they were written.
+    ///
+    /// A newer sequence wins: the address was freed and allocated again. Copies
+    /// of ONE sequence are the same object at different times (a writer's
+    /// copy-on-write, the compactor's move), and the one written last wins: the
+    /// one in the newer segment, or further on in the same segment.
+    ///
+    /// Except when it is not whole. A copy's header is written before its
+    /// content, and a process that died in between left, where the allocation
+    /// position had already been advanced over it (the C++ compactor and
+    /// `copy_on_write` did that, and this port's compactor), a header with the
+    /// object's address and sequence in front of bytes that are not the
+    /// object. So where two copies of one sequence compete, the later one is
+    /// taken only if `whole(location)` accepts it, and the earlier one is taken
+    /// instead when it does not. A copy with no rival is not asked about: there
+    /// is nothing to fall back to, and the walk's verification says what it has
+    /// to say about it.
+    fn should_store(
+        &mut self,
+        addr: PtrAddress,
+        sequence: u64,
+        new_loc: Location,
+        whole: &mut dyn FnMut(Location) -> bool,
+    ) -> bool {
         if !self.any_sequence || Self::sequence_newer(sequence, self.newest_sequence) {
             self.any_sequence = true;
             self.newest_sequence = sequence;
@@ -117,6 +149,7 @@ impl LocationIndex {
             self.sequence.resize(n, 0);
             self.location.resize(n, 0);
             self.seen.resize(n / 64, 0);
+            self.whole.resize(n / 64, 0);
         }
         let (word, mask) = (index / 64, 1u64 << (index % 64));
         if self.seen[word] & mask == 0 {
@@ -129,18 +162,42 @@ impl LocationIndex {
         if Self::sequence_newer(sequence, current) {
             self.sequence[index] = sequence;
             self.location[index] = new_loc.cacheline();
+            self.whole[word] &= !mask; // (what was known was about another copy)
             return true;
         }
         if sequence != current {
             return false;
         }
         let current_loc = Location::from_cacheline(self.location[index]);
-        if new_loc.segment() != current_loc.segment()
-            || new_loc.segment_offset() <= current_loc.segment_offset()
-        {
+        if new_loc.segment() == current_loc.segment() {
+            // Written after the one held, in the same segment: it replaces it
+            // if it is whole.
+            if new_loc.segment_offset() <= current_loc.segment_offset() {
+                return false;
+            }
+            if !whole(new_loc) {
+                self.passed_over += 1;
+                return false;
+            }
+            self.location[index] = new_loc.cacheline();
+            self.whole[word] |= mask;
+            return true;
+        }
+        // An older segment's copy: the one held was written after it, and stays
+        // unless it is not whole and this one is.
+        if self.whole[word] & mask != 0 {
+            return false;
+        }
+        if whole(current_loc) {
+            self.whole[word] |= mask;
+            return false;
+        }
+        if !whole(new_loc) {
             return false;
         }
         self.location[index] = new_loc.cacheline();
+        self.whole[word] |= mask;
+        self.passed_over += 1;
         true
     }
     fn next_sequence(&self) -> u32 {
@@ -304,8 +361,10 @@ impl Allocator {
             if header.header_type() != HeaderType::SYNC_HEAD {
                 let addr = header.address();
                 let loc = Location::from_absolute_address((base + pos) as u64);
+                // (asked only of one of two copies of a sequence: see `should_store`)
+                let mut whole = |at: Location| self.recovery_copy_is_whole(addr, at);
                 if self.control_blocks().recovery_get_or_alloc(addr)?
-                    && index.should_store(addr, header.sequence(), loc)
+                    && index.should_store(addr, header.sequence(), loc, &mut whole)
                 {
                     if let Some(cb) = self.control_blocks().control_block(addr) {
                         cb.store(ControlBlockData::from_fields(
@@ -321,6 +380,22 @@ impl Allocator {
             pos += size;
         }
         Ok(())
+    }
+
+    /// `allocator::recovery_copy_is_whole`: can the bytes at `loc` be the object
+    /// `addr`? Not when the header's size does not fit what its segment holds,
+    /// and not when the engine says so ([`crate::ObjectTypeOps::could_be_whole`]:
+    /// a checksum that does not match, or a header with nothing but zeros
+    /// behind it).
+    fn recovery_copy_is_whole(&self, addr: PtrAddress, loc: Location) -> bool {
+        let Ok(obj) = self.object_at(addr, loc.absolute_address()) else {
+            return false;
+        };
+        let end = (self.segment(loc.segment()).alloc_pos() as u64).min(SEGMENT_END_POS);
+        if loc.segment_offset() as u64 + obj.size() as u64 > end {
+            return false;
+        }
+        self.ops().could_be_whole(obj)
     }
 
     /// `allocator::resolve`: whether `addr` names an object the control blocks
@@ -584,6 +659,7 @@ impl Allocator {
         }
         self.control_blocks()
             .recovery_set_next_alloc_sequence(index.next_sequence());
+        stats.passed_over = index.passed_over;
         self.recovery_walk(hooks, true, &mut stats)?;
         stats.freed = self.control_blocks().recovery_release_unreachable();
         if hooks.rebuild_segment_metadata {
@@ -652,6 +728,7 @@ impl Allocator {
         }
         self.control_blocks()
             .recovery_set_next_alloc_sequence(index.next_sequence());
+        stats.passed_over = index.passed_over;
 
         // Rebuild the roots. The commits of a root are numbered; a commit writes
         // its number to the root's record and into its sync headers. For each
@@ -772,27 +849,241 @@ mod tests {
     fn the_newest_copy_of_an_address_wins() {
         let a = PtrAddress(70_000); // (beyond the first block of the index)
         let seg = |s: u64, off: u64| Location::from_absolute_address(s * SEGMENT_SIZE + off);
+        let mut yes = |_: Location| true;
         let mut ix = LocationIndex::new();
         // segments are scanned newest first: the first copy seen is kept ...
-        assert!(ix.should_store(a, 5, seg(9, 1024)));
+        assert!(ix.should_store(a, 5, seg(9, 1024), &mut yes));
         // ... against a copy of the same allocation in an older segment,
-        assert!(!ix.should_store(a, 5, seg(3, 4096)));
+        assert!(!ix.should_store(a, 5, seg(3, 4096), &mut yes));
         // and against an earlier copy in the same segment,
-        assert!(!ix.should_store(a, 5, seg(9, 512)));
+        assert!(!ix.should_store(a, 5, seg(9, 512), &mut yes));
         // but not against a later one in the same segment (a move within it)
-        assert!(ix.should_store(a, 5, seg(9, 2048)));
+        assert!(ix.should_store(a, 5, seg(9, 2048), &mut yes));
         // an older allocation of the address (a dead object) loses, wherever it is
-        assert!(!ix.should_store(a, 4, seg(12, 0)));
+        assert!(!ix.should_store(a, 4, seg(12, 0), &mut yes));
         // a newer allocation wins, also from an older segment
-        assert!(ix.should_store(a, 6, seg(1, 0)));
+        assert!(ix.should_store(a, 6, seg(1, 0), &mut yes));
         assert_eq!(ix.next_sequence(), 7);
         // the sequence wraps at 2^32: just past the wrap is newer
         let mut ix = LocationIndex::new();
         let b = PtrAddress(1);
-        assert!(ix.should_store(b, u32::MAX as u64, seg(2, 0)));
-        assert!(ix.should_store(b, 0, seg(1, 0)));
-        assert!(!ix.should_store(b, u32::MAX as u64 - 1, seg(5, 0)));
+        assert!(ix.should_store(b, u32::MAX as u64, seg(2, 0), &mut yes));
+        assert!(ix.should_store(b, 0, seg(1, 0), &mut yes));
+        assert!(!ix.should_store(b, u32::MAX as u64 - 1, seg(5, 0), &mut yes));
         assert_eq!(ix.next_sequence(), 1);
         assert_eq!(LocationIndex::new().next_sequence(), 0);
+    }
+
+    #[test]
+    fn a_copy_that_is_not_whole_is_passed_over_for_the_one_before_it() {
+        let a = PtrAddress(7);
+        let seg = |s: u64, off: u64| Location::from_absolute_address(s * SEGMENT_SIZE + off);
+        // the copy in segment 9 is not whole, every other one is
+        let mut asked = Vec::new();
+        let mut whole = |at: Location| {
+            asked.push(at);
+            at.segment() != 9
+        };
+        let mut ix = LocationIndex::new();
+        // the only copy so far: taken, and not asked about
+        assert!(ix.should_store(a, 5, seg(9, 1024), &mut whole));
+        // a copy of the same sequence in an older segment: the one held is asked
+        // about, is not whole, and gives way
+        assert!(ix.should_store(a, 5, seg(3, 4096), &mut whole));
+        assert_eq!(ix.passed_over, 1);
+        // the next one, older still, finds a whole copy held: nothing changes,
+        // and nothing is asked again
+        assert!(!ix.should_store(a, 5, seg(2, 0), &mut whole));
+        assert_eq!(ix.passed_over, 1);
+        drop(whole);
+        assert_eq!(asked, vec![seg(9, 1024), seg(3, 4096)]);
+
+        // later in the same segment: taken only when whole
+        let mut ix = LocationIndex::new();
+        let mut no = |_: Location| false;
+        let mut yes = |_: Location| true;
+        assert!(ix.should_store(a, 5, seg(4, 0), &mut no));
+        assert!(!ix.should_store(a, 5, seg(4, 512), &mut no));
+        assert_eq!(ix.passed_over, 1);
+        assert!(ix.should_store(a, 5, seg(4, 1024), &mut yes));
+        // neither whole: the one held stays (there is nothing better)
+        let mut ix = LocationIndex::new();
+        assert!(ix.should_store(a, 5, seg(9, 0), &mut no));
+        assert!(!ix.should_store(a, 5, seg(3, 0), &mut no));
+        assert_eq!(ix.passed_over, 0);
+        // a newer sequence is another object: it wins without being asked about,
+        // and what was known about the old copy is forgotten
+        let mut ix = LocationIndex::new();
+        assert!(ix.should_store(a, 5, seg(9, 0), &mut yes));
+        assert!(!ix.should_store(a, 5, seg(3, 0), &mut yes));
+        assert!(ix.should_store(a, 6, seg(8, 0), &mut no));
+        assert!(!ix.should_store(a, 6, seg(2, 0), &mut no));
+        assert!(ix.should_store(a, 6, seg(1, 0), &mut |at: Location| at.segment() == 1));
+    }
+
+    use crate::allocator::{DestroyContext, Object, ObjectTypeOps, OpenMode};
+    use crate::allocator_session::AllocatorSession;
+    use crate::config::{RuntimeConfig, SyncType};
+
+    struct Plain;
+    impl ObjectTypeOps for Plain {
+        fn destroy(&self, _: Object<'_>, _: &mut DestroyContext<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn registered_types(&self) -> u128 {
+            1 << 5
+        }
+        fn recovery_walk(&self, _: Object<'_>, _: &mut RecoveryContext<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A store with one object (root 0, every byte after its header `0xAB`)
+    /// and room for a copy of it later in its own segment and in a newer one.
+    /// Returns the store, the object's address and the offsets of the object,
+    /// of the room in its segment and of the room in the newer segment.
+    fn store_with_room(name: &str) -> (std::path::PathBuf, Allocator, PtrAddress, [usize; 3]) {
+        const SIZE: usize = 4096;
+        let dir = std::env::temp_dir().join(format!("sal-torn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let alloc = Allocator::open_read_write(
+            &dir,
+            RuntimeConfig::default(),
+            OpenMode::CreateNew,
+            Box::new(Plain),
+        )
+        .unwrap();
+        let (live, offsets) = {
+            let mut ses = AllocatorSession::new(&alloc).unwrap();
+            let offset_of = |ses: &AllocatorSession, a: PtrAddress| {
+                ses.resolve(a).unwrap().bytes().as_ptr() as usize - alloc.segs_region().ptr() as usize
+            };
+            let fill = |b: u8| move |bytes: &mut [u8], _: crate::allocator::Reader<'_>| {
+                bytes[AllocHeader::SIZE..].fill(b)
+            };
+            let live = ses.alloc(HeaderType(5), SIZE, &[], fill(0xAB)).unwrap();
+            let (_, writer) = ses.start_transaction(0).unwrap();
+            ses.transaction_commit(writer, live, SyncType::None).unwrap();
+            let same = ses.alloc(HeaderType(5), SIZE, &[], fill(0x77)).unwrap();
+            let mut other = AllocatorSession::new(&alloc).unwrap();
+            let newer = other.alloc(HeaderType(5), SIZE, &[], fill(0x77)).unwrap();
+            let offsets = [
+                offset_of(&ses, live),
+                offset_of(&ses, same),
+                offset_of(&other, newer),
+            ];
+            ses.sync(SyncType::None, &[]).unwrap();
+            other.sync(SyncType::None, &[]).unwrap();
+            ses.finish().unwrap();
+            other.finish().unwrap();
+            (live, offsets)
+        };
+        let seg_of = |o: usize| o / SEGMENT_SIZE as usize;
+        assert_eq!(seg_of(offsets[0]), seg_of(offsets[1]));
+        assert!(offsets[1] > offsets[0]);
+        assert_ne!(seg_of(offsets[0]), seg_of(offsets[2]));
+        assert!(
+            alloc.segment(seg_of(offsets[2]) as u32).provider_sequence()
+                > alloc.segment(seg_of(offsets[0]) as u32).provider_sequence(),
+            "the second session's segment is the newer one"
+        );
+        (dir, alloc, live, offsets)
+    }
+    /// What a copy of the object at `src` looks like at `dst` when the process
+    /// died after the header was written and the position advanced: the header
+    /// (no checksum), and `body` behind it.
+    fn plant(alloc: &Allocator, src: usize, dst: usize, body: impl FnOnce(&mut [u8], &[u8])) {
+        const SIZE: usize = 4096;
+        let segs = alloc.segs_region();
+        // SAFETY: both ranges are objects of this test's store; nothing else
+        // reads or writes the store (no session is open).
+        let (from, to) = unsafe { (segs.slice(src, SIZE), segs.slice_mut(dst, SIZE)) };
+        to[..AllocHeader::SIZE].copy_from_slice(&from[..AllocHeader::SIZE]);
+        to[0] = 0;
+        to[1] = 0;
+        body(&mut to[AllocHeader::SIZE..], &from[AllocHeader::SIZE..]);
+    }
+    fn root_bytes_after_recover(alloc: &mut Allocator, power_loss: bool) -> (Vec<u8>, RecoveryStats) {
+        let hooks = RecoveryHooks::default();
+        let stats = if power_loss {
+            alloc.recover_from_power_loss(&hooks).unwrap()
+        } else {
+            alloc.recover(&hooks).unwrap()
+        };
+        let ses = AllocatorSession::new(alloc).unwrap();
+        let root = ses.get_root(0).unwrap();
+        let bytes = ses.resolve(root).unwrap().bytes()[AllocHeader::SIZE..].to_vec();
+        drop(ses);
+        (bytes, stats)
+    }
+
+    /// A header with a live object's address and sequence in front of bytes
+    /// that are not the object, where a rebuild from the segments prefers it
+    /// (later in the object's segment, or in a newer one): what a compactor or
+    /// a writer that advanced the allocation position before it copied leaves
+    /// when it dies. Stores like that exist (the C++ before its fix); recovery
+    /// takes the object.
+    #[test]
+    fn recovery_passes_over_a_planted_copy_that_is_not_whole() {
+        for (case, power_loss) in [(1usize, false), (2, false), (2, true)] {
+            let (dir, mut alloc, _, at) = store_with_room(&format!("blank-{case}-{power_loss}"));
+            plant(&alloc, at[0], at[case], |body, _| body.fill(0));
+            let (bytes, stats) = root_bytes_after_recover(&mut alloc, power_loss);
+            assert!(bytes.iter().all(|b| *b == 0xAB), "case {case} {power_loss}");
+            assert_eq!(stats.passed_over, 1, "case {case} {power_loss}");
+            // a copy that IS whole there is the newer one, as it always was
+            plant(&alloc, at[0], at[case], |body, _| body.fill(0xCD));
+            let (bytes, stats) = root_bytes_after_recover(&mut alloc, power_loss);
+            assert!(bytes.iter().all(|b| *b == 0xCD), "case {case} {power_loss}");
+            assert_eq!(stats.passed_over, 0);
+            alloc.close().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn recovery_passes_over_a_copy_whose_checksum_does_not_match() {
+        let (dir, mut alloc, _, at) = store_with_room("checksum");
+        // a copy made by copying the whole object, header first, from a source
+        // that carried a checksum, and cut short
+        plant(&alloc, at[0], at[2], |body, src| body.copy_from_slice(src));
+        {
+            // SAFETY: as in `plant`
+            let copy = unsafe { alloc.segs_region().slice_mut(at[2], 4096) };
+            let sum = alloc_header::calculate_checksum(copy);
+            copy[..2].copy_from_slice(&sum.to_le_bytes());
+            assert_ne!(sum, 0);
+        }
+        let (bytes, stats) = root_bytes_after_recover(&mut alloc, false);
+        assert!(bytes.iter().all(|b| *b == 0xAB));
+        assert_eq!((stats.passed_over, stats.verified), (0, 1)); // whole, and checked
+        {
+            let copy = unsafe { alloc.segs_region().slice_mut(at[2], 4096) };
+            copy[2048..].fill(0);
+        }
+        let (bytes, stats) = root_bytes_after_recover(&mut alloc, false);
+        assert!(bytes.iter().all(|b| *b == 0xAB));
+        assert_eq!(stats.passed_over, 1);
+        alloc.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What recovery cannot tell from a whole object: no checksum, and bytes
+    /// behind the header that are not all zero (part of the content, or what
+    /// the place held before). It is taken, as before; the compactors and the
+    /// writers of both implementations no longer leave one.
+    #[test]
+    fn a_torn_copy_with_no_checksum_and_other_bytes_is_not_detected() {
+        let (dir, mut alloc, _, at) = store_with_room("stale");
+        plant(&alloc, at[0], at[2], |body, src| {
+            body.copy_from_slice(src);
+            body[1000..].fill(0)
+        });
+        let (bytes, stats) = root_bytes_after_recover(&mut alloc, false);
+        assert!(bytes[..1000].iter().all(|b| *b == 0xAB));
+        assert!(bytes[1000..].iter().all(|b| *b == 0));
+        assert_eq!(stats.passed_over, 0);
+        alloc.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -165,6 +165,16 @@ pub trait ObjectTypeOps: Send + Sync {
     /// through `ctx` and retains the branches of a set only when it is the set's
     /// first owner, so that a shared set owns its branches once.
     fn recovery_walk(&self, obj: Object<'_>, ctx: &mut RecoveryContext<'_>) -> Result<()>;
+    /// `could_be_whole`: recovery asks this of a copy only when the segments
+    /// hold another copy of the same address and sequence (one of them is what
+    /// a move or a copy-on-write left behind): false when these bytes cannot be
+    /// an object of this engine as it was written. A copy that is not whole is
+    /// passed over for the other one. The default is what can be said without
+    /// knowing the type ([`crate::alloc_header::copy_could_be_whole`]); an
+    /// engine that can check a type's structure cheaply adds that.
+    fn could_be_whole(&self, obj: Object<'_>) -> bool {
+        crate::alloc_header::copy_could_be_whole(obj.bytes())
+    }
 }
 
 /// What [`ObjectTypeOps::recovery_walk`] reports through.

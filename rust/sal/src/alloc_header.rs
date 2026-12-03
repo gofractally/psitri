@@ -132,6 +132,25 @@ pub fn verify_checksum(object: &[u8]) -> bool {
     stored == 0 || stored == calculate_checksum(object)
 }
 
+/// `sal::copy_could_be_whole`: what a rebuild of the control blocks from the
+/// segments can say, without knowing the type, about a copy of an object that
+/// has another copy of the same sequence: whether these bytes can be what was
+/// written.
+///
+/// * A copy that carries a checksum is whole exactly when the checksum matches.
+/// * A copy without one whose bytes after the header are all zero is not an
+///   object: it is a header in front of a place nothing was written to (what a
+///   compactor that advanced the allocation position before it copied left when
+///   it died). No engine stores an object like that.
+/// * Any other copy without a checksum cannot be told from a whole one here.
+pub fn copy_could_be_whole(object: &[u8]) -> bool {
+    let stored = u16::from_le_bytes([object[0], object[1]]);
+    if stored != 0 {
+        return stored == calculate_checksum(object);
+    }
+    object[AllocHeader::SIZE..].iter().any(|b| *b != 0)
+}
+
 /// `sal::sync_header_user_data_capacity`.
 pub const SYNC_HEADER_USER_DATA_CAPACITY: usize = 27;
 

@@ -893,3 +893,197 @@ fn full_verify_refuses_a_flipped_bit() {
         db.close().unwrap();
     }
 }
+
+// ── a copy that is not whole ───────────────────────────────────────────────────
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Plants, in a closed store, what a compactor leaves that writes the header of
+/// its copy and advances the allocation position before it writes the content
+/// (the C++ before its fix; this port before its own), and dies in between: in
+/// the newest segment that has room, a header with a live object's address and
+/// sequence, no checksum, and zeros behind it, inside the allocated range. The
+/// control blocks are left as they are (they point at the object). `nth`
+/// chooses the object among the live ones. Returns what was done, in words.
+fn plant_torn_copy(db: &Path, nth: u64) -> String {
+    use std::os::unix::fs::FileExt;
+    const SEG: u64 = 32 << 20;
+    const FOOTER: u64 = 64;
+    // where the live objects are: (address, offset, size)
+    let live: Vec<(u32, u64, u64)> = {
+        let store = Database::open_read_only(db).unwrap();
+        let alloc = store.allocator();
+        let reader = alloc.read_only_reader().unwrap();
+        (0..alloc.control_blocks().capacity())
+            .filter_map(|i| {
+                let addr = sal_art_ref::PtrAddress(i);
+                let cb = alloc.control_block(addr)?;
+                if cb.ref_count() == 0 || alloc.control_blocks().is_free(addr) {
+                    return None;
+                }
+                let obj = reader.resolve(addr).ok()?;
+                Some((i, cb.loc().absolute_address(), obj.size() as u64))
+            })
+            .collect()
+    };
+    assert!(live.len() > 10, "live objects: {}", live.len());
+    let segs = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(db.join("segs"))
+        .unwrap();
+    let u32_at = |at: u64| {
+        let mut b = [0u8; 4];
+        segs.read_exact_at(&mut b, at).unwrap();
+        u32::from_le_bytes(b) as u64
+    };
+    // segment footer: the allocation position, and the provider's sequence
+    let count = segs.metadata().unwrap().len() / SEG;
+    let alloc_pos = |s: u64| u32_at(s * SEG + SEG - FOOTER);
+    let sequence = |s: u64| u32_at(s * SEG + SEG - 32);
+    let (addr, src, size) = live[(nth % live.len() as u64) as usize];
+    // the newest segment that holds data and has room for the copy behind it
+    let dst_seg = (0..count)
+        .filter(|&s| alloc_pos(s) > 0 && alloc_pos(s) + size + 256 <= SEG - FOOTER)
+        .max_by_key(|&s| sequence(s))
+        .expect("a segment with room for the copy");
+    let src_seg = src / SEG;
+    assert!(
+        sequence(dst_seg) > sequence(src_seg) || (dst_seg == src_seg),
+        "no segment newer than the object's has room"
+    );
+    let at = alloc_pos(dst_seg);
+    assert!(dst_seg != src_seg || at > src % SEG);
+    let mut torn = vec![0u8; size as usize];
+    segs.read_exact_at(&mut torn[..16], src).unwrap();
+    torn[0] = 0;
+    torn[1] = 0;
+    segs.write_all_at(&torn, dst_seg * SEG + at).unwrap();
+    segs.write_all_at(
+        &((at + size) as u32).to_le_bytes(),
+        dst_seg * SEG + SEG - FOOTER,
+    )
+    .unwrap();
+    segs.sync_all().unwrap();
+    format!(
+        "address {addr} lives in segment {src_seg} (sequence {}) at {}; its header and {} zero \
+         bytes planted in segment {dst_seg} (sequence {}) at {at}",
+        sequence(src_seg),
+        src % SEG,
+        size - 16,
+        sequence(dst_seg)
+    )
+}
+
+/// A store in which a compactor died between the header of a copy and its
+/// content, when the position was advanced first, reads correctly until the
+/// control blocks are rebuilt from the segments, and then held the header's
+/// zeros in the object's place. The compactors of both implementations no
+/// longer leave such a copy; stores that hold one exist, and `full_verify` of
+/// either implementation passes it over for the object.
+///
+/// * a store the C++ wrote, with a copy planted as the C++ before its fix left
+///   it: the Rust `full_verify` reads what was written (and so does the C++);
+/// * a store the Rust wrote, with a copy the Rust planted: the C++ `--verify`
+///   (its `full_verify`) reads what was written (and so does the Rust).
+#[test]
+fn full_verify_passes_over_a_copy_that_was_never_written() {
+    let gen = generator();
+    let mut stores: Vec<(&str, Scratch)> = Vec::new();
+    // the store the Rust writes
+    {
+        let scratch = Scratch::new("crash-torn-rust");
+        let dir = scratch.path();
+        let mut model = BTreeMap::new();
+        let db = Database::open_with_options(
+            dir.join("db"),
+            OpenMode::CreateNew,
+            default_config(),
+            OpenOptions {
+                compactor: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ws = db.start_write_session().unwrap();
+        let mut r = Rng::new(9);
+        for _ in 0..20 {
+            let mut tx = ws.start_transaction(0).unwrap();
+            for _ in 0..300 {
+                let k = (r.below(5_000) as u32).to_be_bytes().to_vec();
+                let n = if r.below(40) == 0 { 3000 } else { r.below(80) };
+                let v = r.bytes(n as usize);
+                tx.upsert(&k, &v).unwrap();
+                model.insert(k, v);
+            }
+            tx.commit().unwrap();
+        }
+        ws.finish().unwrap();
+        db.close().unwrap();
+        write_expected(&dir.join("expected.txt"), &expected_of(9, &model));
+        stores.push(("a store the Rust wrote", scratch));
+    }
+    // the store the C++ writes
+    match &gen {
+        Some(gen) => {
+            let scratch = Scratch::new("crash-torn-cpp");
+            run_generator(
+                gen,
+                &[scratch.path().to_str().unwrap(), "1", "churn"],
+                scratch.path(),
+                "a store for the torn copy",
+            );
+            stores.push(("a store the C++ wrote", scratch));
+        }
+        None => skipped("the torn copy in a store the C++ wrote, and the C++ full_verify of one"),
+    }
+    for (whose, scratch) in &stores {
+        let e = parse_expected(&scratch.path().join("expected.txt"));
+        for nth in [3u64, 1_000_003, 77_777_777] {
+            let what = format!("{whose}, object {nth}");
+            // two copies of the store with the same planted copy: one for each
+            // implementation's recovery
+            let work = Scratch::new(&format!("crash-torn-work-{}-{nth}", whose.len()));
+            let (for_rust, for_cpp) = (work.path().join("rust"), work.path().join("cpp"));
+            copy_dir(scratch.path(), &for_rust);
+            let planted = plant_torn_copy(&for_rust.join("db"), nth);
+            copy_dir(&for_rust, &for_cpp);
+            // the store reads correctly as it is (the control blocks point at
+            // the object) ...
+            {
+                let db = Database::open_read_only(for_rust.join("db")).unwrap();
+                check_database(&format!("{what}: as it is"), &db, &e);
+            }
+            // ... and after the control blocks were rebuilt from the segments
+            let db = Database::open_with_options(
+                for_rust.join("db"),
+                OpenMode::OpenExisting,
+                default_config(),
+                OpenOptions {
+                    recovery: RecoveryMode::FullVerify,
+                    compactor: false,
+                },
+            )
+            .unwrap_or_else(|err| panic!("{what}: full_verify failed: {err} ({planted})"));
+            assert_eq!(db.recovery_performed(), RecoveryMode::FullVerify);
+            check_database(&format!("{what}: after full_verify ({planted})"), &db, &e);
+            db.close().unwrap();
+            if let Some(gen) = &gen {
+                cpp_check(gen, &for_cpp, &format!("{what}: C++, as it is"));
+                cpp_verify(gen, &for_cpp, &format!("{what}: C++ full_verify ({planted})"));
+            }
+            eprintln!("{what}: {planted}");
+        }
+    }
+}

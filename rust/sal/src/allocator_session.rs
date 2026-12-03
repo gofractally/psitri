@@ -1111,8 +1111,10 @@ impl<'a> AllocatorSession<'a> {
     /// segment's allocation position, where no scan and no reader looks, until
     /// [`AllocatorSession::publish_reserved`].
     ///
-    /// The C++ writes the header and advances the position first and fills in
-    /// the content afterwards. A process that dies in between leaves, inside
+    /// (The C++ `allocator_session::reserve_copy` / `publish_copy`. Before it
+    /// had them, the C++ wrote the header and advanced the position first and
+    /// filled in the content afterwards, and so did this port.) A process that
+    /// dies in between then leaves, inside
     /// the allocated range of the newest segment, a header that carries a live
     /// object's address and sequence in front of bytes that are not its
     /// content yet. An app-crash recovery does not look (the control block

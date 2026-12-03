@@ -1842,7 +1842,6 @@ TEST_CASE("large engine: death at every crash point", "[large-crash][points]")
        {"range:rehome_left_shared", "needs a full region of share counters"},
        {"range:rehomed", "needs a full region of share counters"},
        {"router:grown", "a divider router that cannot take a branch in place: not produced"},
-       {"close:queued_release_done", "the release thread empties its queues before it stops"},
        {"clone:saturated_children_retained", "255 live versions: the [versions] case dies here"},
        {"clone:saturated_shares_returned", "255 live versions: the [versions] case dies here"},
        {"clone:saturated_reborn", "255 live versions: the [versions] case dies here"},
@@ -1866,8 +1865,15 @@ TEST_CASE("large engine: death at every crash point", "[large-crash][points]")
    //    Whether that is so when this marker's turn comes depends on where the lives
    //    before it died, and that on timing: in an optimized build it comes up in most
    //    campaigns, in an assert-enabled one (and on a busy machine) in fewer than half.
+   //  - close:queued_release_done: passed only when a release was queued after the
+   //    release thread's last pass and before it stopped (release_loop does not drain on
+   //    its way out; drain_releases_stopped finishes what is left, and this marker is
+   //    in it). It was listed as unreachable, "the release thread empties its queues
+   //    before it stops", which holds on an idle machine and failed once in seven
+   //    whole-suite runs on a busy one.
    static const std::set<std::string> rare = {"segment:unallocated",
-                                              "recover:unreachable_cb_reset"};
+                                              "recover:unreachable_cb_reset",
+                                              "close:queued_release_done"};
    if (only.empty() && rounds >= 3)
    {
       for (auto& name : not_died)

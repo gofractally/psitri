@@ -744,6 +744,105 @@ interface as the node uses it.
   still takes such a copy if a C++ compactor left it. A power-loss recovery is not
   affected: it cuts each segment at its last sync header, and the torn copy is
   behind the compactor's.
+  **Closed in both implementations (2026-12-02, branch `compactor-copy-order`,
+  not pushed).** Three things were changed; the format was not.
+  - *The C++ makes a copy behind the allocation position and publishes it whole*
+    (`segment::reserve` / `publish_reserved`, `allocator_session::reserve_copy` /
+    `publish_copy`), in the three places that copy a live object under its own
+    address and sequence: `compact_segment`'s `try_copy_node`, the read-cache
+    refresh (`compactor_promote_rcache_data`), and the writer's
+    `allocator_session::copy_on_write` (`smart_ref::modify` of an object in the
+    read-only part of a segment), which had the same order and the same exposure
+    (the torn copy lies later in the writer's own segment, and `recover()` takes the
+    later one of a segment). The header is still written first (a type's
+    `compact_to` reads it: `value_node` constructs itself over it); the content
+    and the checksum follow; the one store of the allocation position, which is as
+    far as recovery scans, comes after them, and the control block is repointed
+    after that as before. The same bytes in the same order, no pass and no sync
+    added; a copy that is not wanted (`pending_releases.failed()`) is no longer
+    given back with `unalloc`, it was never taken. `realloc` and `mvcc_realloc` were
+    read and left: they construct the new object in place before the position
+    moves (`segment::alloc`), so what recovery finds is what the constructor built.
+    What a writer changes in place in the unsynced tail of its segment is not
+    covered by any of this and never was.
+  - *Recovery passes over a copy that is not whole, when there is another to take*
+    (C++ `recovery_location_index::should_store`, Rust `LocationIndex::should_store`,
+    both recoveries that rebuild from segments). Between two copies of one address
+    AND one sequence the one written last still wins, unless
+    `object_type_ops::could_be_whole` (Rust `ObjectTypeOps::could_be_whole`; default
+    `copy_could_be_whole`) says it cannot be the object: it carries a checksum that
+    does not match, or it carries none and every byte after its header is zero.
+    The copy written before it is then taken (and counted:
+    `allocator::recovery_passed_over()`, `RecoveryStats::passed_over`, a warning in
+    the C++ log). A copy with no rival is not asked about, and a newer sequence wins
+    without being asked about: those are the cases where there is nothing to fall
+    back to. The question is asked only where two copies of a sequence meet, so a
+    store without them pays nothing.
+  - *The Rust* had the compactor's order already; its writer's copy-on-write
+    (`AllocatorSession::modify`) copies before it advances the position and needed
+    nothing.
+
+  **What recovery cannot detect**, in a store an unfixed build left: a torn copy
+  without a checksum whose bytes behind the header are not all zero. That is not
+  a corner: the destination is often a recycled segment or the place of a copy the
+  compactor had just given back, and then the bytes behind the header are another
+  object's. Measured with the fix taken out of the C++ and the detection left in
+  (the Large Engine case below, six real kills at `compact:destination_allocated`):
+  four stores recovered correctly, two were refused by `full_verify` ("reachable
+  reference(s) with no object behind them"); and in the first version of the sal
+  test the copy came back holding a dead neighbour's content. So detection is a
+  mitigation for old stores, and the order of the writes is the fix: a build with
+  it leaves no such copy at a death at any instruction (the header and content
+  are outside `[0, alloc_pos)` until one 32-bit store puts all of it inside). An
+  old store also heals by itself where the compactor gets to it: the torn copy is
+  not the live one, so the segment that holds it is emptied without it.
+  Two things the detection costs, for the record: a copy whose checksum fails
+  because the disk changed a bit, and which has an older copy of the same sequence
+  that is whole, is now passed over for that older copy (counted and logged)
+  where `full_verify` used to refuse the store, and after a writer's
+  copy-on-write the older copy is the older content; and a type that could store
+  an object whose bytes after the header are all zero would need a
+  `could_be_whole` of its own (none of the Large Engine's does: `value_chunk`
+  carries its length; not proven type by type for the rest). The checksum is 16
+  bits: one torn copy in 65,536 that carries one matches by accident.
+
+  **Shown**: (1) `libraries/sal/test/torn_copy_tests.cpp` (in `sal-tests`): the
+  store's files are copied from inside the type's `compact_to` / `copy_to`, which
+  is the instant between header and content, and the copy is recovered with
+  `recover()`: the object's content is required, for the compactor thread and for
+  `copy_on_write`; and copies are planted by hand (zeros in a newer segment and
+  later in the same one, a checksum that does not match, a power-loss recovery
+  that keeps unsynced tails, and the undetectable kind, which the test states as
+  such). With the old order restored both image tests fail (content zero, or a
+  neighbour's); with only the detection removed the planted ones fail. (2)
+  `tests/api/large_engine_crash.cpp`, `[torn-copy]`: the compactor is killed at
+  `compact:destination_allocated` (six deaths), each followed by a `full_verify`
+  open that checks every root against the model: failed in each of five runs with the old
+  order (wrong values after `full_verify`: the C++ dying there, which had not been
+  shown), passes with the new. (3) Rust: `rust/sal/src/recovery.rs` unit tests
+  (the index's decisions; a store with a planted copy, both recoveries), and
+  `rust/sal_art_ref/tests/crash.rs`
+  `full_verify_passes_over_a_copy_that_was_never_written`: a store the C++
+  generator wrote and one the Rust wrote, a copy planted in each as the unfixed
+  order leaves it (three objects each), read by the Rust `full_verify` and by the
+  C++ `--verify`; fails with the detection taken out of either implementation.
+  **Not shown**: the read-cache refresh path under a kill (it has no crash point
+  and no test drives it; it uses the same two calls); the deprecated
+  `libraries/psitri` engine's own tests (not built by the preset); a power-loss
+  recovery of a store whose torn copy was later covered by a closing sync header
+  (the statement above, that power-loss recovery cuts it off, holds for the
+  recovery that follows the death directly).
+  **Runs** (the `asserts` preset in this worktree, macOS): `sal-tests` 82 cases
+  passed; `api-conformance-tests` 58 passed; `sal_art_ref-tests` 130 passed; the
+  Rust workspace (`PSITRI_INTEROP_SEEDS=1`, generator built from this branch) 136
+  tests passed, 2 ignored. `large-engine-crash-tests`, whole, once: 55 of 57 passed.
+  The two that failed do not concern the copy: "segments a full store kept are
+  usable after a restart on a full disk" (found 5 segments, wants 6) fails as often
+  without this change (4 of 80 runs of that case on `e52df935`, 2 of 80 with it);
+  and "death at every crash point" failed on its check that
+  `close:queued_release_done` is never passed (it was, once), and passed when run
+  again alone, as did `e52df935` (one run each; all 164 reachable points died at,
+  `compact:destination_allocated`, `compact:copied` and `cow:copied` among them).
 - **A store that was just closed can be found locked for an instant by the next
   opener, when the process that closed it is starting a child at that moment.** Every
   opener takes `flock(LOCK_NB)` on each file and fails if it cannot. A child process
@@ -1058,6 +1157,9 @@ Not verified:
   kills) that alone would show little. It was not shown by
   killing a process at that instruction (there are no crash points here), and the
   Rust recovery does not defend against a torn copy another implementation left.
+  (Since closed on the branch `compactor-copy-order`: the C++ order changed and shown
+  by kills at its crash point, and both recoveries pass such a copy over where they
+  can tell; see the entry under the mismatches for what they cannot.)
   Before the cause was known, 216 kills with the store kept did not reproduce it.
 - **A disk that is really full**: the disk bound was produced by a margin larger than
   any disk (`min_free_disk_space = 2^50`), which refuses the first write; a

@@ -432,7 +432,7 @@ namespace sal
          }
          /// Makes the object reserve() constructed part of the segment: one store of the
          /// allocation position, after which it is found by whoever walks the segment.
-         void publish_reserved(const void* obj, uint32_t size)
+         void publish_reserved([[maybe_unused]] const void* obj, uint32_t size)
          {
             assert(size == ucc::round_up_multiple<cacheline_size>(size));
             uint32_t pos = _alloc_pos_LOCKED.load(std::memory_order_relaxed);

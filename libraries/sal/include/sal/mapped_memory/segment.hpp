@@ -411,6 +411,38 @@ namespace sal
             SAL_TRACK_ALLOC(result, size, "segment_alloc");
             return result;
          }
+         /**
+          * Constructs an object at the allocation position WITHOUT advancing it: the
+          * destination of a copy of a live object (the compactor's move, a writer's
+          * copy-on-write). Its header carries the live object's address and sequence,
+          * and a rebuild of the control blocks from the segments (allocator::recover)
+          * takes, of two copies of one sequence, the newer one: so a copy must not be
+          * inside [0, alloc_pos), which is what recovery scans, until its content is
+          * whole. The caller fills it in and then calls publish_reserved(); a process
+          * that dies in between leaves bytes that no one looks at and that the next
+          * allocation overwrites. Nothing else may be allocated from this segment
+          * between the two calls.
+          */
+         template <typename T>
+         T* reserve(uint32_t size, auto&&... args)
+         {
+            assert(can_alloc(size));
+            uint32_t pos = _alloc_pos_LOCKED.load(std::memory_order_relaxed);
+            return new (data + pos) T(size, std::forward<decltype(args)>(args)...);
+         }
+         /// Makes the object reserve() constructed part of the segment: one store of the
+         /// allocation position, after which it is found by whoever walks the segment.
+         void publish_reserved(const void* obj, uint32_t size)
+         {
+            assert(size == ucc::round_up_multiple<cacheline_size>(size));
+            uint32_t pos = _alloc_pos_LOCKED.load(std::memory_order_relaxed);
+            assert(obj == data + pos && "something was allocated between reserve and publish");
+            assert(can_alloc(size));
+            // Same atomicity requirement as alloc<T> (owner-thread relaxed bump).
+            SAL_TRACK_LOCK();
+            _alloc_pos_LOCKED.store(pos + size, std::memory_order_relaxed);
+            SAL_TRACK_ALLOC(obj, size, "segment_alloc");
+         }
          void unalloc(uint32_t size)
          {
             assert(size == ucc::round_up_multiple<cacheline_size>(size));

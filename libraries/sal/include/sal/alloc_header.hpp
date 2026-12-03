@@ -1,6 +1,7 @@
 #pragma once
 #include <ucc/hash/xxhash.h>
 #include <cassert>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -182,10 +183,47 @@ namespace sal
       bool                      _failed  = false;
    };
 
+   /**
+    * What a rebuild of the control blocks from the segments can say, without knowing
+    * the type, about a copy of an object that has another copy of the same sequence:
+    * whether these bytes can be what was written.
+    *
+    *  - A copy that carries a checksum is whole exactly when the checksum matches.
+    *  - A copy without one whose bytes after the header are all zero is not an object:
+    *    it is a header in front of a place nothing was written to (what a compactor
+    *    that advanced the allocation position before it copied left when it died).
+    *    No type registered with this allocator stores an object like that; one that
+    *    did would give its type a could_be_whole() of its own.
+    *  - Any other copy without a checksum cannot be told from a whole one here.
+    */
+   template <typename T>
+   inline bool copy_could_be_whole(const T* obj) noexcept
+   {
+      if (obj->has_checksum())
+         return obj->verify_checksum();
+      const char* p   = reinterpret_cast<const char*>(obj) + sizeof(alloc_header);
+      const char* end = reinterpret_cast<const char*>(obj) + obj->size();
+      while (p < end && *p == 0)
+         ++p;
+      return p != end;
+   }
+
    class object_type_ops
    {
      public:
       virtual ~object_type_ops() = default;
+
+      /// Recovery asks this of a copy only when the segments hold another copy of the
+      /// same address and sequence (one of them is what a move or a copy-on-write left
+      /// behind): false when these bytes cannot be an object of this type as it was
+      /// written. A copy that is not whole is passed over for the other one. The
+      /// header's size has been checked against the segment. The default is
+      /// copy_could_be_whole(); a type that can check its own structure cheaply
+      /// defines `bool could_be_whole() const noexcept`.
+      virtual bool could_be_whole(const alloc_header* header) const noexcept
+      {
+         return copy_could_be_whole(header);
+      }
 
       virtual uint32_t cow_size(const alloc_header* header) const noexcept = 0;
       virtual uint32_t compact_size(const alloc_header* header) const noexcept = 0;
@@ -241,6 +279,14 @@ namespace sal
       void update_checksum(alloc_header* header) const noexcept override
       {
          static_cast<T*>(header)->update_checksum();
+      }
+      bool could_be_whole(const alloc_header* header) const noexcept override
+      {
+         const T* obj = static_cast<const T*>(header);
+         if constexpr (requires { { obj->could_be_whole() } -> std::convertible_to<bool>; })
+            return obj->could_be_whole();
+         else
+            return copy_could_be_whole(obj);
       }
       void active_compact_to(const alloc_header*          src,
                              alloc_header*                compact_dst,

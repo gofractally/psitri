@@ -2782,6 +2782,41 @@ TEST_CASE("large engine: deaths around opens that defer cleanup", "[large-crash]
    REQUIRE(c.failures.empty());
 }
 
+// The compactor's copy of a live object carries the object's address and sequence. A death
+// between the moment the destination has its header and the moment it has its content must
+// leave nothing that a rebuild of the control blocks from the segments (full_verify) takes
+// for the object: the light pass that follows a death does not look at segments, so such a
+// copy would stay unnoticed until the next full_verify, and then be read in the object's
+// place. (It was: the allocation position was advanced over the header before the content
+// was written. The copy is now made behind the position and published whole.)
+TEST_CASE("large engine: a compactor killed inside a copy leaves nothing full_verify takes for "
+          "the object",
+          "[large-crash][torn-copy]")
+{
+   const uint64_t  seed = env_u64("LGE_CRASH_SEED", 1);
+   campaign        c(seed + 900);
+   std::mt19937_64 rng(mix(seed, 901));
+   uint64_t        deaths = 0;
+   for (int round = 0; round < int(env_u64("LGE_CRASH_TORN", 6)); ++round)
+   {
+      auto p  = c.plan();
+      p.point = "compact:destination_allocated";
+      p.at    = 1 + rng() % (round < 2 ? 1 : 200);
+      auto r  = c.life(p);
+      if (r.died_at == p.point)
+         ++deaths;
+      // The control blocks rebuilt from the segments: every root must hold what it held,
+      // and (every other round) the store is written to and closed after it.
+      p          = c.plan();
+      p.recovery = sal::recovery_mode::full_verify;
+      p.workload = round % 2 != 0;
+      c.life(p);
+   }
+   c.summary("compactor killed inside a copy, then full_verify");
+   REQUIRE(c.failures.empty());
+   REQUIRE(deaths > 0);
+}
+
 // A value of several continuation chunks, each nearly a segment: death while it is built,
 // while it is published, and while the version it replaced is released.
 TEST_CASE("large engine: death while a value of several chunks is written and replaced",

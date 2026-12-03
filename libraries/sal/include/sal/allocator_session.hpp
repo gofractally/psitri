@@ -469,6 +469,18 @@ namespace sal
       template <typename T>
       std::pair<location, T*> alloc_data_vage(uint32_t size, msec_timestamp vage, auto&&... args);
 
+      /// The destination of a copy of a live object: constructs T(size, args...) at the
+      /// allocation position of the session's segment and leaves the position where it
+      /// is, so that nothing that walks the segment (recovery, above all) finds a header
+      /// with the object's address in front of bytes that are not the object yet. The
+      /// caller writes the content and calls publish_copy(); until then it must not
+      /// allocate from this session. A copy that is not wanted after all is simply not
+      /// published.
+      template <typename T>
+      std::pair<location, T*> reserve_copy(uint32_t size, msec_timestamp vage, auto&&... args);
+      /// Advances the allocation position over the copy reserve_copy() gave, now whole.
+      void publish_copy(const alloc_header* head, uint32_t size);
+
       /**
        * Set the allocation policy for the session
        * 

@@ -62,6 +62,21 @@ namespace sal
       auto loc  = location::from_absolute_address((char*)head - _block_base_ptr);
       return {loc, head};
    }
+   template <typename T>
+   std::pair<location, T*> allocator_session::reserve_copy(uint32_t       size,
+                                                           msec_timestamp vage,
+                                                           auto&&... args)
+   {
+      size = ucc::round_up_multiple<cacheline_size>(size);   // every object is grain-aligned
+      prepare_alloc(size, vage);
+      auto head = _alloc_seg_ptr->reserve<T>(size, std::forward<decltype(args)>(args)...);
+      auto loc  = location::from_absolute_address((char*)head - _block_base_ptr);
+      return {loc, head};
+   }
+   inline void allocator_session::publish_copy(const alloc_header* head, uint32_t size)
+   {
+      _alloc_seg_ptr->publish_reserved(head, ucc::round_up_multiple<cacheline_size>(size));
+   }
    inline void allocator_session::ensure_write_space(uint64_t bytes)
    {
 #ifdef SAL_TRACK_ADMISSION
@@ -250,10 +265,15 @@ namespace sal
       else
          asize = ptr->cow_size();
 
-      auto [loc, node_ptr] =
-          alloc_data<alloc_header>(asize, (sal::header_type)ptr->type(), ptr->address_seq());
+      // The copy carries the object's own address and sequence, so it is kept out of
+      // what recovery scans until it is whole (reserve_copy): a header in front of
+      // bytes that are not the object yet would be taken for the object by a rebuild
+      // from the segments.
+      auto [loc, node_ptr] = reserve_copy<alloc_header>(
+          asize, get_current_time_msec(), (sal::header_type)ptr->type(), ptr->address_seq());
 
       _sega.type_ops(ptr.obj()).active_copy_to(ptr.obj(), node_ptr, get_session_ptr());
+      publish_copy(node_ptr, asize);
 
       SAL_CRASH_POINT("cow:copied");
       auto old_cached = ptr._control.move(loc);

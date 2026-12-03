@@ -353,6 +353,14 @@ namespace sal
       };
       void set_recovery_hooks(recovery_hooks hooks) { _recovery = std::move(hooks); }
 
+      /// After recover() or recover_from_power_loss(): how many copies of objects the
+      /// rebuild from the segments did not take because they were not whole (a checksum
+      /// that does not match, or a header with nothing behind it), where another copy
+      /// of the same sequence was there to take. Such a copy is what a process leaves
+      /// that dies while it copies a live object, if it advanced the allocation
+      /// position first (builds before segment::reserve did).
+      uint64_t recovery_passed_over() const noexcept { return _recovery_passed_over; }
+
       /**
        * Flush the state the commit path deliberately leaves unflushed (control
        * blocks, implicit refcounts, allocator state) together with the data and
@@ -732,6 +740,9 @@ namespace sal
       uint64_t                _recovery_corrupt          = 0;
       uint64_t                _recovery_verified         = 0;
       uint64_t                _recovery_unchecked        = 0;
+      /// Copies a rebuild from the segments did not take because they were not whole.
+      uint64_t                _recovery_passed_over      = 0;
+      bool                    recovery_copy_is_whole(location loc) const noexcept;
       void                    begin_recovery_walk();
       void                    finish_recovery_walk();
       void                    rebuild_segment_metadata();

@@ -46,11 +46,37 @@ namespace sal
    {
      public:
       explicit recovery_location_index(uint64_t address_count)
-          : _seen((address_count + 63) / 64), _sequence(address_count), _location(address_count)
+          : _seen((address_count + 63) / 64),
+            _whole((address_count + 63) / 64),
+            _sequence(address_count),
+            _location(address_count)
       {
       }
 
-      bool should_store(ptr_address addr, uint64_t sequence, location new_loc) noexcept
+      /**
+       * Whether the copy of `addr` at `new_loc` is the one the control block should
+       * point at, given the copies seen so far. Segments are offered newest first, and
+       * the objects of a segment in the order they were written.
+       *
+       * A newer sequence wins: the address was freed and allocated again. Copies of
+       * ONE sequence are the same object at different times (a writer's copy-on-write,
+       * the compactor's move), and the one written last wins: the one in the newer
+       * segment, or further on in the same segment.
+       *
+       * Except when it is not whole. A copy's header is written before its content,
+       * and a process that died in between left, where the allocation position had
+       * already been advanced over it (the compactor and copy_on_write did that; they
+       * no longer do, see segment::reserve), a header with the object's address and
+       * sequence in front of bytes that are not the object. Such a store still exists
+       * wherever an older build was killed. So where two copies of one sequence
+       * compete, the later one is taken only if `whole(location)` accepts it, and the
+       * earlier one is taken instead when it does not. A copy with no rival is not
+       * asked about: there is nothing to fall back to, and the verification of the
+       * walk says what it has to say about it.
+       */
+      template <typename Whole>
+      bool should_store(ptr_address addr, uint64_t sequence, location new_loc,
+                        Whole&& whole) noexcept
       {
          if (!_any_sequence || sequence_newer(sequence, _newest_sequence))
          {
@@ -76,6 +102,7 @@ namespace sal
          {
             _sequence[index] = sequence;
             _location[index] = new_loc;
+            _whole[word] &= ~mask;  // (what was known was about another copy)
             return true;
          }
 
@@ -83,13 +110,42 @@ namespace sal
             return false;
 
          const auto current_loc = _location[index];
-         if (new_loc.segment() != current_loc.segment() ||
-             new_loc.segment_offset() <= current_loc.segment_offset())
-            return false;
+         if (new_loc.segment() == current_loc.segment())
+         {
+            // Written after the one held, in the same segment: it replaces it if it is
+            // whole.
+            if (new_loc.segment_offset() <= current_loc.segment_offset())
+               return false;
+            if (!whole(new_loc))
+            {
+               ++_passed_over;
+               return false;
+            }
+            _location[index] = new_loc;
+            _whole[word] |= mask;
+            return true;
+         }
 
+         // An older segment's copy: the one held was written after it, and stays unless
+         // it is not whole and this one is.
+         if (_whole[word] & mask)
+            return false;
+         if (whole(current_loc))
+         {
+            _whole[word] |= mask;
+            return false;
+         }
+         if (!whole(new_loc))
+            return false;
          _location[index] = new_loc;
+         _whole[word] |= mask;
+         ++_passed_over;
          return true;
       }
+
+      /// Copies that were written last of their sequence and were not whole: the copy
+      /// before them was taken instead.
+      uint64_t passed_over() const noexcept { return _passed_over; }
 
       /// The sequence the allocator must continue from: one past the newest on disk, so
       /// that an object allocated after this recovery is newer than every copy a later
@@ -116,6 +172,8 @@ namespace sal
       }
 
       std::vector<uint64_t> _seen;
+      std::vector<uint64_t> _whole;  ///< the copy held was asked about and is whole
+      uint64_t              _passed_over = 0;
       std::vector<uint64_t> _sequence;
       std::vector<location> _location;
       uint64_t              _newest_sequence = 0;
@@ -1173,6 +1231,24 @@ namespace sal
       return results;
    }
 
+   /**
+    * Recovery's question about one of two copies of a sequence (see
+    * recovery_location_index::should_store): can the bytes at `loc` be the object?
+    * Not when the header's size does not fit the segment, and not when the type says so
+    * (object_type_ops::could_be_whole: a checksum that does not match, or a header with
+    * nothing but zeros behind it).
+    */
+   bool allocator::recovery_copy_is_whole(location loc) const noexcept
+   {
+      const auto* seg = get_segment(loc.segment());
+      const auto* obj = reinterpret_cast<const alloc_header*>(seg->data + loc.segment_offset());
+      const uint64_t end = std::min<uint64_t>(seg->end_pos(), seg->get_alloc_pos());
+      if (obj->size() < sizeof(alloc_header) ||
+          uint64_t(loc.segment_offset()) + obj->size() > end)
+         return false;
+      return _type_ops[uint8_t(obj->type())]->could_be_whole(obj);
+   }
+
    void allocator::recover()
    {
       SAL_WARN("Recovering... rebuilding control blocks from segments!");
@@ -1208,6 +1284,7 @@ namespace sal
       // Phase 3: Scan each segment, rebuilding object ID -> location mapping
       uint32_t                max_provider_seq = 0;
       recovery_location_index location_index(_ptr_alloc.current_max_address_count());
+      const auto copy_is_whole = [this](location loc) { return recovery_copy_is_whole(loc); };
       for (auto seg_idx : age_index)
       {
          auto* seg = get_segment(segment_number(seg_idx));
@@ -1246,7 +1323,7 @@ namespace sal
                 (reinterpret_cast<const char*>(obj_ptr) - seg->data);
             auto new_loc = location::from_absolute_address(abs_addr);
 
-            if (location_index.should_store(addr, obj_ptr->sequence(), new_loc))
+            if (location_index.should_store(addr, obj_ptr->sequence(), new_loc, copy_is_whole))
             {
                cb.store(control_block_data().set_loc(new_loc).set_ref(1),
                         std::memory_order_relaxed);
@@ -1257,6 +1334,11 @@ namespace sal
       }
 
       _ptr_alloc.set_next_alloc_sequence(location_index.next_sequence());
+      _recovery_passed_over = location_index.passed_over();
+      if (_recovery_passed_over != 0)
+         SAL_WARN("Recovery passed over {} cop{} that the death of a process left without "
+                  "content; the copy before it was taken.",
+                  _recovery_passed_over, _recovery_passed_over == 1 ? "y" : "ies");
 
 
       // Phase 4: Walk all root objects, recursively retain reachable nodes.
@@ -1478,6 +1560,7 @@ namespace sal
 
       uint32_t                max_provider_seq = 0;
       recovery_location_index location_index(_ptr_alloc.current_max_address_count());
+      const auto copy_is_whole = [this](location loc) { return recovery_copy_is_whole(loc); };
       for (auto seg_idx : age_index)
       {
          auto* seg = get_segment(segment_number(seg_idx));
@@ -1591,7 +1674,7 @@ namespace sal
                 (reinterpret_cast<const char*>(obj_ptr) - seg->data);
             auto new_loc = location::from_absolute_address(abs_addr);
 
-            if (location_index.should_store(addr, obj_ptr->sequence(), new_loc))
+            if (location_index.should_store(addr, obj_ptr->sequence(), new_loc, copy_is_whole))
             {
                cb.store(control_block_data().set_loc(new_loc).set_ref(1),
                         std::memory_order_relaxed);
@@ -1602,6 +1685,11 @@ namespace sal
       }
 
       _ptr_alloc.set_next_alloc_sequence(location_index.next_sequence());
+      _recovery_passed_over = location_index.passed_over();
+      if (_recovery_passed_over != 0)
+         SAL_WARN("Recovery passed over {} cop{} that the death of a process left without "
+                  "content; the copy before it was taken.",
+                  _recovery_passed_over, _recovery_passed_over == 1 ? "y" : "ies");
 
       // Phase 5: Rebuild roots. The commits of a root are numbered; a commit writes its
       // number both to the root's record in the roots file and into its sync headers. For
@@ -2150,10 +2238,10 @@ namespace sal
             const auto& ops = type_ops(obj_ref.obj());
             auto        compact_size = ops.compact_size(obj_ref.obj());
 
-            // TODO: return a scoped lock with new_loc and new_header
-            //the ses modify lock is held while modifying while allocating
-            auto [new_loc, new_header] =
-                ses.alloc_data<alloc_header>(compact_size, obj_ref->type(), obj_ref->address_seq());
+            // The copy is made behind the allocation position and published when it is
+            // whole (see compact_segment's try_copy_node for why).
+            auto [new_loc, new_header] = ses.reserve_copy<alloc_header>(
+                compact_size, get_current_time_msec(), obj_ref->type(), obj_ref->address_seq());
 
             pending_release_list pending_releases(pending_storage);
             ops.passive_compact_to(obj_ref.obj(), new_header, pending_releases);
@@ -2163,11 +2251,9 @@ namespace sal
                   type_ops(new_header).update_checksum(new_header);
 
             if (pending_releases.failed())
-            {
-               if (not ses.unalloc(compact_size))
-                  ses.record_freed_space(new_header, "compactor_promote_release_failed");
-               continue;
-            }
+               continue;  // never published: the next allocation overwrites it
+
+            ses.publish_copy(new_header, compact_size);
 
             /// if the location hasn't changed then we are good to go
             ///     - and the objeect is still valid ref count
@@ -2424,8 +2510,18 @@ namespace sal
 
          /// acquires the modify lock on the segment, we must release it
          auto compact_size = ops.compact_size(nh);
-         auto [loc, head] = ses.alloc_data_vage<alloc_header>(compact_size, vage,
-                                                              nh->type(), nh->address_seq());
+         // The copy's header carries the live object's address and sequence. A rebuild
+         // of the control blocks from the segments (recover(), and a power-loss recovery
+         // that keeps unsynced tails) takes, of two copies of one sequence, the one in
+         // the newer segment: this one. So the copy is made BEHIND the destination's
+         // allocation position, which is as far as recovery scans, and the position is
+         // advanced over it only when header, content and checksum are all there. (It
+         // was advanced first: a process that died before the content was written left a
+         // header in front of zeros, and a later recover() read those for the object.)
+         // The same bytes are written in the same order; only the store of the position
+         // moved. The control block is repointed after that, as before.
+         auto [loc, head] = ses.reserve_copy<alloc_header>(compact_size, vage, nh->type(),
+                                                           nh->address_seq());
          SAL_CRASH_POINT("compact:destination_allocated");
          pending_release_list pending_releases(pending_storage);
          ops.passive_compact_to(nh, head, pending_releases);
@@ -2440,12 +2536,13 @@ namespace sal
 
          if (pending_releases.failed())
          {
-            if (not ses.unalloc(head->size()))
-               ses.record_freed_space(head, "compactor_segment_release_failed");
+            // (never published: there is nothing to give back; the next allocation
+            // overwrites it)
             left_behind = true;
             return;
          }
 
+         ses.publish_copy(head, compact_size);
          SAL_CRASH_POINT("compact:before_redirect");
          if (obj_ref.control().cas_move(obj_ref.loc(), loc))
          {

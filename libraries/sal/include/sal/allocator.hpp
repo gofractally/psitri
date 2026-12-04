@@ -14,6 +14,7 @@
 #include <sal/implicit_ref_pool.hpp>
 #include <sal/debug/free_range_tracker.hpp>
 #include <sal/mapped_memory/allocator_state.hpp>
+#include <sal/health.hpp>
 #include <sal/mapped_memory/session_op_stats.hpp>
 #include <sal/seg_alloc_dump.hpp>
 #include <sal/segment_thread.hpp>
@@ -185,6 +186,32 @@ namespace sal
        */
       storage_usage storage() const;
 
+      /**
+       * The store's health figures, read passively: atomics of the mapped header, of
+       * session_ops.bin and of the control-block header, and a few atomics of this
+       * object. No segment is read (data or footer), no lock is taken, nothing is
+       * allocated, the filesystem is not asked. Any thread, a session or not, while
+       * writers, the compactor and the provider run; see sal/health.hpp for what the
+       * figures may disagree by. (dump() and storage() are not passive: dump reads
+       * every segment's footer, both stat every file of the store.)
+       */
+      store_health health() const noexcept;
+
+      /**
+       * The meta of the first `capacity` segments (vage, freed space, flags), as it
+       * lies in the header: for a map of the segments. Returns how many were written:
+       * min(capacity, segments in the file). As passive as health().
+       */
+      uint32_t health_segments(segment_health* out, uint32_t capacity) const noexcept;
+
+      /// What health() reports as prior_shutdown: the engine says what it found in
+      /// the `shutdown` record before it opened the store (the record says "open"
+      /// from then on).
+      void set_prior_shutdown(health_prior_shutdown state) noexcept
+      {
+         _health_prior_shutdown.store(uint8_t(state), std::memory_order_relaxed);
+      }
+
       /// Segments kept out of ordinary writes once the store cannot grow: the last
       /// `compactor_reserve_segments` are for the compactor alone, the
       /// `remove_reserve_segments` above them for removes (allocator_session::use_reserve).
@@ -206,6 +233,12 @@ namespace sal
       void testing_set_deadest_window(size_t segments) noexcept
       {
          _deadest_window.store(segments, std::memory_order_relaxed);
+      }
+      /// [testing] Where the segment file is mapped and how many bytes of it: for the
+      /// test that makes it inaccessible and then calls health().
+      std::pair<void*, uint64_t> testing_segment_mapping() const noexcept
+      {
+         return {_block_alloc.base(), _block_alloc.file_size()};
       }
       /// [testing] Count `slots` control blocks more as in use (control_block_alloc).
       void testing_withhold_control_blocks(uint64_t slots) noexcept
@@ -992,6 +1025,12 @@ namespace sal
       // the errno, or -1. Writers that need the growth get a std::system_error.
       std::atomic<int>      _growth_io_error{0};
       std::atomic<int64_t>  _max_database_size{0};
+      // What health() reports without asking the filesystem: the limit and its kind as
+      // provider_publish_room last had them, and what the engine found in the shutdown
+      // record (255: nobody said).
+      std::atomic<uint64_t> _health_limit_bytes{0};
+      std::atomic<uint8_t>  _health_limit_kind{0};
+      std::atomic<uint8_t>  _health_prior_shutdown{255};
       std::atomic<int64_t>  _min_free_disk_space{0};
       std::atomic<int64_t>  _testing_free_disk{-1};
       std::atomic<uint64_t> _refusals_inside_writes{0};

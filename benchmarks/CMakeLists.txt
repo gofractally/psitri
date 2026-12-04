@@ -170,3 +170,10 @@ if(EXISTS "${LIBMDBX_DIR}/mdbx.h" AND LIBMDBX_LIB)
 else()
    message(STATUS "mdbx-bank-bench: skipped (no libmdbx at ${LIBMDBX_DIR}; set -DLIBMDBX_DIR=...)")
 endif()
+
+# What counting the Large Engine's operations costs (session_ops.bin): a tight loop of
+# upserts, point reads and cursor steps through psitri::big_engine.
+add_executable(op-count-cost-bench op_count_cost_bench.cpp)
+target_link_libraries(op-count-cost-bench PRIVATE psitri::big)
+target_compile_options(op-count-cost-bench PRIVATE -O3 -DNDEBUG)
+set_target_properties(op-count-cost-bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

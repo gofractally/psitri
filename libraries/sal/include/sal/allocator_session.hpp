@@ -391,6 +391,14 @@ namespace sal
       uint64_t next_root_commit(root_object_number ro) const noexcept;
       [[nodiscard]] operation_scope record_operation(mapped_memory::session_operation op,
                                                      uint64_t count = 1) noexcept;
+      /// Counts one public operation of an engine in this session's own row of
+      /// session_ops.bin: a load and a store on a cache line no other session writes
+      /// (see session_operation_slot::add_by_owner). No nesting guard: the caller
+      /// counts at its public entry points only. The thread using the session calls it.
+      void count_operation(mapped_memory::session_operation op, uint64_t count = 1) noexcept
+      {
+         _op_slot->add_by_owner(op, count);
+      }
 
 
      private:
@@ -572,6 +580,8 @@ namespace sal
 
 
       // ── Segment allocation stats (for profiling merge drain) ───────
+      // This session's row of session_ops.bin (count_operation). Never null.
+      mapped_memory::session_operation_slot* _op_slot = nullptr;
       uint64_t _seg_alloc_count   = 0;  ///< Number of init_active_segment() calls.
       uint64_t _seg_alloc_ns      = 0;  ///< Cumulative nanoseconds in init_active_segment().
       void prepare_alloc(uint32_t size, msec_timestamp vage);

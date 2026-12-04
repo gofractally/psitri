@@ -200,6 +200,15 @@ namespace sal
          // but big enough that an idle DB no longer pegs a core.
          if (time_ms.count() <= 10)
          {
+            // The heartbeat is reported on this path too: the compactor and the
+            // release thread only ever yield this way, and their last_alive_time_ms
+            // would otherwise stay at the time they started (allocator::health gives
+            // its age). One store to the thread's own state.
+            _thread_state->last_alive_time_ms.store(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count(),
+                std::memory_order_release);
             constexpr auto idle_backoff = std::chrono::microseconds(100);
             if (time_ms.count() == 0) {
                std::this_thread::sleep_for(idle_backoff);

@@ -45,6 +45,7 @@ namespace sal
          // freed_space mutation with SAL_TRACK_FREE under SAL_TRACK_LOCK.
          std::atomic<uint32_t> _freed_space_LOCKED;
 
+        public:  // (the names of the bits; the word itself stays private)
          enum segment_flags : uint32_t
          {
             read_only = 1 << 0,  // segment entirely read only (eligable for compaction)
@@ -54,6 +55,8 @@ namespace sal
             free      = 1 << 4,  // segment free and ready for reuse
             queued    = 1 << 5,  // segment in provider queue waiting for session to claim
          };
+
+        private:
 
          /// tracks if the segment is read only, set by the session thread when the
          /// sync() method has moved the _first_writable_page to the end of the segment

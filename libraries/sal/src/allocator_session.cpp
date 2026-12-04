@@ -26,6 +26,7 @@ namespace sal
    {
       // (seeded here and not in the list above: where the member lies differs by
       // architecture, see its declaration)
+      _op_slot = &a._session_op_stats->sessions[*ses_num];
       _session_rng = lehmer64_rng(uint64_t(reinterpret_cast<uintptr_t>(this)) ^
                                   (uint64_t(reinterpret_cast<uintptr_t>(&a)) << 17) ^
                                   (uint64_t(*ses_num) << 32) ^ 0xABBA7777ull);

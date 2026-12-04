@@ -2963,6 +2963,97 @@ namespace sal
          room = 0;
       _seg_room.store(room, std::memory_order_release);
       _last_limit_evaluation = std::chrono::steady_clock::now();
+      // for health(), which does not ask the filesystem itself
+      _health_limit_bytes.store(now.limit_bytes, std::memory_order_relaxed);
+      _health_limit_kind.store(
+          uint8_t(now.bound == storage_full::bound::disk_space
+                      ? health_limit_kind::disk_space
+                      : now.max_database_size < sal::max_database_size
+                            ? health_limit_kind::configured_size
+                            : health_limit_kind::none),
+          std::memory_order_relaxed);
+   }
+
+   store_health allocator::health() const noexcept
+   {
+      using meta = mapped_memory::segment_meta;
+      store_health h;
+      const auto&  state = *_mapped_state;
+
+      h.store_bytes    = _block_alloc.file_size();
+      h.limit_bytes    = _health_limit_bytes.load(std::memory_order_relaxed);
+      h.limit_kind     = health_limit_kind(_health_limit_kind.load(std::memory_order_relaxed));
+      h.cannot_grow    = _grow_refused.load(std::memory_order_relaxed);
+      h.prior_shutdown =
+          health_prior_shutdown(_health_prior_shutdown.load(std::memory_order_relaxed));
+
+      // The segments' state words. The count is the file's size as this object knows
+      // it: metas beyond it are not looked at.
+      const uint64_t segs =
+          std::min<uint64_t>(h.store_bytes / segment_size, max_segment_count);
+      h.segment_count = uint32_t(segs);
+      // The compactor's thresholds (compact_pinned_segment, compact_unpinned_segment).
+      const uint32_t pinned_min =
+          uint32_t(state._config.compact_pinned_unused_threshold_mb) * 1024 * 1024;
+      const uint32_t unpinned_min =
+          uint32_t(state._config.compact_unpinned_unused_threshold_mb) * 1024 * 1024;
+      const auto& seg_data = state._segment_data;
+      for (uint64_t i = 0; i < segs; ++i)
+      {
+         const uint32_t flags = seg_data.get_flags(segment_number(uint32_t(i)));
+         const uint32_t freed = seg_data.get_freed_space(segment_number(uint32_t(i)));
+         h.segments_free      += (flags & meta::free) != 0;
+         h.segments_active    += (flags & meta::active) != 0;
+         h.segments_read_only += (flags & meta::read_only) != 0;
+         h.segments_pending   += (flags & meta::pending) != 0;
+         h.segments_queued    += (flags & meta::queued) != 0;
+         h.segments_pinned    += (flags & meta::pinned) != 0;
+         if (!(flags & meta::free))
+            h.reclaimable_bytes += freed;
+         // segment_meta::may_compact, on the word already loaded
+         if ((flags & ~uint32_t(meta::pinned)) == meta::read_only &&
+             freed >= ((flags & meta::pinned) ? pinned_min : unpinned_min))
+            ++h.segments_compactable;
+      }
+
+      h.oldest_reader_lag    = state._read_lock_queue.oldest_reader_lag();
+      h.recycled_queue_depth = uint32_t(state._read_lock_queue.recycled_queue_depth());
+      h.sessions             = state._session_data.active_session_count();
+      h.control_block_zones  = _ptr_alloc.num_allocated_zones();
+
+      h.compactor_running = state.compact_thread_state.running.load(std::memory_order_relaxed);
+      h.compactor_last_alive_ms =
+          state.compact_thread_state.last_alive_time_ms.load(std::memory_order_relaxed);
+      if (h.compactor_last_alive_ms != 0)
+      {
+         const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+         h.compactor_heartbeat_age_ms =
+             now > h.compactor_last_alive_ms ? uint64_t(now - h.compactor_last_alive_ms) : 0;
+      }
+
+      h.bytes_written  = state._session_data.total_bytes_written();
+      h.mlock_failures =
+          state._segment_provider.failed_mlock_regions.load(std::memory_order_relaxed);
+      h.cache_difficulty = state._cache_difficulty_state.get_cache_difficulty();
+      if (_session_op_stats)
+         _session_op_stats->totals(h.operations);
+      return h;
+   }
+
+   uint32_t allocator::health_segments(segment_health* out, uint32_t capacity) const noexcept
+   {
+      const uint64_t segs = std::min<uint64_t>(
+          {_block_alloc.file_size() / segment_size, max_segment_count, uint64_t(capacity)});
+      const auto& seg_data = _mapped_state->_segment_data;
+      for (uint64_t i = 0; i < segs; ++i)
+      {
+         out[i].vage  = seg_data.get_vage(segment_number(uint32_t(i)));
+         out[i].freed = seg_data.get_freed_space(segment_number(uint32_t(i)));
+         out[i].flags = seg_data.get_flags(segment_number(uint32_t(i)));
+      }
+      return uint32_t(segs);
    }
 
    void allocator::provider_notify() noexcept

@@ -255,6 +255,13 @@ namespace sal_art_ref::radix
          // RECOVERY runs in the same window: after registration (it walks nodes through
          // their type ops) and before any thread or caller can observe stale reference
          // counts, range counters, or segment state left by an owner that never closed.
+         // for allocator::health(): the record says "open" once recovery has run
+         static_assert(int(sal::shutdown_state::clean) == int(sal::health_prior_shutdown::clean) &&
+                       int(sal::shutdown_state::process_stopped) ==
+                           int(sal::health_prior_shutdown::process_stopped) &&
+                       int(sal::shutdown_state::system_stopped) ==
+                           int(sal::health_prior_shutdown::system_stopped));
+         _alloc->set_prior_shutdown(sal::health_prior_shutdown(uint8_t(_prior_shutdown)));
          recover_before_use(dir, cfg, recovery);
          _alloc->start_background_threads();
          SAL_CRASH_POINT("open:threads_started");
@@ -971,7 +978,7 @@ namespace sal_art_ref::radix
                size_t klen = 0;
                {
                   cursor c(this, cur);  // pins cur — scoped: released before the remove
-                  if (!(lower.empty() ? c.seek_begin() : c.lower_bound(lower)))
+                  if (!(lower.empty() ? c.seek_begin_() : c.lower_bound_(lower)))
                      break;  // nothing >= lower
                   key_view k = c.key();
                   if (!upper.empty() && !(k < upper))
@@ -1075,6 +1082,17 @@ namespace sal_art_ref::radix
       uint64_t object_count() const { return _alloc->total_allocated_objects(); }
       /// How the previous read-write owner left this store, as found at open.
       sal::shutdown_state prior_shutdown() const noexcept { return _prior_shutdown; }
+      /// The store's health figures, read passively (sal::allocator::health): atomics of
+      /// the mapped header only, no segment read, no lock, no allocation. Any thread.
+      sal::store_health health() const noexcept { return _alloc->health(); }
+      /// The meta of the first `capacity` segments (sal::allocator::health_segments).
+      uint32_t health_segments(sal::segment_health* out, uint32_t capacity) const noexcept
+      {
+         return _alloc->health_segments(out, capacity);
+      }
+      /// One more operation of kind `op` by this writer context's session (a load and
+      /// a store on the session's own row of session_ops.bin).
+      void count_(sal::mapped_memory::session_operation op) noexcept { _ses->count_operation(op); }
       /// The recovery this open ran (recovery_mode::none when it ran none).
       sal::recovery_mode recovery_performed() const noexcept { return _recovered; }
       // Live count is exact only once the background release thread has drained — releases of
@@ -4100,7 +4118,32 @@ namespace sal_art_ref::radix
 
          // Positioning methods follow psitri's convention: the bool return is `true` when the cursor
          // is left ON a valid entry, `false` when it lands at end / the key is absent. (NOT is_end.)
-         bool seek_begin()  // position at the first (smallest) key; true if there is one
+         // ── operation counts (session_ops.bin; gofractally/psibase#2396) ──
+         // Each public operation below adds one to its kind in the row of the session the
+         // cursor reads through: a load and a store on that session's own cache line
+         // (allocator_session::count_operation). The forms whose names end in an
+         // underscore do the work and count nothing: they are what the engine and the
+         // other operations call, so that one public call is one count.
+         //   cursor_seek         seek_begin seek_last first last seek
+         //   cursor_lower_bound  lower_bound          cursor_upper_bound  upper_bound
+         //   cursor_find         find                 cursor_next / cursor_prev  next / prev
+         //   cursor_get          get get_any          cursor_value  value get_value
+         //                                            pinned_value value_any
+         //   cursor_value_size   value_size           cursor_count_keys  count_keys
+         void count_(sal::mapped_memory::session_operation op) const noexcept
+         {
+            if (auto* s = _root.session().get())
+               s->count_operation(op);
+         }
+         bool seek_begin() { count_(sal::mapped_memory::session_operation::cursor_seek); return seek_begin_(); }
+         bool lower_bound(key_view k) { count_(sal::mapped_memory::session_operation::cursor_lower_bound); return lower_bound_(k); }
+         bool upper_bound(key_view k) { count_(sal::mapped_memory::session_operation::cursor_upper_bound); return upper_bound_(k); }
+         bool find(key_view k) { count_(sal::mapped_memory::session_operation::cursor_find); return find_(k); }
+         bool next() { count_(sal::mapped_memory::session_operation::cursor_next); return next_(); }
+         bool prev() { count_(sal::mapped_memory::session_operation::cursor_prev); return prev_(); }
+         bool seek_last() { count_(sal::mapped_memory::session_operation::cursor_seek); return seek_last_(); }
+
+         bool seek_begin_()  // position at the first (smallest) key; true if there is one
          {
             if (_root.address() == sal::null_ptr_address)  // empty/uncommitted root
             {
@@ -4114,17 +4157,17 @@ namespace sal_art_ref::radix
                advance_steps();
             return _valid;
          }
-         bool lower_bound(key_view k) { position(as_bytes(k), false); return _valid; }  // first key >= k
-         bool upper_bound(key_view k)  // mathematical floor: largest key v <= k (dual of lower_bound)
+         bool lower_bound_(key_view k) { position(as_bytes(k), false); return _valid; }  // first key >= k
+         bool upper_bound_(key_view k)  // mathematical floor: largest key v <= k (dual of lower_bound)
          {
-            if (lower_bound(k))
+            if (lower_bound_(k))
             {
                if (key() == k) return true;
-               return prev();
+               return prev_();
             }
-            return seek_last();
+            return seek_last_();
          }
-         bool find(key_view k)                                                          // exact lookup
+         bool find_(key_view k)                                                          // exact lookup
          {
             position(as_bytes(k), false);
             if (_valid && key() == k)
@@ -4132,23 +4175,23 @@ namespace sal_art_ref::radix
             reset();          // miss → leave the cursor at end
             return false;
          }
-         bool next()  // advance to the next key in order; true if it landed on one
+         bool next_()  // advance to the next key in order; true if it landed on one
          {
             if (!_valid)
-               return (_end < 0) ? seek_begin() : false;  // from rend → first key; from end → stay
+               return (_end < 0) ? seek_begin_() : false;  // from rend → first key; from end → stay
             auto lk = rlock();
             if (_stack_deferred) materialize_stack_();  // [lazy] build the divider path now
             return advance_steps();
          }
-         bool prev()  // retreat to the previous key in order; true if it landed on one
+         bool prev_()  // retreat to the previous key in order; true if it landed on one
          {
             if (!_valid)
-               return (_end >= 0) ? seek_last() : false;  // from end → last key; from rend → stay
+               return (_end >= 0) ? seek_last_() : false;  // from end → last key; from rend → stay
             auto lk = rlock();
             if (_stack_deferred) materialize_stack_();  // [lazy] build the divider path now
             return retreat_steps();
          }
-         bool seek_last()  // position at the last (largest) key; true if there is one
+         bool seek_last_()  // position at the last (largest) key; true if there is one
          {
             if (_root.address() == sal::null_ptr_address)  // empty/uncommitted root
             {
@@ -4167,7 +4210,8 @@ namespace sal_art_ref::radix
          bool last(key_view prefix = {})  // last key; prefix-bounded last is seek_last for now
          {
             (void)prefix;
-            return seek_last();
+            count_(sal::mapped_memory::session_operation::cursor_seek);
+            return seek_last_();
          }
          bool seek_end()  noexcept { reset(); return false; }            // after last key (invalid)
          bool seek_rend() noexcept { reset(); _end = -1; return true; }  // before first key (matches psitri)
@@ -4196,6 +4240,7 @@ namespace sal_art_ref::radix
          // need the bytes longer.
          value_ref pinned_value(uint64_t offset = 0, uint64_t length = adb::read_all) const
          {
+            count_(sal::mapped_memory::session_operation::cursor_value);
             std::optional<sal::read_lock> pin(rlock());
             if (!_valid || _is_subtree) return value_ref{*pin, value_view{"", 0}};
             require_bytes();
@@ -4203,6 +4248,12 @@ namespace sal_art_ref::radix
          }
          template <class T = std::string>
          std::optional<T> value(uint64_t offset = 0, uint64_t length = adb::read_all) const
+         {
+            count_(sal::mapped_memory::session_operation::cursor_value);
+            return value_<T>(offset, length);
+         }
+         template <class T = std::string>
+         std::optional<T> value_(uint64_t offset = 0, uint64_t length = adb::read_all) const
          {
             if (!_valid || _is_subtree) return std::nullopt;
             require_bytes();
@@ -4220,6 +4271,7 @@ namespace sal_art_ref::radix
             requires adb::detail::value_callback<F>
          bool get_value(F&& fn, uint64_t offset = 0, uint64_t length = adb::read_all) const
          {
+            count_(sal::mapped_memory::session_operation::cursor_value);
             if (!_valid || _is_subtree) return false;
             require_bytes();
             std::optional<sal::read_lock> pin(rlock());
@@ -4235,15 +4287,21 @@ namespace sal_art_ref::radix
          }
          int64_t get(key_view k, std::string* buf)
          {
-            if (!find(k)) return value_not_found;
+            count_(sal::mapped_memory::session_operation::cursor_get);
+            if (!find_(k)) return value_not_found;
             if (_is_subtree) return value_subtree;
-            *buf = *value<std::string>();
+            *buf = *value_<std::string>();
             return int64_t(buf->size());
          }
-         bool seek(key_view k) { return lower_bound(k) && key() == k; }
-         bool first(key_view prefix = {}) { return prefix.empty() ? seek_begin() : lower_bound(prefix); }
+         bool seek(key_view k) { count_(sal::mapped_memory::session_operation::cursor_seek); return lower_bound_(k) && key() == k; }
+         bool first(key_view prefix = {})
+         {
+            count_(sal::mapped_memory::session_operation::cursor_seek);
+            return prefix.empty() ? seek_begin_() : lower_bound_(prefix);
+         }
          int64_t value_size() const noexcept
          {
+            count_(sal::mapped_memory::session_operation::cursor_value_size);
             return !_valid ? value_not_found : (_is_subtree ? value_subtree : int64_t(_value_size));
          }
          // Point reads keep the owning root throughout; assembly releases the
@@ -4251,6 +4309,13 @@ namespace sal_art_ref::radix
          template <class F>
             requires adb::detail::value_callback<F>
          bool get(key_view k, F&& fn, uint64_t offset = 0, uint64_t length = adb::read_all)
+         {
+            count_(sal::mapped_memory::session_operation::cursor_get);
+            return get_(k, std::forward<F>(fn), offset, length);
+         }
+         template <class F>
+            requires adb::detail::value_callback<F>
+         bool get_(key_view k, F&& fn, uint64_t offset = 0, uint64_t length = adb::read_all)
          {
             if (_root.address() == sal::null_ptr_address) return false;
             std::optional<sal::read_lock> pin(rlock());
@@ -4275,6 +4340,13 @@ namespace sal_art_ref::radix
             requires std::invocable<F, uint16_t, value_view>
          bool get_any(key_view k, F&& fn)
          {
+            count_(sal::mapped_memory::session_operation::cursor_get);
+            return get_any_(k, std::forward<F>(fn));
+         }
+         template <class F>
+            requires std::invocable<F, uint16_t, value_view>
+         bool get_any_(key_view k, F&& fn)
+         {
             if (_root.address() == sal::null_ptr_address) return false;
             std::optional<sal::read_lock> pin(rlock());
             value_detail::stored_value stored;
@@ -4295,6 +4367,7 @@ namespace sal_art_ref::radix
             requires std::invocable<F, uint16_t, value_view>
          bool value_any(F&& fn) const
          {
+            count_(sal::mapped_memory::session_operation::cursor_value);
             if (!_valid || _is_subtree) return false;
             std::optional<sal::read_lock> pin(rlock());
             const auto stored = current_value();
@@ -4311,6 +4384,12 @@ namespace sal_art_ref::radix
          uint16_t value_typenum() const noexcept { return _valid ? _typenum : kRawType; }
          template <class T = std::string, std::integral Offset = uint64_t>
          std::optional<T> get(key_view k, Offset offset = 0, uint64_t length = adb::read_all)
+         {
+            count_(sal::mapped_memory::session_operation::cursor_get);
+            return get_<T>(k, offset, length);
+         }
+         template <class T = std::string, std::integral Offset = uint64_t>
+         std::optional<T> get_(key_view k, Offset offset = 0, uint64_t length = adb::read_all)
          {
             if (_root.address() == sal::null_ptr_address) return std::nullopt;
             std::optional<sal::read_lock> pin(rlock());
@@ -4332,19 +4411,21 @@ namespace sal_art_ref::radix
          value_view value(sal::read_lock& rl) const
          {
             (void)rl;
+            count_(sal::mapped_memory::session_operation::cursor_value);
             if (!_valid || _is_subtree) return {};
             require_bytes();
             const auto stored = current_value();
             if (stored.directory == sal::null_ptr_address) return stored.bytes;
-            _compat_buffer = *value<std::string>();
+            _compat_buffer = *value_<std::string>();
             return _compat_buffer;
          }
          // Count keys in [lo, hi) (empty bound = open). Walks a private copy so `this` is untouched.
          uint64_t count_keys(key_view lo = {}, key_view hi = {}) const
          {
+            count_(sal::mapped_memory::session_operation::cursor_count_keys);
             cursor   c(*this);  // copy re-pins the same snapshot root (RAII)
             uint64_t n = 0;
-            for (bool ok = lo.empty() ? c.seek_begin() : c.lower_bound(lo); ok; ok = c.next())
+            for (bool ok = lo.empty() ? c.seek_begin_() : c.lower_bound_(lo); ok; ok = c.next_())
             {
                if (!hi.empty() && !(c.key() < hi)) break;
                ++n;
@@ -5076,6 +5157,7 @@ namespace sal_art_ref::radix
          friend class cursor;
          friend class transaction;
          friend class frame;
+         friend class tree_handle;
          radix_tree* _t    = nullptr;
          ptr_address _root = sal::null_ptr_address;
          // The session of the cursor this handle was taken from (cursor::subtree): what the
@@ -5089,6 +5171,34 @@ namespace sal_art_ref::radix
          {
          }
          cursor make_cursor() const;  // defined after cursor
+         // The point reads, counted as `op`: cursor_get through a handle, txn_get through
+         // a transaction's working tree (tree_handle). A read of the empty tree makes no
+         // cursor and is not counted.
+         using session_op = sal::mapped_memory::session_operation;
+         template <class T, std::integral Offset>
+         std::optional<T> get_as(session_op op, key_view k, Offset offset, uint64_t length) const
+         {
+            if (_root == sal::null_ptr_address) return std::nullopt;
+            cursor c = make_cursor();
+            c.count_(op);
+            return c.template get_<T>(k, offset, length);
+         }
+         template <class F>
+         bool get_as(session_op op, key_view k, F&& f, uint64_t offset, uint64_t length) const
+         {
+            if (_root == sal::null_ptr_address) return false;
+            cursor c = make_cursor();
+            c.count_(op);
+            return c.get_(k, std::forward<F>(f), offset, length);
+         }
+         template <class F>
+         bool get_any_as(session_op op, key_view k, F&& f) const
+         {
+            if (_root == sal::null_ptr_address) return false;
+            cursor c = make_cursor();
+            c.count_(op);
+            return c.get_any_(k, std::forward<F>(f));
+         }
 
         public:
          read_handle()                          = default;
@@ -5116,27 +5226,21 @@ namespace sal_art_ref::radix
          template <class T = std::string, std::integral Offset = uint64_t>
          std::optional<T> get(key_view k, Offset offset = 0, uint64_t length = adb::read_all) const
          {
-            if (_root == sal::null_ptr_address) return std::nullopt;
-            cursor c = make_cursor();
-            return c.template get<T>(k, offset, length);
+            return get_as<T>(session_op::cursor_get, k, offset, length);
          }
          // Callback form (kv_engine concept): invoke f(value_view) iff present; true if found.
          template <class F>
             requires adb::detail::value_callback<F>
          bool get(key_view k, F&& f, uint64_t offset = 0, uint64_t length = adb::read_all) const
          {
-            if (_root == sal::null_ptr_address) return false;
-            cursor c = make_cursor();
-            return c.get(k, std::forward<F>(f), offset, length);
+            return get_as(session_op::cursor_get, k, std::forward<F>(f), offset, length);
          }
          /// A value of any kind: f(uint16_t typenum, value_view) (see cursor::get_any).
          template <class F>
             requires std::invocable<F, uint16_t, value_view>
          bool get_any(key_view k, F&& f) const
          {
-            if (_root == sal::null_ptr_address) return false;
-            cursor c = make_cursor();
-            return c.get_any(k, std::forward<F>(f));
+            return get_any_as(session_op::cursor_get, k, std::forward<F>(f));
          }
       };
       // psitri-compatible OWNING tree handle: what get_root/get_subtree/get_tree return and what
@@ -5156,6 +5260,33 @@ namespace sal_art_ref::radix
          tree(radix_tree* t, ptr_address r, bool retain) : _t(t), _root(t->session(), r, retain) {}
          // Adopt an already-acquired root (SAL get_root's retained smart_ptr — the database path).
          tree(radix_tree* t, sal::smart_ptr<sal::alloc_header> r) : _t(t), _root(std::move(r)) {}
+         // The point reads, counted as `op` (see read_handle::get_as): cursor_get through
+         // a tree, txn_get through a write_transaction's working tree.
+         using session_op = sal::mapped_memory::session_operation;
+         template <class T, std::integral Offset>
+         std::optional<T> get_as(session_op op, key_view k, Offset offset, uint64_t length) const
+         {
+            if (!_root) return std::nullopt;
+            cursor c(_t, _root.address());
+            c.count_(op);
+            return c.template get_<T>(k, offset, length);
+         }
+         template <class F>
+         bool get_as(session_op op, key_view k, F&& fn, uint64_t offset, uint64_t length) const
+         {
+            if (!_root) return false;
+            cursor c(_t, _root.address());
+            c.count_(op);
+            return c.get_(k, std::forward<F>(fn), offset, length);
+         }
+         template <class F>
+         bool get_any_as(session_op op, key_view k, F&& fn) const
+         {
+            if (!_root) return false;
+            cursor c(_t, _root.address());
+            c.count_(op);
+            return c.get_any_(k, std::forward<F>(fn));
+         }
 
         public:
          tree()                       = default;
@@ -5184,26 +5315,20 @@ namespace sal_art_ref::radix
          template <class T = std::string, std::integral Offset = uint64_t>
          std::optional<T> get(key_view k, Offset offset = 0, uint64_t length = adb::read_all) const
          {
-            if (!_root) return std::nullopt;
-            cursor c(_t, _root.address());
-            return c.template get<T>(k, offset, length);
+            return get_as<T>(session_op::cursor_get, k, offset, length);
          }
          template <class F>
             requires adb::detail::value_callback<F>
          bool get(key_view k, F&& fn, uint64_t offset = 0, uint64_t length = adb::read_all) const
          {
-            if (!_root) return false;
-            cursor c(_t, _root.address());
-            return c.get(k, std::forward<F>(fn), offset, length);
+            return get_as(session_op::cursor_get, k, std::forward<F>(fn), offset, length);
          }
          /// A value of any kind: fn(uint16_t typenum, value_view) (see cursor::get_any).
          template <class F>
             requires std::invocable<F, uint16_t, value_view>
          bool get_any(key_view k, F&& fn) const
          {
-            if (!_root) return false;
-            cursor c(_t, _root.address());
-            return c.get_any(k, std::forward<F>(fn));
+            return get_any_as(session_op::cursor_get, k, std::forward<F>(fn));
          }
       };
       // The last COMMITTED root, acquired from SAL's table (retain under the per-root shared lock).
@@ -5319,8 +5444,12 @@ namespace sal_art_ref::radix
          tree_handle(const tree_handle&)            = delete;
          tree_handle& operator=(const tree_handle&) = delete;
 
+         // Writes through a transaction's tree are counted in the writer's session
+         // (radix_tree::count_): txn_upsert for upsert, upsert_typed and upsert_subtree,
+         // txn_remove, txn_remove_range_counted.
          void upsert(key_view k, value_view v)
          {
+            _t->count_(sal::mapped_memory::session_operation::txn_upsert);
             _t->_ins_value_type = inline_value::vt_bytes;
             _t->mutate_root(_working, [&](ptr_address pre)
                             { return _t->upsert_step(pre, as_bytes(k), as_bytes(v)); });
@@ -5328,6 +5457,7 @@ namespace sal_art_ref::radix
          /// Store a typed value (see radix_tree::upsert_typed).
          void upsert_typed(key_view k, uint16_t typenum, value_view token)
          {
+            _t->count_(sal::mapped_memory::session_operation::txn_upsert);
             _t->mutate_root(_working, [&](ptr_address pre)
                             { return _t->typed_upsert_step(pre, k, typenum, token); });
          }
@@ -5346,6 +5476,7 @@ namespace sal_art_ref::radix
          }
          int remove(key_view k)
          {
+            _t->count_(sal::mapped_memory::session_operation::txn_remove);
             if (!_working) return -1;
             bool removed = false;
             _t->mutate_root(_working, [&](ptr_address pre)
@@ -5354,6 +5485,7 @@ namespace sal_art_ref::radix
          }
          uint64_t remove_range_counted(key_view lower, key_view upper)  // delete [lower,upper), count
          {
+            _t->count_(sal::mapped_memory::session_operation::txn_remove_range_counted);
             return _t->remove_range_counted_step(_working, lower, upper);
          }
          // Both forms take the subtree only when it has been stored: refused (the store is
@@ -5376,6 +5508,7 @@ namespace sal_art_ref::radix
        private:
          void attach_subtree(key_view k, ptr_address sub)  // store a vt_subtree terminal owning `sub`
          {
+            _t->count_(sal::mapped_memory::session_operation::txn_upsert);
             _t->mutate_root(_working, [&](ptr_address pre)
                             { return _t->attach_subtree_step(pre, k, sub); });
          }
@@ -5409,13 +5542,13 @@ namespace sal_art_ref::radix
          bool        is_subtree(key_view k) const { return handle().is_subtree(k); }
          read_handle get_subtree(key_view k) const { return handle().get_subtree(k); }
          template <class T = std::string, std::integral Offset = uint64_t>
-         std::optional<T> get(key_view k, Offset offset = 0, uint64_t length = adb::read_all) const { return handle().template get<T>(k, offset, length); }
+         std::optional<T> get(key_view k, Offset offset = 0, uint64_t length = adb::read_all) const { return handle().template get_as<T>(sal::mapped_memory::session_operation::txn_get, k, offset, length); }
          template <class F>
             requires adb::detail::value_callback<F>
-         bool get(key_view k, F&& f, uint64_t offset = 0, uint64_t length = adb::read_all) const { return handle().get(k, std::forward<F>(f), offset, length); }
+         bool get(key_view k, F&& f, uint64_t offset = 0, uint64_t length = adb::read_all) const { return handle().get_as(sal::mapped_memory::session_operation::txn_get, k, std::forward<F>(f), offset, length); }
          template <class F>
             requires std::invocable<F, uint16_t, value_view>
-         bool get_any(key_view k, F&& f) const { return handle().get_any(k, std::forward<F>(f)); }
+         bool get_any(key_view k, F&& f) const { return handle().get_any_as(sal::mapped_memory::session_operation::txn_get, k, std::forward<F>(f)); }
       };
 
       // A transaction over one or more roots. Owns a primary tree_handle (the root at
@@ -5731,6 +5864,7 @@ namespace sal_art_ref::radix
          }
          void upsert(key_view k, value_view v)
          {
+            _t->count_(sal::mapped_memory::session_operation::txn_upsert);
             _t->_ins_value_type = inline_value::vt_bytes;
             _t->mutate_root(_wt._root, [&](ptr_address pre)
                             { return _t->upsert_step(pre, as_bytes(k), as_bytes(v)); });
@@ -5738,12 +5872,14 @@ namespace sal_art_ref::radix
          /// Store a typed value (see radix_tree::upsert_typed).
          void upsert_typed(key_view k, uint16_t typenum, value_view token)
          {
+            _t->count_(sal::mapped_memory::session_operation::txn_upsert);
             _t->mutate_root(_wt._root, [&](ptr_address pre)
                             { return _t->typed_upsert_step(pre, k, typenum, token); });
          }
          void upsert_subtree(key_view k, tree&& sub)  // psitri parity: attach an owning tree (consumes)
          {
             const ptr_address donated = sub._root.address();
+            _t->count_(sal::mapped_memory::session_operation::txn_upsert);
             _t->mutate_root(_wt._root, [&](ptr_address pre)
                             { return _t->attach_subtree_step(pre, k, donated); });
             sub._root.release();  // the terminal has its own reference
@@ -5755,6 +5891,7 @@ namespace sal_art_ref::radix
          }
          int remove(key_view k)
          {
+            _t->count_(sal::mapped_memory::session_operation::txn_remove);
             if (!_wt._root) return -1;
             bool removed = false;
             _t->mutate_root(_wt._root, [&](ptr_address pre)
@@ -5763,6 +5900,7 @@ namespace sal_art_ref::radix
          }
          uint64_t remove_range_counted(key_view lower, key_view upper)  // delete [lower,upper), count
          {
+            _t->count_(sal::mapped_memory::session_operation::txn_remove_range_counted);
             return _t->remove_range_counted_step(_wt._root, lower, upper);
          }
          // ── reads reflect the working tree (psitri write_transaction read surface) ──
@@ -5772,14 +5910,14 @@ namespace sal_art_ref::radix
          template <class T = std::string, std::integral Offset = uint64_t>
          std::optional<T> get(key_view k, Offset offset = 0, uint64_t length = adb::read_all) const
          {
-            return _wt.template get<T>(k, offset, length);
+            return _wt.template get_as<T>(sal::mapped_memory::session_operation::txn_get, k, offset, length);
          }
          template <class F>
             requires adb::detail::value_callback<F>
-         bool get(key_view k, F&& fn, uint64_t offset = 0, uint64_t length = adb::read_all) const { return _wt.get(k, std::forward<F>(fn), offset, length); }
+         bool get(key_view k, F&& fn, uint64_t offset = 0, uint64_t length = adb::read_all) const { return _wt.get_as(sal::mapped_memory::session_operation::txn_get, k, std::forward<F>(fn), offset, length); }
          template <class F>
             requires std::invocable<F, uint16_t, value_view>
-         bool get_any(key_view k, F&& f) const { return _wt.get_any(k, std::forward<F>(f)); }
+         bool get_any(key_view k, F&& f) const { return _wt.get_any_as(sal::mapped_memory::session_operation::txn_get, k, std::forward<F>(f)); }
          // hand off the built (owning) tree. Not one a refused write may have left half
          // changed (see radix_tree::mutate_root): that tree is dropped.
          tree get_tree()
@@ -8037,6 +8175,21 @@ namespace sal_art_ref::radix
       /// (the smaller of max_database_size and what the disk can give), which of the two
       /// that is, and whether the last attempt to grow was refused. Cheap; any thread.
       sal::storage_usage usage() { return _engine.underlying_allocator().storage(); }
+      /// The store's health figures for a sampler (sal/health.hpp says what each is):
+      /// segment counts by state, reclaimable bytes, the oldest reader's lag, session
+      /// and queue counts, the compactor's heartbeat, totals of bytes written and of
+      /// operations by kind. Passive: relaxed loads of atomics in the mapped header and
+      /// session_ops.bin; no segment is read, no lock taken, nothing allocated, the
+      /// filesystem not asked (usage() asks it and stats every file; dump() reads every
+      /// segment's footer). Any thread, a session or not, as often as wanted, while
+      /// writers and the compactor run. The database must outlive the call.
+      sal::store_health health() const noexcept { return _engine.health(); }
+      /// The meta (vage, freed bytes, flags) of the first `capacity` segments, for a map
+      /// of the segments: 16 bytes each, as passive as health(). Returns how many.
+      uint32_t health_segments(sal::segment_health* out, uint32_t capacity) const noexcept
+      {
+         return _engine.health_segments(out, capacity);
+      }
       /// Change the limits of an open store (max_database_size, min_free_disk_space):
       /// they apply from the next time the store is about to grow. Callable at any time
       /// after open, from any thread, also before the first session is started; the

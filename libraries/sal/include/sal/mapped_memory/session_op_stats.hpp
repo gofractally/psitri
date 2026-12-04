@@ -90,6 +90,15 @@ namespace sal::mapped_memory
          counts[static_cast<uint32_t>(op)].fetch_add(delta, std::memory_order_relaxed);
       }
 
+      /// One more, by the thread that owns the session this row belongs to: a load
+      /// and a store, not a locked add. A session is used by one thread at a time, so
+      /// its row has one writer; readers (the health sampler) see either count.
+      void add_by_owner(session_operation op, uint64_t delta = 1) noexcept
+      {
+         auto& count = counts[static_cast<uint32_t>(op)];
+         count.store(count.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+      }
+
       uint64_t get(session_operation op) const noexcept
       {
          return counts[static_cast<uint32_t>(op)].load(std::memory_order_relaxed);
@@ -154,6 +163,15 @@ namespace sal::mapped_memory
          for (uint32_t i = 0; i < session_cap; ++i)
             result += sessions[i].get(op);
          return result;
+      }
+
+      /// Every kind, summed over the session rows (relaxed loads; no row is locked).
+      void totals(std::array<uint64_t, session_operation_count>& out) const noexcept
+      {
+         out.fill(0);
+         for (uint32_t i = 0; i < session_cap; ++i)
+            for (uint32_t op = 0; op < session_operation_count; ++op)
+               out[op] += sessions[i].counts[op].load(std::memory_order_relaxed);
       }
    };
 }  // namespace sal::mapped_memory

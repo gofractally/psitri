@@ -21,6 +21,9 @@ namespace sal_art_ref::radix
       /// Small Engine's (psitri::storage_full).
       using storage_full  = sal::storage_full;
       using usage         = sal::storage_usage;
+      /// What database::health() returns, and an entry of database::health_segments().
+      using health         = sal::store_health;
+      using segment_health = sal::segment_health;
    };
    static_assert(adb::openable_engine<engine, sal::open_mode>);
 }

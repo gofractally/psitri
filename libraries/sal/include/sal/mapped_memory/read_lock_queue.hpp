@@ -132,6 +132,25 @@ namespace sal
          /// Current depth of the recycled segments queue.
          uint64_t recycled_queue_depth() const { return recycled_segments.usage(); }
 
+         /// How far the oldest position a session holds locked lies behind the queue's
+         /// end (its push position), in queue positions; 0 when no session holds a
+         /// position behind the end. Relaxed loads of the 64 lock words and of the
+         /// push position: for a thread that only observes (allocator::health).
+         uint32_t oldest_reader_lag() const noexcept
+         {
+            const uint32_t end = uint32_t(recycled_segments.get_push_pos());
+            int32_t        lag = 0;
+            for (const auto& lock_ptr : _session_locks)
+            {
+               const uint32_t locked = uint32_t(lock_ptr.load(std::memory_order_relaxed));
+               if (locked == uint32_t(-1))
+                  continue;
+               // (a position can be read as ahead of an end loaded before it: not a lag)
+               lag = std::max(lag, int32_t(end - locked));
+            }
+            return uint32_t(lag);
+         }
+
          /// Capacity of the recycled segments queue.
          uint64_t recycled_queue_capacity() const { return recycled_segments.capacity(); }
 

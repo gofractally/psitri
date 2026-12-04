@@ -91,7 +91,10 @@ namespace sal
          uint32_t           next_session_segment_seq(allocator_session_number session_num);
          void add_bytes_written(allocator_session_number session_num, uint64_t bytes) noexcept
          {
-            _total_bytes_written[*session_num] += bytes;
+            // one writer (the session's thread): a load and a store, no locked add
+            auto& total = _total_bytes_written[*session_num];
+            total.store(total.load(std::memory_order_relaxed) + bytes,
+                        std::memory_order_relaxed);
          }
          dirty_segment_queue& dirty_segments(allocator_session_number session_num)
          {
@@ -105,7 +108,17 @@ namespace sal
           */
          uint64_t total_bytes_written(allocator_session_number session_num) const
          {
-            return _total_bytes_written[*session_num];
+            return _total_bytes_written[*session_num].load(std::memory_order_relaxed);
+         }
+         /// Bytes written by every session number since open. Monotone while the store
+         /// is open: a slot is zeroed by reset_process_state (open) only, not when its
+         /// number is released or given out again.
+         uint64_t total_bytes_written() const noexcept
+         {
+            uint64_t sum = 0;
+            for (const auto& total : _total_bytes_written)
+               sum += total.load(std::memory_order_relaxed);
+            return sum;
          }
 
         private:
@@ -133,7 +146,11 @@ namespace sal
          /** tracks the number of bytes written by each session so we can
           * measure write amplification.
           */
-         uint64_t _total_bytes_written[session_cap];
+         // (atomic so that a thread that is not the session may read it; the layout
+         // is that of the plain word it was)
+         std::atomic<uint64_t> _total_bytes_written[session_cap];
+         static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t) &&
+                       alignof(std::atomic<uint64_t>) == alignof(uint64_t));
       };
 
       // Implementation of session_data methods
@@ -149,7 +166,7 @@ namespace sal
             _release_queue[i].reset();
             _dirty_segments[i].reset();
             _session_seg_seq[i] = 0;
-            _total_bytes_written[i] = 0;
+            _total_bytes_written[i].store(0, std::memory_order_relaxed);
          }
       }
 

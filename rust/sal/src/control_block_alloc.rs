@@ -154,6 +154,11 @@ impl ZoneFiles {
     fn free_word(&self, word: usize) -> &AtomicU64 {
         self.free_r.atomic_u64(word * 8)
     }
+    /// The header file's region and where `allocated_zones` lies in it: for the
+    /// health figures, which load it without this value.
+    pub(crate) fn health_source(&self) -> (MemRegion, usize) {
+        (self.h, H_ALLOCATED_ZONES)
+    }
     /// `num_allocated_zones()`.
     pub(crate) fn allocated_zones(&self) -> u32 {
         // Acquire: pairs with the Release store in `ensure_capacity`, which is made
@@ -538,6 +543,23 @@ impl ControlBlockAlloc {
             backing: Backing::ReadWrite(files),
         };
         Ok(this)
+    }
+    /// For the health figures: the header file's region and where
+    /// `allocated_zones` lies in it (they load it without this value), or, for a
+    /// store opened read-only (which keeps no header mapped), an empty region
+    /// and the zones there are.
+    pub(crate) fn health_source(&self) -> (MemRegion, usize, u32) {
+        match &self.backing {
+            Backing::ReadWrite(f) => {
+                let (region, at) = f.health_source();
+                (region, at, 0)
+            }
+            Backing::ReadOnly { .. } => (
+                MemRegion::EMPTY,
+                0,
+                self.capacity.load(Acquire) / PTRS_PER_ZONE,
+            ),
+        }
     }
     /// Publishes the capacity again after the files grew (it only grows).
     fn refresh(&self) {

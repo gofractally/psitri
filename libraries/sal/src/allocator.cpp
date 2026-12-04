@@ -3004,7 +3004,8 @@ namespace sal
          const uint32_t freed = seg_data.get_freed_space(segment_number(uint32_t(i)));
          h.segments_free      += (flags & meta::free) != 0;
          h.segments_active    += (flags & meta::active) != 0;
-         h.segments_read_only += (flags & meta::read_only) != 0;
+         // (a pending segment keeps read_only beside pending: it is counted as pending)
+         h.segments_read_only += (flags & (meta::read_only | meta::pending)) == meta::read_only;
          h.segments_pending   += (flags & meta::pending) != 0;
          h.segments_queued    += (flags & meta::queued) != 0;
          h.segments_pinned    += (flags & meta::pinned) != 0;

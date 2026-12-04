@@ -35,7 +35,7 @@
 //! | `iref/` | the Large Engine's per-range share counters (not read) |
 //! | `shutdown` | the shutdown record ([`crate::shutdown_record`]) |
 //! | `types.bin` | the object types the store was written with |
-//! | `session_ops.bin` | statistics (not read) |
+//! | `session_ops.bin` | operations by kind, a row per session ([`crate::health`]) |
 
 use crate::alloc_header::{AllocHeader, HeaderType};
 use crate::block_allocator::BlockAllocator;
@@ -43,6 +43,7 @@ use crate::config::{RuntimeConfig, SyncType, GB, MAX_DATABASE_SIZE, MB, SEGMENT_
 use crate::control_block::ControlBlockData;
 use crate::control_block_alloc::ControlBlockAlloc;
 use crate::error::{Error, Result, StorageBound};
+use crate::health::{HealthLimitKind, HealthReader, HealthShared, SegmentHealth, StoreHealth};
 use crate::implicit_ref_pool::ImplicitRefPool;
 use crate::mapped_memory::allocator_state as state;
 use crate::mapped_memory::read_lock_queue::ReadLockQueue;
@@ -56,7 +57,7 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 /// `allocator::root_object_record`: one slot of the `roots` file. Atomics in C++.
 #[derive(Clone, Copy, Debug)]
@@ -316,6 +317,9 @@ pub struct Allocator {
     root_object_mutex: Box<[RwLock<()>]>,
     /// `_write_mutex`: held by the one transaction that may write a root.
     write_mutex: Box<[RootWriteLock]>,
+    /// What the health figures are read from, shared with every
+    /// [`HealthReader`]; retired before the files are unmapped.
+    health: Arc<HealthShared>,
     files: Files,
 }
 
@@ -530,10 +534,19 @@ impl Allocator {
         let segs = Mapping::open_read_only(&dir.join("segs"))?;
         segs.advise_random();
         let registered_types = read_types(&dir.join("types.bin"));
+        let ptrs_source = ptrs.health_source();
+        let health = Arc::new(HealthShared::new(
+            header.region(),
+            MemRegion::EMPTY,
+            ptrs_source,
+            segs.len() as u64,
+            u64::MAX, // set below, from the stored configuration
+        ));
         let this = Allocator {
             dir: dir.to_path_buf(),
             segs: segs.region(),
             segs_len: AtomicUsize::new(segs.len()),
+            health,
             roots: roots.region(),
             header: header.region(),
             ptrs,
@@ -550,6 +563,11 @@ impl Allocator {
         };
         let stored = this.config();
         this.set_reported_limits(&stored);
+        // what a writer's compactor would take, by the stored configuration
+        this.health
+            .set_compact_threshold(crate::compactor::compact_threshold_bytes(&stored));
+        // the limit in force, for the health figures
+        let _ = this.evaluate_limits();
         Ok(this)
     }
 
@@ -650,10 +668,19 @@ impl Allocator {
         types.extend_from_slice(&((merged >> 64) as u64).to_le_bytes());
         std::fs::write(&types_file, &types).map_err(|e| Error::io(&types_file, e))?;
 
+        let ptrs_source = ptrs.health_source();
+        let health = Arc::new(HealthShared::new(
+            h,
+            session_ops.region(),
+            ptrs_source,
+            segs.file_size() as u64,
+            crate::compactor::compact_threshold_bytes(&cfg),
+        ));
         let mut this = Allocator {
             dir: dir.to_path_buf(),
             segs: segs.region(),
             segs_len: AtomicUsize::new(segs.file_size()),
+            health,
             roots: roots.region(),
             header: h,
             ptrs,
@@ -685,6 +712,8 @@ impl Allocator {
         if let Files::ReadWrite(rw) = &this.files {
             rw.segs.advise_random();
         }
+        // the limit in force, for the health figures (they do not ask the filesystem)
+        let _ = this.evaluate_limits();
         Ok(this)
     }
 
@@ -1034,6 +1063,16 @@ impl Allocator {
             StorageBound::ConfiguredSize
         };
         u.growable_segments = u.limit_bytes.saturating_sub(size) / SEGMENT_SIZE;
+        self.health.publish_limit(
+            u.limit_bytes,
+            if u.bound == StorageBound::DiskSpace {
+                HealthLimitKind::DiskSpace
+            } else if u.max_database_size < MAX_DATABASE_SIZE {
+                HealthLimitKind::ConfiguredSize
+            } else {
+                HealthLimitKind::None
+            },
+        );
         // provider_publish_room: all but the part of the margin the reserve may use
         let mut room = configured.saturating_sub(size) / SEGMENT_SIZE;
         if u.disk_free_known {
@@ -1051,6 +1090,51 @@ impl Allocator {
             self.free_segment_count(),
             self.evaluate_limits().room_segments,
         )
+    }
+
+    /// C++ `allocator::health()`: the store's health figures, read passively
+    /// (see [`crate::health`]): atomics of the mapped header, of
+    /// `session_ops.bin` and of the control-block header. No segment is read,
+    /// no lock taken (not the provider's), nothing allocated, the filesystem
+    /// not asked. Any thread. ([`Allocator::storage`] is not passive: it takes
+    /// the provider's lock, recycles segments under it and stats every file.)
+    pub fn health(&self) -> StoreHealth {
+        self.health.sample()
+    }
+    /// C++ `allocator::health_segments()`: the meta of the first `out.len()`
+    /// segments. Returns how many were written.
+    pub fn health_segments(&self, out: &mut [SegmentHealth]) -> usize {
+        self.health.segments(out)
+    }
+    /// A handle that samples the same figures without this value: for a
+    /// thread that holds neither the allocator nor the engine around it.
+    pub fn health_reader(&self) -> HealthReader {
+        HealthReader::new(Arc::clone(&self.health))
+    }
+    /// What the health figures report as `prior_shutdown`: the engine says
+    /// what it found in the `shutdown` record before it opened the store (the
+    /// record says "open" from then on).
+    pub fn set_prior_shutdown(&self, prior: crate::shutdown_record::PriorShutdown) {
+        self.health.set_prior_shutdown(prior);
+    }
+    /// The counters of session `session` in `session_ops.bin`
+    /// (`session_operation_stats::sessions[session].counts`).
+    pub(crate) fn session_op_row(&self, session: u32) -> &[AtomicU64; SESSION_OPERATION_COUNT as usize] {
+        use crate::health::session_ops as so;
+        let r = self.rw()._session_ops.region();
+        let at = so::ROWS + session as usize * so::ROW_BYTES;
+        assert!(session < 64 && at + so::ROW_BYTES <= r.len());
+        // SAFETY: in bounds (just checked) and aligned (the mapping is page
+        // aligned, `at` a multiple of the cache line); the bytes are counters
+        // nothing references except as atomics, mapped for as long as `self`.
+        unsafe { &*(r.ptr().add(at) as *const [AtomicU64; SESSION_OPERATION_COUNT as usize]) }
+    }
+    /// [testing] Where the segment file is mapped and how many bytes of it:
+    /// for the test that makes it inaccessible and then samples the health
+    /// figures.
+    #[doc(hidden)]
+    pub fn testing_segment_mapping(&self) -> (*mut u8, usize) {
+        (self.segs.ptr(), self.segs_len())
     }
 
     /// C++ `allocator::storage()`: where the store stands against its limits.
@@ -1180,11 +1264,14 @@ impl Allocator {
         if !rw.segs.grow(n + 1)? {
             // _grow_refused, _last_reservation_error
             rw.grow_refused.store(true, Relaxed);
+            self.health.cannot_grow.store(true, Relaxed);
             rw.last_reservation_error
                 .store(rw.segs.last_refusal(), Relaxed);
             return Ok(false);
         }
-        rw.grow_refused.store(false, Relaxed);
+        if rw.grow_refused.swap(false, Relaxed) {
+            self.health.cannot_grow.store(false, Relaxed);
+        }
         rw.last_reservation_error.store(0, Relaxed);
         // a block the file grew by: nothing in it, nobody's. Its footer and state
         // are written before the new size is published to readers.
@@ -1193,6 +1280,9 @@ impl Allocator {
         self.meta_enter(n, state::segment_meta::FREE);
         self.meta_freed(n).store(0, Relaxed);
         self.segs_len.store(rw.segs.file_size(), Release);
+        self.health
+            .segs_len
+            .store(rw.segs.file_size() as u64, Relaxed);
         p.free.insert(n);
         Ok(true)
     }
@@ -1406,9 +1496,12 @@ impl Allocator {
     }
     /// `session_data::add_bytes_written`.
     pub(crate) fn add_bytes_written(&self, session: u32, bytes: u64) {
-        let at = state::session_data::TOTAL_BYTES_WRITTEN + session as usize * 8;
-        let total = self.header.read::<u64>(at).wrapping_add(bytes);
-        self.header.write::<u64>(at, total);
+        // One writer (the session's thread): a load and a store, no locked add.
+        // An atomic, so that the health sampler may load it meanwhile.
+        let total = self
+            .header
+            .atomic_u64(state::session_data::TOTAL_BYTES_WRITTEN + session as usize * 8);
+        total.store(total.load(Relaxed).wrapping_add(bytes), Relaxed);
     }
     /// The read-lock word of a session (`read_lock_queue::get_session_lock`).
     pub(crate) fn session_rlock(&self, session: u32) -> &AtomicU64 {
@@ -1477,6 +1570,7 @@ impl Allocator {
             self.rw_mut().segs.truncate(keep)?;
             let len = self.rw().segs.file_size();
             self.segs_len.store(len, Release);
+            self.health.segs_len.store(len as u64, Relaxed);
         }
         // sync_control_state
         let st = SyncType::from_raw(self.rw().cfg.sync_mode).unwrap_or(SyncType::None);
@@ -1624,6 +1718,9 @@ impl Drop for Allocator {
         if !std::thread::panicking() {
             let _ = self.close_impl();
         }
+        // The files are unmapped when the fields drop, after this returns: no
+        // health sample reads them from here on.
+        self.health.retire();
     }
 }
 
@@ -1729,10 +1826,10 @@ pub const METADATA_SLOTS_PER_WRITE: u64 = 8192;
 
 /// `sizeof(mapped_memory::session_operation_stats)`: a header and 64 slots of 25
 /// counters, each aligned to the cache line.
-const SESSION_OPS_BYTES: usize = state::LINE + 64 * 256;
-const SESSION_OPS_MAGIC: u64 = 0x7073_6974_7269_6f70; // "psitriop"
+const SESSION_OPS_BYTES: usize = crate::health::session_ops::BYTES;
+const SESSION_OPS_MAGIC: u64 = crate::health::session_ops::MAGIC;
 /// `session_operation_count`.
-const SESSION_OPERATION_COUNT: u32 = 25;
+const SESSION_OPERATION_COUNT: u32 = crate::health::SESSION_OPERATION_COUNT as u32;
 
 /// `session_operation_stats::reset()`.
 fn reset_session_ops(r: MemRegion) {

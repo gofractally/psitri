@@ -331,6 +331,8 @@ impl Database {
             sal::shutdown_record::PriorShutdown::Clean
         };
         let mut alloc = Allocator::open_read_write(dir, cfg, mode, Box::new(LargeEngineOps))?;
+        // for the health figures: the record says "open" from here on
+        alloc.set_prior_shutdown(prior);
         let recovered = recover_before_use(&mut alloc, dir, sync, prior, options.recovery)?;
         // Durable before the first mutation: from here on, a stop without the
         // matching clean record is detected by the next open.
@@ -466,6 +468,14 @@ impl<'db> WriteSession<'db> {
     /// The allocator session (statistics, storage admission by hand).
     pub fn allocator_session(&self) -> &AllocatorSession<'db> {
         &self.ses
+    }
+    /// Counts `count` operations of kind `op` in this session's row of
+    /// `session_ops.bin` ([`AllocatorSession::count_operation`]). The types of
+    /// this crate count nothing by themselves: the public interface built on
+    /// them (`psitri::engines::big`) says what one of its operations is.
+    #[inline(always)]
+    pub fn count_operation(&self, op: sal::SessionOperation, count: u64) {
+        self.ses.count_operation(op, count);
     }
 
     /// C++ `start_transaction(root)`: a transaction on root `index`, working on

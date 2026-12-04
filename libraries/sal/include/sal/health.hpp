@@ -54,12 +54,17 @@ namespace sal
       health_prior_shutdown prior_shutdown = health_prior_shutdown::unknown;
 
       // ── segments, by the state word of each segment's meta ────────────────────
+      // The five states exclude each other: with nothing in transit their counts add
+      // up to segment_count.
       /// Segments in the file: store_bytes / segment size.
       uint32_t segment_count = 0;
       uint32_t segments_free      = 0;  ///< flag free
       uint32_t segments_active    = 0;  ///< flag active: a session writes it
-      uint32_t segments_read_only = 0;  ///< flag read_only
-      uint32_t segments_pending   = 0;  ///< flag pending: emptied, waiting for readers
+      /// Flag read_only without pending: frozen by its writer, holding data.
+      uint32_t segments_read_only = 0;
+      /// Flag pending (the word also keeps read_only): emptied by the compactor,
+      /// waiting in the recycle queue for readers.
+      uint32_t segments_pending = 0;
       uint32_t segments_queued    = 0;  ///< flag queued: prepared, waiting for a session
       /// Flag pinned (beside any state). The mlock bitmap is mutex-guarded and is not
       /// read; this is the flag the provider sets with it.

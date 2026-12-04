@@ -67,6 +67,7 @@ pub mod config;
 pub mod control_block;
 pub mod control_block_alloc;
 pub mod error;
+pub mod health;
 mod implicit_ref_pool;
 pub mod location;
 pub mod mapped_memory;
@@ -88,6 +89,10 @@ pub use config::{RuntimeConfig, SyncType};
 pub use config::{CACHELINE_SIZE, SEGMENT_SIZE};
 pub use control_block::{ControlBlock, ControlBlockData};
 pub use error::{Error, Result, StorageBound, StorageFull};
+pub use health::{
+    HealthLimitKind, HealthReader, SegmentHealth, SessionOperation, StoreHealth,
+    SESSION_OPERATION_COUNT, SESSION_OPERATION_NAMES,
+};
 pub use location::Location;
 pub use numbers::{PtrAddress, NULL_PTR_ADDRESS};
 pub use recovery::{RecoveryHooks, RecoveryStats};
@@ -99,6 +104,7 @@ const _: fn() = || {
     fn send_and_sync<T: Send + Sync>() {}
     fn send<T: Send>() {}
     send_and_sync::<Allocator>();
+    send_and_sync::<HealthReader>();
     send::<AllocatorSession<'static>>();
     send::<RootWriter<'static>>();
     send_and_sync::<Reader<'static>>();

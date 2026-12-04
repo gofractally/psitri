@@ -1,0 +1,6 @@
+write   psitri::big::Transaction      744.6 ns/key
+scan    psitri::big::Cursor             35.7 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            42.2 ns/key  (1000000 keys)
+get     psitri::big::Tree              531.0 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             24.8 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              527.7 ns/key  (1000000 found)

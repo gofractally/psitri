@@ -157,6 +157,24 @@ fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
     let _ = ses.finish();
 }
 
+/// The freed space from which the compactor thread takes a segment (also what
+/// the health figures count as compactable).
+///
+/// The C++ applies the pinned threshold to segments it has `mlock`ed and the
+/// unpinned one to the rest, and pins nothing when the pinned cache is
+/// configured to 0 MiB (what the psibase node does). Nothing is pinned here,
+/// so the configuration decides for all segments: the pinned threshold when
+/// a pinned cache is configured (the C++ writers then allocate into pinned
+/// segments), the unpinned one when it is not.
+pub(crate) fn compact_threshold_bytes(cfg: &crate::config::RuntimeConfig) -> u64 {
+    (if cfg.max_pinned_cache_size_mb != 0 {
+        cfg.compact_pinned_unused_threshold_mb
+    } else {
+        cfg.compact_unpinned_unused_threshold_mb
+    }) as u64
+        * MB
+}
+
 /// One pass: `compact_pinned_segment` (see the module documentation for why its
 /// threshold) and `compact_deadest_segments`. True when a segment was compacted.
 fn compact_pass(
@@ -166,19 +184,7 @@ fn compact_pass(
     stats: &mut CompactStats,
 ) -> Result<bool> {
     const N: usize = 16;
-    let cfg = alloc.config_rw();
-    // The C++ applies the pinned threshold to segments it has `mlock`ed and the
-    // unpinned one to the rest, and pins nothing when the pinned cache is
-    // configured to 0 MiB (what the psibase node does). Nothing is pinned here,
-    // so the configuration decides for all segments: the pinned threshold when
-    // a pinned cache is configured (the C++ writers then allocate into pinned
-    // segments), the unpinned one when it is not.
-    let threshold = if cfg.max_pinned_cache_size_mb != 0 {
-        cfg.compact_pinned_unused_threshold_mb
-    } else {
-        cfg.compact_unpinned_unused_threshold_mb
-    } as u64
-        * MB;
+    let threshold = compact_threshold_bytes(&alloc.config_rw());
     let total = alloc.segment_count() as u32;
     // the N youngest (by virtual age) of the segments that qualify
     let mut qualifying: Vec<(u32, u64)> = Vec::with_capacity(N + 1);

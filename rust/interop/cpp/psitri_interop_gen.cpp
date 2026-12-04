@@ -38,6 +38,8 @@
 //                                               content, close cleanly
 //   psitri_interop_gen --usage <db> <ro|rw> <max_database_size> <min_free_disk_space>
 //                                               open and print database::usage()
+//   psitri_interop_gen --health <db> <ro|rw>    open and print database::health() and the
+//                                               segment map (the Rust port's are compared)
 //   psitri_interop_gen --fill <dir> <max_database_size> <min_free_disk_space> <value size>
 //                                               write a new store <dir>/db until a write is
 //                                               refused; print the storage_full fields
@@ -1362,6 +1364,47 @@ namespace
       print_usage(db->usage());
       return 0;
    }
+   // --health <db> <ro|rw>: open (read-only, or read-write) and print database::health()
+   // as `name=value` lines, then the segment map as `seg <n> <flags> <freed> <vage>`:
+   // what the Rust port's health figures of the same store are compared with.
+   int health_of(const fs::path& dir, const std::string& how)
+   {
+      auto db = database::open(
+          dir, how == "ro" ? psitri::open_mode::read_only : psitri::open_mode::open_existing);
+      const sal::store_health h = db->health();
+      std::printf("store_bytes=%llu\n", (unsigned long long)h.store_bytes);
+      std::printf("limit_bytes=%llu\n", (unsigned long long)h.limit_bytes);
+      std::printf("limit_kind=%u\n", unsigned(h.limit_kind));
+      std::printf("cannot_grow=%u\n", unsigned(h.cannot_grow));
+      std::printf("compactor_running=%u\n", unsigned(h.compactor_running));
+      std::printf("prior_shutdown=%u\n", unsigned(h.prior_shutdown));
+      std::printf("segment_count=%u\n", h.segment_count);
+      std::printf("segments_free=%u\n", h.segments_free);
+      std::printf("segments_active=%u\n", h.segments_active);
+      std::printf("segments_read_only=%u\n", h.segments_read_only);
+      std::printf("segments_pending=%u\n", h.segments_pending);
+      std::printf("segments_queued=%u\n", h.segments_queued);
+      std::printf("segments_pinned=%u\n", h.segments_pinned);
+      std::printf("segments_compactable=%u\n", h.segments_compactable);
+      std::printf("reclaimable_bytes=%llu\n", (unsigned long long)h.reclaimable_bytes);
+      std::printf("oldest_reader_lag=%u\n", h.oldest_reader_lag);
+      std::printf("sessions=%u\n", h.sessions);
+      std::printf("recycled_queue_depth=%u\n", h.recycled_queue_depth);
+      std::printf("control_block_zones=%u\n", h.control_block_zones);
+      std::printf("compactor_last_alive_ms=%lld\n", (long long)h.compactor_last_alive_ms);
+      std::printf("bytes_written=%llu\n", (unsigned long long)h.bytes_written);
+      std::printf("mlock_failures=%llu\n", (unsigned long long)h.mlock_failures);
+      std::printf("cache_difficulty=%llu\n", (unsigned long long)h.cache_difficulty);
+      for (size_t i = 0; i < h.operations.size(); ++i)
+         std::printf("op.%s=%llu\n", std::string(sal::mapped_memory::session_operation_names[i]).c_str(),
+                     (unsigned long long)h.operations[i]);
+      std::vector<sal::segment_health> map(h.segment_count);
+      const uint32_t n = db->health_segments(map.data(), uint32_t(map.size()));
+      for (uint32_t i = 0; i < n; ++i)
+         std::printf("seg %u %u %u %llu\n", i, map[i].flags, map[i].freed,
+                     (unsigned long long)map[i].vage);
+      return 0;
+   }
    // --fill <dir> <max_database_size> <min_free_disk_space> <value size>: a new store
    // <dir>/db with these limits; keys 0, 1, 2, ... (4 bytes big-endian) with values of
    // that size are written to root 0, a commit after every fourth, until a write is
@@ -1504,6 +1547,8 @@ int main(int argc, char** argv)
          return recover_foreign(argv[2], argv[3], argv[4], argv[5]);
       if (argc == 6 && std::string(argv[1]) == "--usage")
          return usage_of(argv[2], argv[3], std::stoll(argv[4]), std::stoll(argv[5]));
+      if (argc == 4 && std::string(argv[1]) == "--health")
+         return health_of(argv[2], argv[3]);
       if (argc == 6 && std::string(argv[1]) == "--fill")
          return fill_until_full(argv[2], std::stoll(argv[3]), std::stoll(argv[4]),
                                 std::stoull(argv[5]));

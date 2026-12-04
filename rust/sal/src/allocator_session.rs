@@ -131,6 +131,8 @@ pub struct AllocatorSession<'a> {
     session_num: u32,
     /// This session's `session_rlock` in the mapped state.
     rlock: &'a AtomicU64,
+    /// This session's row of `session_ops.bin`.
+    op_row: &'a [AtomicU64; crate::health::SESSION_OPERATION_COUNT],
     /// Whether the read lock is held. Taken by the first read after it was given
     /// back (`&self`), given back only through `&mut self`: see the module
     /// documentation. The `Cell` also makes the session `!Sync`.
@@ -175,6 +177,7 @@ impl<'a> AllocatorSession<'a> {
             sega,
             session_num,
             rlock,
+            op_row: sega.session_op_row(session_num),
             locked: Cell::new(false),
             alloc_seg: None,
             dirty: Vec::new(),
@@ -198,6 +201,17 @@ impl<'a> AllocatorSession<'a> {
     }
     pub fn session_num(&self) -> u32 {
         self.session_num
+    }
+    /// C++ `allocator_session::count_operation`: counts `count` public
+    /// operations of an engine in this session's own row of `session_ops.bin`.
+    /// A load and a store, not a locked add: the session is used by one thread
+    /// at a time (it is not `Sync`), so its row has one writer, and no other
+    /// session writes the row's cache lines. The health sampler loads the
+    /// counters meanwhile and sees either count.
+    #[inline(always)]
+    pub fn count_operation(&self, op: crate::health::SessionOperation, count: u64) {
+        let counter = &self.op_row[op as usize];
+        counter.store(counter.load(Relaxed).wrapping_add(count), Relaxed);
     }
     /// The millisecond clock, as fresh as an object's age needs it.
     #[inline(always)]

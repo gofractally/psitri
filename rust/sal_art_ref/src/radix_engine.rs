@@ -1066,6 +1066,8 @@ impl Database {
                 )));
             }
         }
+        // (a read-only open is refused unless the store was closed cleanly)
+        alloc.set_prior_shutdown(sal::shutdown_record::PriorShutdown::Clean);
         Ok(Database {
             alloc: Arc::new(alloc),
             threads: None,
@@ -1139,6 +1141,25 @@ impl Database {
     /// through a session.
     pub fn allocator(&self) -> &Allocator {
         &self.alloc
+    }
+    /// C++ `database::health()`: the store's health figures, read passively
+    /// (see [`sal::health`]): relaxed loads of atomics in the mapped header and
+    /// `session_ops.bin`; no segment is read, no lock taken, nothing
+    /// allocated, the filesystem not asked. Any thread, while writers and the
+    /// compactor run.
+    pub fn health(&self) -> sal::StoreHealth {
+        self.alloc.health()
+    }
+    /// C++ `database::health_segments()`: the meta of the first `out.len()`
+    /// segments, for a map of the segments. Returns how many were written.
+    pub fn health_segments(&self, out: &mut [sal::SegmentHealth]) -> usize {
+        self.alloc.health_segments(out)
+    }
+    /// A handle that samples the same figures without this value (and without
+    /// whatever lock its owner keeps it behind): for a sampler thread. It
+    /// answers `None` once the database has been dropped.
+    pub fn health_reader(&self) -> sal::HealthReader {
+        self.alloc.health_reader()
     }
     /// C++ `start_read_session`.
     ///

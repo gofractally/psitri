@@ -1,0 +1,4 @@
+run 0: insert 1353916  update 994719  get 3484447  next 46596819  lower_bound 4648962 ops/s
+run 1: insert 1356925  update 957762  get 3203894  next 45367548  lower_bound 4567874 ops/s
+run 2: insert 1258547  update 1001292  get 3035840  next 40822202  lower_bound 3109297 ops/s
+median: insert 1353916  update 994719  get 3203894  next 45367548  lower_bound 4567874 ops/s (sink 387000000)

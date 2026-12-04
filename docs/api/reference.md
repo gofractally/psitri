@@ -216,6 +216,22 @@ Registered typed values and typed test adapters are outside the common byte
 contract. Detect optional capabilities
 explicitly; never assume they follow from `psitri::engine<E>`.
 
+### Point read with three outcomes in the Large Engine
+
+`get(key, fn)` answers found or not found, and a key whose value is a subtree
+reads as not found; telling the two apart took a cursor (`find`, then
+`is_subtree`). `get_point(key, fn)` is the same lookup with the third answer:
+it returns `adb::point_result::found` after calling `fn(bytes)` (the view is
+valid only inside `fn`), `not_found`, or `subtree` without calling `fn`. It
+positions no cursor (a cursor it is called on keeps its position) and is
+counted as `get(key, fn)` is: `cursor.get` on a cursor or a tree, `txn.get` on
+a transaction, a tree handle, a frame or a detached write transaction. A typed
+value throws `sal_art_ref::invalid_type`, as in `get`. It is an optional
+capability (`adb::point_reader<T>`), not part of `psitri::engine<E>`. In Rust:
+`get_point_with(key, callback)` and `get_point_into(key, &mut Vec<u8>)`
+returning `PointRead` (`adb::PointReader`), on `Tree`, `Cursor`, `Transaction`,
+`RootEditor` and `WriteTransaction`.
+
 ### Typed values in the Large Engine
 
 A typed value is a type number (1 to 65,534) and a token of at most 256 bytes,

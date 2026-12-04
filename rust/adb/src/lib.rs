@@ -343,6 +343,40 @@ pub trait RangeReader {
     }
 }
 
+/// C++ `adb::point_result`: what a point read with three outcomes found at a
+/// key ([`PointReader`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum PointRead {
+    /// No such key.
+    NotFound = 0,
+    /// The key holds bytes: the callback was called with them.
+    Found = 1,
+    /// The key holds a nested tree: the callback was not called.
+    Subtree = 2,
+}
+
+/// C++ `adb::point_reader`: the point read with three outcomes, an optional
+/// capability like [`RangeReader`]. `get_with` answers found or not, and a key
+/// that holds a subtree reads as not found; this says which, at the cost of
+/// `get_with` and without positioning a cursor.
+pub trait PointReader {
+    type Error;
+    /// C++ `get_point(key, callback)`. The callback is called once with the
+    /// whole value, for [`PointRead::Found`] only; the bytes are lent for the
+    /// length of the call.
+    fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead, Self::Error>;
+    /// The same into the caller's buffer: on [`PointRead::Found`] `out` is
+    /// cleared and holds the value (its capacity is kept: no allocation when
+    /// it is large enough); otherwise `out` is left as it was.
+    fn get_point_into(&self, key: &[u8], out: &mut Vec<u8>) -> Result<PointRead, Self::Error> {
+        self.get_point_with(key, |v| {
+            out.clear();
+            out.extend_from_slice(v);
+        })
+    }
+}
+
 /// C++ `adb::range_cursor`: [`RangeReader`]'s point reads on a cursor's
 /// snapshot, and ranges of the value at the cursor's position.
 ///

@@ -59,6 +59,7 @@ namespace sal_art_ref::radix
    using bytes      = std::span<const uint8_t>;
    using key_view   = std::string_view;
    using value_view = std::string_view;
+   using adb::point_result;  // get_point: not_found / found / subtree
 
    // Profile defaults retain Heart's baseline; other SAL settings remain available.
    struct runtime_config : sal::runtime_config
@@ -3621,28 +3622,33 @@ namespace sal_art_ref::radix
       }
 
       // Page-model static point lookup: lower-bound route + in-page fingerprint find. Subtree
-      // values read as not-found (use is_subtree()/get_subtree()), matching find_in.
+      // values read as not-found (use is_subtree()/get_subtree()), matching find_in; a caller
+      // that passes `subtree` is told which of the two a false return was (get_point).
       static bool page_find_value(sal::allocator_session& ses, ptr_address root, bytes kb,
-                                  value_detail::stored_value& out)
+                                  value_detail::stored_value& out, bool* subtree = nullptr)
       {
          const leaf_page* pg = route_to_page(ses, root, kb, nullptr, nullptr);
          const int idx = pg->find(kb.data(), uint32_t(kb.size()), kvres(ses));
          if (idx < 0) return false;
-         return page_value(ses, pg, uint32_t(idx), out);
+         return page_value(ses, pg, uint32_t(idx), out, subtree);
       }
       static bool page_value(sal::allocator_session& ses, const leaf_page* pg, uint32_t idx,
-                             value_detail::stored_value& out)
+                             value_detail::stored_value& out, bool* subtree = nullptr)
       {
+         const auto is_a_subtree = [subtree] {
+            if (subtree) *subtree = true;
+            return false;
+         };
          const inline_value* iv = pg->record(idx);
          if (inline_value::external_value(iv->value_type))
          {
             const auto addr = pg->external_addr(idx);
             const auto& record = *ses.get_ref<key_val_node>(addr).obj();
-            if (record.is_subtree()) return false;
+            if (record.is_subtree()) return is_a_subtree();
             out = value_detail::from_external(record, addr);
             return true;
          }
-         if (iv->is_subtree()) return false;
+         if (iv->is_subtree()) return is_a_subtree();
          const std::string_view stored{reinterpret_cast<const char*>(iv->data + iv->suffix_len),
                                        iv->value_len};
          if (iv->is_typed()) [[unlikely]]
@@ -4127,7 +4133,7 @@ namespace sal_art_ref::radix
          //   cursor_seek         seek_begin seek_last first last seek
          //   cursor_lower_bound  lower_bound          cursor_upper_bound  upper_bound
          //   cursor_find         find                 cursor_next / cursor_prev  next / prev
-         //   cursor_get          get get_any          cursor_value  value get_value
+         //   cursor_get          get get_any get_point  cursor_value  value get_value
          //                                            pinned_value value_any
          //   cursor_value_size   value_size           cursor_count_keys  count_keys
          void count_(sal::mapped_memory::session_operation op) const noexcept
@@ -4332,6 +4338,51 @@ namespace sal_art_ref::radix
             auto value = value_detail::read(ses(), stored, offset, length, pin);
             fn(value.view());
             return true;
+         }
+         // ── the point read with three outcomes (gofractally/psibase#2402) ── What get(k, fn)
+         // does, with the one answer it cannot give: a key that holds a subtree is reported
+         // as point_result::subtree (fn is not called) instead of as not found. The descent,
+         // the read lock and the count (cursor_get) are those of get(k, fn); the cursor is
+         // not positioned and keeps the position it had. fn(value_view) is called with the
+         // whole value, valid only inside fn. A typed value throws invalid_type, as in get.
+         template <class F>
+            requires adb::detail::value_callback<F>
+         point_result get_point(key_view k, F&& fn)
+         {
+            count_(sal::mapped_memory::session_operation::cursor_get);
+            return get_point_(k, std::forward<F>(fn));
+         }
+         template <class F>
+            requires adb::detail::value_callback<F>
+         point_result get_point_(key_view k, F&& fn)
+         {
+            if (_root.address() == sal::null_ptr_address) return point_result::not_found;
+            std::optional<sal::read_lock> pin(rlock());
+            value_detail::stored_value stored;
+            if (_t->_page_mode) [[likely]]
+            {
+               bool subtree = false;
+               if (!page_find_value(ses(), _root.address(), as_bytes(k), stored, &subtree))
+                  return subtree ? point_result::subtree : point_result::not_found;
+            }
+            else if (!find_in(ses(), _root.address(), as_bytes(k), stored.bytes))
+            {
+               // The legacy (pre-page) layouts' lookup cannot say why it missed: ask a
+               // cursor of its own, on a miss only. The page layout never comes here.
+               pin.reset();
+               cursor probe(*this);
+               return probe.find_(k) && probe._is_subtree ? point_result::subtree
+                                                          : point_result::not_found;
+            }
+            value_detail::require_bytes(stored);
+            if (stored.directory == sal::null_ptr_address)
+            {
+               fn(stored.bytes);
+               return point_result::found;
+            }
+            auto value = value_detail::read(ses(), stored, 0, adb::read_all, pin);
+            fn(value.view());
+            return point_result::found;
          }
          // ── reads of a value of ANY kind ── fn(uint16_t typenum, value_view bytes): typenum 0
          // with the plain bytes, or a typed value's type number with its token. A subtree
@@ -5199,6 +5250,14 @@ namespace sal_art_ref::radix
             c.count_(op);
             return c.get_any_(k, std::forward<F>(f));
          }
+         template <class F>
+         point_result get_point_as(session_op op, key_view k, F&& f) const
+         {
+            if (_root == sal::null_ptr_address) return point_result::not_found;
+            cursor c = make_cursor();
+            c.count_(op);
+            return c.get_point_(k, std::forward<F>(f));
+         }
 
         public:
          read_handle()                          = default;
@@ -5241,6 +5300,13 @@ namespace sal_art_ref::radix
          bool get_any(key_view k, F&& f) const
          {
             return get_any_as(session_op::cursor_get, k, std::forward<F>(f));
+         }
+         /// The point read with three outcomes (see cursor::get_point).
+         template <class F>
+            requires adb::detail::value_callback<F>
+         point_result get_point(key_view k, F&& f) const
+         {
+            return get_point_as(session_op::cursor_get, k, std::forward<F>(f));
          }
       };
       // psitri-compatible OWNING tree handle: what get_root/get_subtree/get_tree return and what
@@ -5287,6 +5353,14 @@ namespace sal_art_ref::radix
             c.count_(op);
             return c.get_any_(k, std::forward<F>(fn));
          }
+         template <class F>
+         point_result get_point_as(session_op op, key_view k, F&& fn) const
+         {
+            if (!_root) return point_result::not_found;
+            cursor c(_t, _root.address());
+            c.count_(op);
+            return c.get_point_(k, std::forward<F>(fn));
+         }
 
         public:
          tree()                       = default;
@@ -5329,6 +5403,13 @@ namespace sal_art_ref::radix
          bool get_any(key_view k, F&& fn) const
          {
             return get_any_as(session_op::cursor_get, k, std::forward<F>(fn));
+         }
+         /// The point read with three outcomes (see cursor::get_point).
+         template <class F>
+            requires adb::detail::value_callback<F>
+         point_result get_point(key_view k, F&& fn) const
+         {
+            return get_point_as(session_op::cursor_get, k, std::forward<F>(fn));
          }
       };
       // The last COMMITTED root, acquired from SAL's table (retain under the per-root shared lock).
@@ -5549,6 +5630,10 @@ namespace sal_art_ref::radix
          template <class F>
             requires std::invocable<F, uint16_t, value_view>
          bool get_any(key_view k, F&& f) const { return handle().get_any_as(sal::mapped_memory::session_operation::txn_get, k, std::forward<F>(f)); }
+         /// The point read with three outcomes (see cursor::get_point), counted as txn_get.
+         template <class F>
+            requires adb::detail::value_callback<F>
+         point_result get_point(key_view k, F&& f) const { return handle().get_point_as(sal::mapped_memory::session_operation::txn_get, k, std::forward<F>(f)); }
       };
 
       // A transaction over one or more roots. Owns a primary tree_handle (the root at
@@ -5696,6 +5781,10 @@ namespace sal_art_ref::radix
          template <class F>
             requires std::invocable<F, uint16_t, value_view>
          bool get_any(key_view k, F&& f) const { return _primary.get_any(k, std::forward<F>(f)); }
+         /// The point read with three outcomes (see cursor::get_point), counted as txn_get.
+         template <class F>
+            requires adb::detail::value_callback<F>
+         point_result get_point(key_view k, F&& f) const { return _primary.get_point(k, std::forward<F>(f)); }
 
          // ── additional roots (multi-root transaction) ──
          tree_handle& open_root(uint32_t idx)
@@ -5838,6 +5927,9 @@ namespace sal_art_ref::radix
          template <class F>
             requires adb::detail::value_callback<F>
          bool get(key_view k, F&& fn, uint64_t offset = 0, uint64_t length = adb::read_all) const { return _tx->get(k, std::forward<F>(fn), offset, length); }
+         template <class F>
+            requires adb::detail::value_callback<F>
+         point_result get_point(key_view k, F&& fn) const { return _tx->get_point(k, std::forward<F>(fn)); }
          void commit() noexcept { _sp = {}; _active = false; }  // keep working + children
          void abort() noexcept
          {
@@ -5918,6 +6010,10 @@ namespace sal_art_ref::radix
          template <class F>
             requires std::invocable<F, uint16_t, value_view>
          bool get_any(key_view k, F&& f) const { return _wt.get_any_as(sal::mapped_memory::session_operation::txn_get, k, std::forward<F>(f)); }
+         /// The point read with three outcomes (see cursor::get_point), counted as txn_get.
+         template <class F>
+            requires adb::detail::value_callback<F>
+         point_result get_point(key_view k, F&& fn) const { return _wt.get_point_as(sal::mapped_memory::session_operation::txn_get, k, std::forward<F>(fn)); }
          // hand off the built (owning) tree. Not one a refused write may have left half
          // changed (see radix_tree::mutate_root): that tree is dropped.
          tree get_tree()

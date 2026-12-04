@@ -95,7 +95,7 @@ use crate::{EngineConfig, EngineTransaction, OpenMode, SyncMode};
 use adb::{
     AbortableTransaction, KvCursor, KvDatabase, KvEngine, KvReadSession, KvTransaction, KvTree,
     KvWriteSession, KvWriter, MergeableCursor, MultiRootTransaction, OpenableDatabase,
-    RangeCursor, RangeReader, RootHandle, READ_ALL,
+    PointReader, RangeCursor, RangeReader, RootHandle, READ_ALL,
 };
 use sal::SessionOperation as Op;
 use sal::{Error, PtrAddress, Reader, Result, RuntimeConfig, NULL_PTR_ADDRESS};
@@ -107,6 +107,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::time::Duration;
 
+/// What [`Tree::get_point_with`] and its like answer (C++ `adb::point_result`).
+pub use adb::PointRead;
 pub use sal::{CompactStats, StorageBound, StorageFull, StorageUsage};
 /// The health figures ([`Database::health`], [`Database::health_reader`]) and
 /// the kinds of operation they count.
@@ -267,14 +269,14 @@ fn this_thread() -> u64 {
 ///
 /// | kind | operations |
 /// |---|---|
-/// | `CursorGet` | `get*`, `get_any` of a tree and of a cursor |
+/// | `CursorGet` | `get*`, `get_any`, `get_point*` of a tree and of a cursor |
 /// | `CursorFind` | `Tree::get_subtree` |
 /// | `CursorSeek` | `seek_begin`, `seek_last` |
 /// | `CursorLowerBound`, `CursorUpperBound` | `lower_bound`, `upper_bound` |
 /// | `CursorNext`, `CursorPrev` | `next`, `prev` |
 /// | `CursorValue` | `value*`, `get_value*` |
 /// | `CursorValueSize` | `value_size` |
-/// | `TxnGet` | `get*`, `get_any` of a transaction or an editor |
+/// | `TxnGet` | `get*`, `get_any`, `get_point*` of a transaction or an editor |
 /// | `TxnUpsert` | `upsert`, `upsert_typed`, `upsert_subtree` |
 /// | `TxnRemove`, `TxnRemoveRangeCounted` | `remove`, `remove_range_counted` |
 ///
@@ -1198,6 +1200,24 @@ impl Tree {
         self.get_range_with(key, |v| result = Some(v.to_vec()), offset, length)?;
         Ok(result)
     }
+    /// C++ `get_point(key, callback)`: the point read with three outcomes.
+    /// What `get_with` does, and a key that holds a nested tree is
+    /// [`PointRead::Subtree`] (the callback is not called) instead of not
+    /// found. No cursor, and counted as `get_with` is.
+    pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+        let tree = self.attached()?;
+        read_point(&tree.session, Op::CursorGet, tree.address(), key, callback)
+    }
+    /// [`Self::get_point_with`] into the caller's buffer: on
+    /// [`PointRead::Found`] `out` is cleared and holds the value (one copy,
+    /// and no allocation when its capacity is enough); otherwise `out` is
+    /// left as it was.
+    pub fn get_point_into(&self, key: &[u8], out: &mut Vec<u8>) -> Result<PointRead> {
+        self.get_point_with(key, |v| {
+            out.clear();
+            out.extend_from_slice(v);
+        })
+    }
     /// C++ `get_subtree(key)`: the nested tree stored under `key`, held.
     pub fn get_subtree(&self, key: &[u8]) -> Result<Option<Tree>> {
         let tree = self.attached()?;
@@ -1222,6 +1242,38 @@ impl Tree {
         SharedTree {
             root: self.inner.as_ref().map(|tree| tree.root().clone()),
         }
+    }
+}
+
+// The point read with three outcomes, on everything that has `get_with`.
+impl PointReader for Tree {
+    type Error = Error;
+    fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+        Tree::get_point_with(self, key, callback)
+    }
+}
+impl PointReader for Cursor {
+    type Error = Error;
+    fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+        Cursor::get_point_with(self, key, callback)
+    }
+}
+impl PointReader for Transaction {
+    type Error = Error;
+    fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+        Transaction::get_point_with(self, key, callback)
+    }
+}
+impl PointReader for RootEditor<'_> {
+    type Error = Error;
+    fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+        RootEditor::get_point_with(self, key, callback)
+    }
+}
+impl PointReader for WriteTransaction {
+    type Error = Error;
+    fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+        WriteTransaction::get_point_with(self, key, callback)
     }
 }
 
@@ -1282,6 +1334,32 @@ fn read_range(
             None => false,
         })
     })
+}
+/// The point read with three outcomes (C++ `get_point`,
+/// gofractally/psibase#2402): the lookup of a whole `get`, and a key that
+/// holds a nested tree is said to hold one. A typed value is an error, as in
+/// `get`.
+fn point_of(tree: sa::Tree<'_>, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+    Ok(match tree.get_any(key)? {
+        None => PointRead::NotFound,
+        Some(sa::Value::Bytes(bytes)) => {
+            callback(&bytes);
+            PointRead::Found
+        }
+        Some(sa::Value::Subtree(_)) => PointRead::Subtree,
+        Some(sa::Value::Typed { typenum, .. }) => {
+            return Err(Error::InvalidType { stored: typenum })
+        }
+    })
+}
+fn read_point(
+    session: &SessionCore,
+    op: Op,
+    root: PtrAddress,
+    key: &[u8],
+    callback: impl FnOnce(&[u8]),
+) -> Result<PointRead> {
+    session.read(&mut Ops::of(op), |reader| point_of(sa::Tree::at(reader, root), key, callback))
 }
 fn read_any(
     session: &Arc<SessionCore>,
@@ -1740,6 +1818,22 @@ impl Cursor {
         self.get_range_with(key, |v| result = Some(v.to_vec()), offset, length)?;
         Ok(result)
     }
+    /// C++ `get_point(key, callback)`: the point read with three outcomes on
+    /// the cursor's tree (see [`Tree::get_point_with`]). It does not move the
+    /// cursor.
+    pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+        read_point(&self.tree.session, Op::CursorGet, self.tree.address(), key, callback)
+    }
+    /// [`Self::get_point_with`] into the caller's buffer: on
+    /// [`PointRead::Found`] `out` is cleared and holds the value (one copy,
+    /// and no allocation when its capacity is enough); otherwise `out` is
+    /// left as it was.
+    pub fn get_point_into(&self, key: &[u8], out: &mut Vec<u8>) -> Result<PointRead> {
+        self.get_point_with(key, |v| {
+            out.clear();
+            out.extend_from_slice(v);
+        })
+    }
 }
 
 impl KvCursor for Cursor {
@@ -2037,6 +2131,24 @@ fn edit_remove(session: &SessionCore, slot: usize, key: &[u8]) -> Result<i32> {
     Ok(if edit(session, slot, Op::TxnRemove, |t| t.remove(key))? { 0 } else { -1 })
 }
 /// The working root of the transaction in `slot`, read under the session.
+fn edit_read_point(
+    session: &SessionCore,
+    slot: usize,
+    key: &[u8],
+    callback: impl FnOnce(&[u8]),
+) -> Result<PointRead> {
+    // One entry of the session, as edit_read_range.
+    session.with(|state| {
+        state.ws.count_operation(Op::TxnGet, 1);
+        let root = state
+            .txs
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or_else(ended)?
+            .root_address();
+        point_of(sa::Tree::at(state.ws.reader(), root), key, callback)
+    })
+}
 fn working_root(session: &SessionCore, slot: usize) -> Result<PtrAddress> {
     session.with(|state| {
         Ok(state
@@ -2235,6 +2347,22 @@ impl Transaction {
         let mut result = None;
         self.get_range_with(key, |v| result = Some(v.to_vec()), offset, length)?;
         Ok(result)
+    }
+    /// C++ `get_point(key, callback)`: the point read with three outcomes,
+    /// uncommitted writes included (see [`Tree::get_point_with`]). Counted as
+    /// `get_with` is.
+    pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+        edit_read_point(&self.session, self.primary_slot()?, key, callback)
+    }
+    /// [`Self::get_point_with`] into the caller's buffer: on
+    /// [`PointRead::Found`] `out` is cleared and holds the value (one copy,
+    /// and no allocation when its capacity is enough); otherwise `out` is
+    /// left as it was.
+    pub fn get_point_into(&self, key: &[u8], out: &mut Vec<u8>) -> Result<PointRead> {
+        self.get_point_with(key, |v| {
+            out.clear();
+            out.extend_from_slice(v);
+        })
     }
     /// C++ `get_any(key)`.
     pub fn get_any(&self, key: &[u8]) -> Result<Option<AnyValue>> {
@@ -2488,6 +2616,20 @@ impl RootEditor<'_> {
         self.get_range_with(key, |v| result = Some(v.to_vec()), offset, length)?;
         Ok(result)
     }
+    /// C++ `get_point(key, callback)` (see [`Tree::get_point_with`]).
+    pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+        edit_read_point(&self.tx.session, self.slot()?, key, callback)
+    }
+    /// [`Self::get_point_with`] into the caller's buffer: on
+    /// [`PointRead::Found`] `out` is cleared and holds the value (one copy,
+    /// and no allocation when its capacity is enough); otherwise `out` is
+    /// left as it was.
+    pub fn get_point_into(&self, key: &[u8], out: &mut Vec<u8>) -> Result<PointRead> {
+        self.get_point_with(key, |v| {
+            out.clear();
+            out.extend_from_slice(v);
+        })
+    }
     /// A cursor on this root as the transaction has changed it so far.
     pub fn snapshot_cursor(&self) -> Result<Cursor> {
         edit_cursor(&self.tx.session, self.slot()?)
@@ -2579,6 +2721,20 @@ impl WriteTransaction {
         let mut result = None;
         self.get_with(key, |v| result = Some(v.to_vec()))?;
         Ok(result)
+    }
+    /// C++ `get_point(key, callback)` (see [`Tree::get_point_with`]).
+    pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+        edit_read_point(&self.session, self.slot()?, key, callback)
+    }
+    /// [`Self::get_point_with`] into the caller's buffer: on
+    /// [`PointRead::Found`] `out` is cleared and holds the value (one copy,
+    /// and no allocation when its capacity is enough); otherwise `out` is
+    /// left as it was.
+    pub fn get_point_into(&self, key: &[u8], out: &mut Vec<u8>) -> Result<PointRead> {
+        self.get_point_with(key, |v| {
+            out.clear();
+            out.extend_from_slice(v);
+        })
     }
     /// A cursor on the tree as edited so far.
     pub fn snapshot_cursor(&self) -> Result<Cursor> {

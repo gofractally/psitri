@@ -157,6 +157,15 @@ namespace adb
       { reader.get(key, [](std::string_view) {}, offset, length) } -> std::same_as<bool>;
    };
 
+   // Optional three-outcome point read: found (the callback gets the bytes), not
+   // found, or the key holds a subtree (the callback is not called). Not part of
+   // the base concepts, as above: an engine without subtrees or without a cheaper
+   // way to tell than a cursor need not offer it.
+   template <class R>
+   concept point_reader = requires(R& reader, std::string_view key) {
+      { reader.get_point(key, [](std::string_view) {}) } -> std::same_as<point_result>;
+   };
+
    template <class C>
    concept range_cursor = mergeable_cursor<C> && range_reader<C> &&
        requires(C& cur, uint64_t offset, uint64_t length) {

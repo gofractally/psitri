@@ -12,6 +12,17 @@ namespace adb
 {
    inline constexpr uint64_t read_all = std::numeric_limits<uint64_t>::max();
 
+   /// What a point read with three outcomes found at a key (the optional
+   /// point_reader capability, concepts.hpp): get(key, fn) answers found or not,
+   /// and a key that holds a subtree reads as not found; get_point(key, fn) says
+   /// which, without positioning a cursor. The callback runs for `found` only.
+   enum class point_result : uint8_t
+   {
+      not_found = 0,
+      found     = 1,
+      subtree   = 2,
+   };
+
    namespace detail
    {
       template <class F>

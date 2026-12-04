@@ -40,6 +40,7 @@ if(SAL_ART_REF_BUILD_TESTS)
         test/typed_value_tests.cpp
         test/review_fixes_tests.cpp
         test/health_tests.cpp
+        test/point_read_tests.cpp
     )
     target_link_libraries(sal_art_ref-tests
         PRIVATE

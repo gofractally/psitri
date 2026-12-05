@@ -108,6 +108,13 @@ impl ControlBlock {
             if !cur.active() && cur.pending_cache() {
                 return;
             }
+            // Nothing to clear: no store. The decay sweep calls this for every
+            // control block once per window, and a compare-exchange that
+            // succeeds is a store even of the same value: it would dirty every
+            // control block page, to be written back, for nothing.
+            if !cur.active() && !cur.pending_cache() {
+                return;
+            }
             let updated = expected & !(3u64 << 62);
             match self
                 .data
@@ -324,6 +331,37 @@ impl core::fmt::Debug for ControlBlockData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decay sweep visits every control block once per window: one whose
+    /// bits are clear (nearly all of them) must not be stored to, or every
+    /// page of control blocks is dirtied and written back for nothing. The
+    /// word is on a page that is then made read-only: a store would fault.
+    #[test]
+    #[cfg(unix)]
+    fn clearing_bits_that_are_clear_does_not_write() {
+        // SAFETY: a private anonymous page of our own, unmapped at the end.
+        unsafe {
+            let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let page = libc::mmap(
+                core::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(page, libc::MAP_FAILED);
+            let cb = &*(page as *const ControlBlock);
+            cb.data.store(ControlBlockData::from_fields(3, 9, 4242, false, false).0, Relaxed);
+            let custom = &*((page as *const ControlBlock).add(1));
+            custom.data.store(ControlBlockData::from_fields(1, 0, 7, false, true).0, Relaxed);
+            assert_eq!(libc::mprotect(page, size, libc::PROT_READ), 0);
+            cb.clear_pending_cache();
+            custom.clear_pending_cache();
+            assert_eq!(cb.data.load(Relaxed), ControlBlockData::from_fields(3, 9, 4242, false, false).0);
+            assert_eq!(libc::munmap(page, size), 0);
+        }
+    }
 
     /// The read cache's two bits: the first sampled read sets `active`, the
     /// second sets `pending_cache` and is the one that queues the address;

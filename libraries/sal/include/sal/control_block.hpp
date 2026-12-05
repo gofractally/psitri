@@ -289,6 +289,12 @@ namespace sal
             // Preserve custom CB marker: {active=0, pending_cache=1}
             if (!updated.active && updated.pending_cache)
                return;
+            // Nothing to clear: no store. The decay sweep calls this for every
+            // control block once per window, and a compare-exchange that
+            // succeeds is a store even of the same value: it would dirty every
+            // control block page, to be written back, for nothing.
+            if (!updated.active && !updated.pending_cache)
+               return;
             updated.set_active(false);
             updated.set_pending_cache(false);
          } while (

@@ -702,6 +702,7 @@ impl Allocator {
             })),
         };
         this.store_config(&cfg);
+        this.health.set_max_database_size(cfg.max_database_size);
         this.reset_process_state();
         // (zeroed at open like the sessions' bytes written; and what this open
         // asked for and was granted of address space, for the health figures)
@@ -749,6 +750,7 @@ impl Allocator {
                 cfg.min_free_disk_space,
                 address_space,
             );
+            self.health.set_max_database_size(cfg.max_database_size);
         }
     }
     /// Whether the store was opened read-only.
@@ -1087,6 +1089,9 @@ impl Allocator {
             room = room.min(u.disk_free_bytes.saturating_sub(keep) / SEGMENT_SIZE);
         }
         u.room_segments = room;
+        // for the health figures: what the compactor's pass for a store that
+        // cannot grow goes by, as it was last worked out
+        self.health.publish_no_room(room == 0);
         u
     }
     /// What admission compares: segments free and not promised, and segments
@@ -1169,7 +1174,7 @@ impl Allocator {
     /// The thresholds this port's compactor goes by now, in bytes, as
     /// [`crate::compactor::qualifies`] takes them.
     pub fn compact_thresholds_now(&self) -> crate::compactor::CompactThresholds {
-        crate::health::thresholds_in_force(self.header)
+        self.health.thresholds_now()
     }
     /// One writer (the compactor): a load and a store, no locked add.
     pub(crate) fn add_compactor_bytes_copied(&self, bytes: u64) {

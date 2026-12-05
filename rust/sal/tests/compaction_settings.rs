@@ -197,6 +197,7 @@ fn qualifies_cases() {
     let t = CompactThresholds {
         unpinned_bytes: 16 * MIB,
         pinned_bytes: 4 * MIB,
+        cannot_grow_bytes: 0,
     };
     let seg_bytes = SEGMENT_SIZE as u32;
     let m16 = (16 * MIB) as u32;
@@ -240,12 +241,32 @@ fn qualifies_cases() {
     let most = CompactThresholds {
         unpinned_bytes: whole,
         pinned_bytes: whole,
+        cannot_grow_bytes: 0,
     };
     assert_eq!(whole, SEGMENT_SIZE - 64);
     assert_eq!(whole, WHOLLY_FREED_BYTES);
     assert!(qualifies(1, whole as u32, READ_ONLY, 0, &most));
     assert!(!qualifies(1, whole as u32 - 128, READ_ONLY, 0, &most));
     assert!(qualifies(1, whole as u32, READ_ONLY | PINNED, 0, &most));
+    // A store that cannot grow: from 64 KiB of freed space on, whatever the
+    // kind; the state word decides as before.
+    let full = CompactThresholds {
+        cannot_grow_bytes: sal::DEADEST_MIN_FREED_BYTES,
+        ..t
+    };
+    assert_eq!(sal::DEADEST_MIN_FREED_BYTES, 64 * 1024);
+    assert!(qualifies(1, 64 * 1024, READ_ONLY, 0, &full));
+    assert!(!qualifies(1, 64 * 1024 - 1, READ_ONLY, 0, &full));
+    assert!(qualifies(1, 64 * 1024, READ_ONLY | PINNED, 0, &full));
+    assert!(!qualifies(1, seg_bytes, ACTIVE, 0, &full));
+    assert!(!qualifies(1, seg_bytes, READ_ONLY | PENDING, 0, &full));
+    assert!(!qualifies(1, 64 * 1024, READ_ONLY, 0, &t)); // can grow
+    // what each pass goes by
+    assert_eq!(full.for_threshold_pass(), t);
+    let deadest = CompactThresholds::for_deadest_pass();
+    assert!(qualifies(1, 64 * 1024, READ_ONLY, 0, &deadest));
+    assert!(!qualifies(1, 64 * 1024 - 1, READ_ONLY, 0, &deadest));
+    assert!(!qualifies(1, seg_bytes, QUEUED, 0, &deadest));
     // MiB to bytes
     assert_eq!(compact_threshold_bytes(0), 0);
     assert_eq!(compact_threshold_bytes(16), 16 * MIB);
@@ -256,11 +277,11 @@ fn qualifies_cases() {
     // this port: one of the two for every segment, by whether a pinned cache is configured
     assert_eq!(
         sal::effective_thresholds(16, 4, false),
-        CompactThresholds { unpinned_bytes: 16 * MIB, pinned_bytes: 16 * MIB }
+        CompactThresholds { unpinned_bytes: 16 * MIB, pinned_bytes: 16 * MIB, cannot_grow_bytes: 0 }
     );
     assert_eq!(
         sal::effective_thresholds(16, 4, true),
-        CompactThresholds { unpinned_bytes: 4 * MIB, pinned_bytes: 4 * MIB }
+        CompactThresholds { unpinned_bytes: 4 * MIB, pinned_bytes: 4 * MIB, cannot_grow_bytes: 0 }
     );
 }
 
@@ -549,6 +570,9 @@ fn health_reports_the_address_space_asked_for_and_granted() {
         assert_eq!(h.address_space_asked_bytes, 64 * GIB);
         assert_eq!(h.address_space_granted_bytes, 16 * GIB);
         assert!(h.address_space_granted_bytes < h.address_space_asked_bytes);
+        // refused, but not capped below the configured size: 16 GiB hold the 1 GiB limit
+        assert_eq!(h.max_database_size_bytes, GIB);
+        assert!(h.address_space_granted_bytes >= h.max_database_size_bytes);
         // the usable size is capped by what was granted
         assert_eq!(a.storage().address_space_bytes, 16 * GIB);
         // and the store works
@@ -565,6 +589,24 @@ fn health_reports_the_address_space_asked_for_and_granted() {
         close(a);
     }
     {
+        // Capped below the configured size: the system grants less than the
+        // limit. granted < asked AND granted < max_database_size_bytes is that
+        // condition.
+        sal::testing_refuse_address_space_above(512 * MIB);
+        let a = open(&dir, cfg, OpenMode::OpenExisting);
+        sal::testing_refuse_address_space_above(0);
+        let h = through_reader(&a);
+        assert_eq!(h.address_space_asked_bytes, 64 * GIB);
+        assert_eq!(h.address_space_granted_bytes, 512 * MIB);
+        assert_eq!(h.max_database_size_bytes, GIB);
+        assert!(
+            h.address_space_granted_bytes < h.address_space_asked_bytes
+                && h.address_space_granted_bytes < h.max_database_size_bytes
+        );
+        assert_eq!(a.storage().address_space_bytes, 512 * MIB);
+        close(a);
+    }
+    {
         // a read-only open reserves nothing: it reports what the last
         // read-write owner recorded
         // (the shutdown record is the engine's to write; a read-only open asks for it)
@@ -572,9 +614,11 @@ fn health_reports_the_address_space_asked_for_and_granted() {
         let a = Allocator::open_read_only(&dir.0).unwrap();
         let h = a.health();
         assert_eq!(h.address_space_asked_bytes, 64 * GIB);
-        assert_eq!(h.address_space_granted_bytes, 64 * GIB);
+        assert_eq!(h.address_space_granted_bytes, 512 * MIB);
         assert_eq!(h.segment_bytes, SEGMENT_SIZE);
         assert_eq!(h.compact_unpinned_threshold_bytes, 16 * MIB);
+        // and its configuration cannot be changed
+        assert!(a.set_compact_thresholds(8, 8).is_err());
     }
 }
 
@@ -680,4 +724,72 @@ fn the_compactors_copied_bytes_are_what_it_moved_and_zero_after_a_reopen() {
         assert_eq!(through_reader(&a).compactor_bytes_copied, 0);
         close(a);
     }
+}
+
+/// On a store that cannot grow the compactor goes by the cannot-grow clause of
+/// `sal::qualifies`, and so does the health figures' count: the two agree on
+/// a full store too.
+#[test]
+fn health_and_the_compactor_agree_on_a_store_that_cannot_grow() {
+    let dir = Scratch::new("full");
+    let size;
+    {
+        // Seven whole segments and the writer's: the first two emptied and
+        // given back (free segments inside the file), half of the others dead.
+        let a = open(&dir, config(32, 32), OpenMode::CreateNew);
+        let mut ses = AllocatorSession::new(&a).unwrap();
+        let mut f = fill(&a, &mut ses, 7);
+        let whole: Vec<u32> = f.by_segment.keys().copied().filter(|&s| s != f.active).collect();
+        for (i, seg) in whole.iter().enumerate() {
+            let objects = f.by_segment.get_mut(seg).unwrap();
+            let keep = if i < 2 { 0 } else { objects.len() / 2 };
+            for o in objects.split_off(keep) {
+                ses.release(o).unwrap();
+            }
+        }
+        ses.sync(SyncType::None, &[]).unwrap();
+        ses.release_read_lock();
+        let stats = a.compact_now(WHOLLY_FREED_BYTES as u32).unwrap();
+        assert_eq!((stats.segments, stats.bytes_moved), (2, 0));
+        assert_eq!(a.health().segments_free, 2);
+        size = a.health().store_bytes;
+        ses.finish().unwrap();
+        close(a);
+    }
+    // Opened again with the size it has as its limit: it cannot grow.
+    let cfg = RuntimeConfig {
+        max_database_size: size as i64,
+        ..config(32, 32)
+    };
+    let a = open(&dir, cfg, OpenMode::OpenExisting);
+    assert_eq!(a.storage().room_segments, 0);
+    let t = a.compact_thresholds_now();
+    assert_eq!(t.cannot_grow_bytes, sal::DEADEST_MIN_FREED_BYTES);
+    let h = through_reader(&a);
+    assert_eq!(h.max_database_size_bytes, size);
+    assert_eq!(h.segments_compactable, count_qualifying(&a));
+    assert!(h.segments_compactable >= 5, "{h:?}");
+    // by the thresholds alone (32 MiB) none would qualify
+    let by_threshold = t.for_threshold_pass();
+    assert_eq!(
+        segments(&a)
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| qualifies(*i as u32, s.freed, s.flags, 0, &by_threshold))
+            .count(),
+        0
+    );
+    // and the compactor takes them: space comes back without the store growing
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    assert!(
+        eventually(|| {
+            let h = a.health();
+            h.compactor_bytes_copied > 0 && h.segments_free + h.segments_pending >= 3
+        }),
+        "{:?}",
+        a.health()
+    );
+    assert_eq!(a.health().store_bytes, size);
+    assert!(bg.stop());
+    close(a);
 }

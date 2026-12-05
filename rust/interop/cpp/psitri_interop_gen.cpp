@@ -1407,6 +1407,8 @@ namespace
       std::printf("compactor_bytes_copied=%llu\n", (unsigned long long)h.compactor_bytes_copied);
       std::printf("syncs=%llu\n", (unsigned long long)h.syncs);
       std::printf("sync_padding_bytes=%llu\n", (unsigned long long)h.sync_padding_bytes);
+      std::printf("max_database_size_bytes=%llu\n",
+                  (unsigned long long)h.max_database_size_bytes);
       for (size_t i = 0; i < h.operations.size(); ++i)
          std::printf("op.%s=%llu\n", std::string(sal::mapped_memory::session_operation_names[i]).c_str(),
                      (unsigned long long)h.operations[i]);

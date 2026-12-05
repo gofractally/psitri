@@ -123,8 +123,18 @@ impl Allocator {
         let mut ses = AllocatorSession::new(self)?;
         let mut stats = CompactStats::default();
         // the segments there are now: not the ones this pass fills
+        // (`qualifies` decides, with the caller's threshold for both kinds)
+        let thresholds = CompactThresholds {
+            unpinned_bytes: min_freed as u64,
+            pinned_bytes: min_freed as u64,
+            cannot_grow_bytes: 0,
+        };
+        let now_ms = crate::allocator::now_msec();
         let candidates: Vec<u32> = (0..self.segment_count() as u32)
-            .filter(|&seg| self.may_compact(seg) && self.segment_freed_space(seg) >= min_freed)
+            .filter(|&seg| {
+                let flags = self.meta_flags(seg).load(core::sync::atomic::Ordering::Acquire);
+                qualifies(seg, self.segment_freed_space(seg), flags, now_ms, &thresholds)
+            })
             .collect();
         let mut result = Ok(());
         for seg in candidates {
@@ -163,7 +173,35 @@ fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
 pub struct CompactThresholds {
     pub unpinned_bytes: u64,
     pub pinned_bytes: u64,
+    /// Not 0 while the store cannot grow: space is then what is short, not
+    /// write volume, and a segment qualifies from this much freed space on,
+    /// whatever its kind ([`DEADEST_MIN_FREED_BYTES`];
+    /// `compact_deadest_segments` takes the deadest of them). 0: the store can
+    /// grow, the thresholds above decide alone.
+    pub cannot_grow_bytes: u64,
 }
+impl CompactThresholds {
+    /// What the threshold pass goes by: the thresholds of the two kinds alone.
+    pub const fn for_threshold_pass(&self) -> CompactThresholds {
+        CompactThresholds {
+            unpinned_bytes: self.unpinned_bytes,
+            pinned_bytes: self.pinned_bytes,
+            cannot_grow_bytes: 0,
+        }
+    }
+    /// What the pass of a store that cannot grow goes by: the cannot-grow
+    /// clause alone.
+    pub const fn for_deadest_pass() -> CompactThresholds {
+        CompactThresholds {
+            unpinned_bytes: u64::MAX,
+            pinned_bytes: u64::MAX,
+            cannot_grow_bytes: DEADEST_MIN_FREED_BYTES,
+        }
+    }
+}
+/// C++ `sal::deadest_min_freed_bytes`: the least freed space from which a
+/// segment of a store that cannot grow is worth moving (64 KiB).
+pub const DEADEST_MIN_FREED_BYTES: u64 = 64 * 1024;
 
 /// C++ `sal::wholly_freed_bytes`: the freed-space count of a segment in which
 /// nothing is live: everything but its footer. (The count never reaches
@@ -203,7 +241,8 @@ pub const fn compact_threshold_bytes(mb: u32) -> u64 {
 ///
 /// Today: the state word gives the segment to the compactor (read-only and in
 /// no other state; `pinned` is beside the state) and its freed space is at or
-/// over the threshold of its kind.
+/// over the threshold of its kind, or, while the store cannot grow, at or over
+/// `thresholds.cannot_grow_bytes`.
 #[inline]
 pub const fn qualifies(
     seg: u32,
@@ -215,12 +254,13 @@ pub const fn qualifies(
     use state::segment_meta as m;
     let _ = (seg, now_ms);
     flags & !m::PINNED == m::READ_ONLY
-        && freed as u64
+        && (freed as u64
             >= if flags & m::PINNED != 0 {
                 thresholds.pinned_bytes
             } else {
                 thresholds.unpinned_bytes
             }
+            || (thresholds.cannot_grow_bytes != 0 && freed as u64 >= thresholds.cannot_grow_bytes))
 }
 
 /// The thresholds this port's compactor goes by, from the configured ones
@@ -246,6 +286,7 @@ pub const fn effective_thresholds(
     CompactThresholds {
         unpinned_bytes: bytes,
         pinned_bytes: bytes,
+        cannot_grow_bytes: 0,
     }
 }
 
@@ -260,7 +301,7 @@ fn compact_pass(
     const N: usize = 16;
     // The thresholds as they are now: loaded from the mapped configuration at
     // each pass, never kept between passes (`Allocator::set_compact_thresholds`).
-    let thresholds = alloc.compact_thresholds_now();
+    let thresholds = alloc.compact_thresholds_now().for_threshold_pass();
     let now_ms = crate::allocator::now_msec();
     let total = alloc.segment_count() as u32;
     // the N youngest (by virtual age) of the segments that qualify
@@ -308,10 +349,15 @@ fn compact_deadest_segments(
     stats: &mut CompactStats,
 ) -> Result<()> {
     const MOST: usize = 64;
+    // (`qualifies` decides here too: the clause for a store that cannot grow)
+    let thresholds = CompactThresholds::for_deadest_pass();
+    let now_ms = crate::allocator::now_msec();
     let mut dead: Vec<(u32, u32)> = (0..alloc.segment_count() as u32)
-        .filter(|&seg| alloc.may_compact(seg))
         .map(|seg| (alloc.segment_freed_space(seg), seg))
-        .filter(|&(freed, _)| freed >= 64 * 1024)
+        .filter(|&(freed, seg)| {
+            let flags = alloc.meta_flags(seg).load(core::sync::atomic::Ordering::Acquire);
+            qualifies(seg, freed, flags, now_ms, &thresholds)
+        })
         .collect();
     dead.sort_unstable_by_key(|d| core::cmp::Reverse(d.0));
     dead.truncate(MOST);

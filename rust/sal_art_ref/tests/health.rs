@@ -299,6 +299,24 @@ fn cpp_health(gen: &Path, db: &Path, log: &Path, what: &str) -> (Vec<(String, u6
 /// left out: the C++ keeps what the last writer pinned, this port clears it.
 fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
     let (cpp, cpp_map) = cpp_health(gen, db, log, what);
+    // Both read-only: neither reserves for the store nor zeroes its totals, so
+    // both report the three words the last read-write owner left in the header
+    // (144, 152, 160), whichever implementation that was: the same bytes.
+    {
+        let ro = sal::Allocator::open_read_only(db).unwrap();
+        let h = ro.health();
+        drop(ro);
+        for (name, value) in [
+            ("address_space_asked_bytes", h.address_space_asked_bytes),
+            ("address_space_granted_bytes", h.address_space_granted_bytes),
+            ("compactor_bytes_copied", h.compactor_bytes_copied),
+        ] {
+            let c = cpp.iter().find(|(n, _)| n == name).unwrap().1;
+            assert_eq!(value, c, "{what}: {name} read-only (Rust, C++)");
+        }
+        assert!(h.address_space_asked_bytes >= h.store_bytes, "{what}: {h:?}");
+        assert!(h.address_space_granted_bytes >= h.store_bytes, "{what}: {h:?}");
+    }
     let store = open(db, false);
     let rust = store.health();
     let mut rust_map = vec![SegmentHealth::default(); rust.segment_count as usize];
@@ -311,7 +329,7 @@ fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
             .unwrap_or_else(|| panic!("{what}: the C++ printed no {name}"))
             .1
     };
-    let exact: [(&str, u64); 20] = [
+    let exact: [(&str, u64); 18] = [
         ("store_bytes", rust.store_bytes),
         ("segment_count", rust.segment_count as u64),
         ("segments_free", rust.segments_free as u64),
@@ -324,21 +342,15 @@ fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
         ("recycled_queue_depth", rust.recycled_queue_depth as u64),
         ("control_block_zones", rust.control_block_zones as u64),
         ("cannot_grow", rust.cannot_grow as u64),
-        // gofractally/psitri#52. The segment size and the thresholds (both
-        // opened it with the default configuration); the address space each
-        // asked for and was granted for this store on this machine (the same
-        // rule, the same filesystem); and the totals that are zeroed at open,
-        // which neither has added to. The words themselves are read at the
-        // same offsets by both: the header's at 144, 152 and 160 and the
-        // session rows' at 200 and 208 are asserted at compile time on each
-        // side (allocator_state.hpp, session_op_stats.hpp; allocator_state.rs,
-        // health.rs).
+        // gofractally/psitri#52. The segment size, the thresholds and the
+        // configured limit (both opened it with the default configuration),
+        // and the sync totals, zeroed at open, which neither has added to.
+        // (The session rows' words at 200 and 208 are asserted at compile
+        // time on each side: session_op_stats.hpp, health.rs.)
         ("segment_bytes", rust.segment_bytes),
         ("compact_unpinned_threshold_bytes", rust.compact_unpinned_threshold_bytes),
         ("compact_pinned_threshold_bytes", rust.compact_pinned_threshold_bytes),
-        ("address_space_asked_bytes", rust.address_space_asked_bytes),
-        ("address_space_granted_bytes", rust.address_space_granted_bytes),
-        ("compactor_bytes_copied", rust.compactor_bytes_copied),
+        ("max_database_size_bytes", rust.max_database_size_bytes),
         ("syncs", rust.syncs),
         ("sync_padding_bytes", rust.sync_padding_bytes),
     ];
@@ -364,6 +376,7 @@ fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
     let cpp_thresholds = sal::CompactThresholds {
         unpinned_bytes: sal::compact_threshold_bytes(cfg.compact_unpinned_unused_threshold_mb as u32),
         pinned_bytes: sal::compact_threshold_bytes(cfg.compact_pinned_unused_threshold_mb as u32),
+        cannot_grow_bytes: 0,
     };
     assert_eq!(cpp_of("compact_unpinned_threshold_bytes"), cpp_thresholds.unpinned_bytes, "{what}");
     assert_eq!(cpp_of("compact_pinned_threshold_bytes"), cpp_thresholds.pinned_bytes, "{what}");

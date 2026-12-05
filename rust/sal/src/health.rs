@@ -258,8 +258,9 @@ pub struct StoreHealth {
     pub address_space_asked_bytes: u64,
     /// What the system granted: the same, or a half, a quarter, ... of it when
     /// it refused. The segment file cannot grow past it in this open. Less
-    /// than `address_space_asked_bytes`: the request was refused and the store
-    /// is capped below what was configured.
+    /// than `address_space_asked_bytes`: the request was refused. (Both are the
+    /// read-write owner's, in C++ too: a read-only open reports what the last
+    /// owner recorded.)
     pub address_space_granted_bytes: u64,
     /// Bytes the compactor has copied since open (the copies of what was live
     /// in the segments it compacted). Zeroed at open. `bytes_written` counts
@@ -277,6 +278,18 @@ pub struct StoreHealth {
     /// adds 64; the sync that closes a finalized segment has its region reach
     /// the segment's end and adds that tail. Zeroed at open.
     pub sync_padding_bytes: u64,
+    /// The operator's limit as configured for this open
+    /// (`RuntimeConfig::max_database_size`; on a store opened read-only, what
+    /// `set_reported_limits` was given), bytes; 32 TiB when none is configured.
+    ///
+    /// THE STORE IS CAPPED BELOW ITS CONFIGURED SIZE exactly when
+    /// `address_space_granted_bytes < address_space_asked_bytes` (the system
+    /// refused the reservation; it was halved) and
+    /// `address_space_granted_bytes < max_database_size_bytes` (what was
+    /// granted is less than the limit the operator set). The first alone is
+    /// not that (the store asks for four times its limit), nor the second
+    /// (with no limit the store asks for the filesystem's capacity).
+    pub max_database_size_bytes: u64,
 }
 
 /// C++ `sal::segment_health`: one segment's meta as it lies in the header.
@@ -315,6 +328,13 @@ pub(crate) struct HealthShared {
     limit_kind: AtomicU8,
     pub(crate) cannot_grow: AtomicBool,
     prior_shutdown: AtomicU8,
+    /// The store could not be given one more segment when the limits were last
+    /// worked out (`evaluate_limits`: `room_segments` 0). This is what
+    /// `compact_deadest_segments` goes by; `cannot_grow` is only set by a
+    /// refusal of the filesystem.
+    no_room: AtomicBool,
+    /// `max_database_size` as configured for this open.
+    max_database_size: AtomicU64,
 }
 // SAFETY: the regions are used only between `enter` and `leave` (or by the
 // allocator itself, which keeps them mapped), and only through atomics.
@@ -338,6 +358,8 @@ impl HealthShared {
             limit_kind: AtomicU8::new(HealthLimitKind::None as u8),
             cannot_grow: AtomicBool::new(false),
             prior_shutdown: AtomicU8::new(PRIOR_UNKNOWN),
+            max_database_size: AtomicU64::new(0),
+            no_room: AtomicBool::new(false),
         }
     }
     /// The limit as `evaluate_limits` just worked it out. Stored only when it
@@ -350,6 +372,24 @@ impl HealthShared {
         if self.limit_kind.load(Relaxed) != kind as u8 {
             self.limit_kind.store(kind as u8, Relaxed);
         }
+    }
+    /// Stored only when it differs (see `publish_limit`).
+    pub(crate) fn publish_no_room(&self, none: bool) {
+        if self.no_room.load(Relaxed) != none {
+            self.no_room.store(none, Relaxed);
+        }
+    }
+    pub(crate) fn set_max_database_size(&self, bytes: i64) {
+        self.max_database_size.store(bytes.max(0) as u64, Relaxed);
+    }
+    /// The thresholds in force: the configured ones as this port applies them,
+    /// and the clause of a store that cannot grow while it cannot.
+    pub(crate) fn thresholds_now(&self) -> crate::compactor::CompactThresholds {
+        let mut t = thresholds_in_force(self.header);
+        if self.cannot_grow.load(Relaxed) || self.no_room.load(Relaxed) {
+            t.cannot_grow_bytes = crate::compactor::DEADEST_MIN_FREED_BYTES;
+        }
+        t
     }
     pub(crate) fn set_prior_shutdown(&self, prior: PriorShutdown) {
         let raw = match prior {
@@ -406,8 +446,9 @@ impl HealthShared {
         out.segment_count = self.segment_count();
         // The compactor's thresholds and its decision (`compact_pass`): the same
         // loads of the mapped configuration, the same function.
-        let thresholds = thresholds_in_force(h);
+        let thresholds = self.thresholds_now();
         let now_ms = crate::allocator::now_msec();
+        out.max_database_size_bytes = self.max_database_size.load(Relaxed);
         let (unpinned_mb, pinned_mb) = configured_thresholds_mb(h);
         out.segment_bytes = SEGMENT_SIZE;
         out.compact_unpinned_threshold_bytes =

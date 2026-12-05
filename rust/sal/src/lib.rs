@@ -74,6 +74,7 @@ pub mod mapped_memory;
 pub mod mapping;
 pub mod numbers;
 pub mod pod;
+pub mod read_cache;
 pub mod recovery;
 mod segment_thread;
 pub mod shutdown_record;
@@ -99,6 +100,8 @@ pub use health::{
     SESSION_OPERATION_COUNT, SESSION_OPERATION_NAMES,
 };
 pub use location::Location;
+pub use mapped_memory::cache_difficulty::CacheTotals;
+pub use read_cache::PromoteStats;
 pub use numbers::{PtrAddress, NULL_PTR_ADDRESS};
 pub use recovery::{RecoveryHooks, RecoveryStats};
 

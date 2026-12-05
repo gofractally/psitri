@@ -161,6 +161,11 @@ pub struct AllocatorSession<'a> {
     /// once in 64 allocations, and at every sync.
     clock_ms: u64,
     clock_uses: u32,
+    /// This session's part in the read cache: its generator and its queue.
+    cache: crate::read_cache::SessionCache,
+    /// `_background`: the compactor's session. Its reads are not a user's
+    /// and are not sampled for the read cache.
+    background: bool,
     ended: bool,
 }
 
@@ -192,6 +197,8 @@ impl<'a> AllocatorSession<'a> {
             seg_promises: 0,
             clock_ms: now_msec(),
             clock_uses: 0,
+            cache: crate::read_cache::SessionCache::new(session_num),
+            background: false,
             ended: false,
         })
     }
@@ -257,7 +264,17 @@ impl<'a> AllocatorSession<'a> {
     #[inline(always)]
     pub fn reader(&self) -> Reader<'_> {
         self.ensure_locked();
-        Reader::new(self.sega, NULL_PTR_ADDRESS)
+        let reader = Reader::new(self.sega, NULL_PTR_ADDRESS);
+        if self.background {
+            reader
+        } else {
+            reader.sampling(&self.cache)
+        }
+    }
+    /// A number of the session's read-cache generator (the promoter's draw
+    /// for an object that is already hot).
+    pub(crate) fn cache_random(&self) -> u64 {
+        self.cache.draw()
     }
     /// `release_read_lock()`: gives the read lock back. Segments the compactor
     /// emptied while it was held become reusable.
@@ -1211,6 +1228,7 @@ impl<'a> AllocatorSession<'a> {
     /// (the compactor's reserve). Never refuses a writer anything it had: the
     /// compactor gives back more than it takes.
     pub(crate) fn try_ensure_background_space(&mut self, bytes: u64) -> Result<bool> {
+        self.background = true;
         if self.alloc_seg.is_some() && self.current_allocation_capacity() as u64 >= bytes {
             return Ok(true);
         }

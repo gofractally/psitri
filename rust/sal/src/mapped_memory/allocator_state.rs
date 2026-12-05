@@ -205,6 +205,12 @@ pub const OFFSET_ADDRESS_SPACE_GRANTED: usize = native!(address_space_granted);
 pub const OFFSET_COMPACTOR_BYTES_COPIED: usize = native!(compactor_bytes_copied);
 /// `_compact_thread_state` (a `segment_thread_state`: running, pid, start, last alive).
 pub const OFFSET_COMPACT_THREAD_STATE: usize = native!(compact_thread_state);
+/// The sweep that clears the read cache's bits (`read_bit_decay_thread_state`)
+/// and the control block it has got to.
+pub const OFFSET_READ_BIT_DECAY_THREAD_STATE: usize = native!(read_bit_decay_thread_state);
+pub const OFFSET_NEXT_CLEAR_READ_BIT_POSITION: usize = native!(next_clear_read_bit_position);
+const _: () = assert!(OFFSET_READ_BIT_DECAY_THREAD_STATE == 88);
+const _: () = assert!(OFFSET_NEXT_CLEAR_READ_BIT_POSITION == 112);
 pub const OFFSET_CACHE_DIFFICULTY: usize = native!(cache_difficulty_state);
 pub const OFFSET_READ_LOCK_QUEUE: usize = native!(read_lock_queue);
 pub const OFFSET_SESSION_DATA: usize = native!(session_data);

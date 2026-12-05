@@ -611,6 +611,10 @@ impl ControlBlockAlloc {
     pub fn capacity(&self) -> u32 {
         self.capacity.load(Acquire)
     }
+    /// `current_max_address_count()`: addresses of the zones there are.
+    pub fn allocated_address_count(&self) -> u64 {
+        self.capacity() as u64
+    }
     /// `ptr_alloc_header::total_allocations`: control blocks in use.
     pub fn total_allocations(&self) -> u64 {
         match &self.backing {

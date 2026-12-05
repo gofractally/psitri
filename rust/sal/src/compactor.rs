@@ -67,12 +67,20 @@ use std::time::Duration;
 /// before it closes the allocator, which needs it exclusively.
 pub struct BackgroundThreads {
     compactor: SegmentThread,
+    /// The read cache's sweep: only when the store was opened with the read
+    /// cache on.
+    decay: Option<SegmentThread>,
 }
 impl BackgroundThreads {
     /// `stop_background_threads()`: returns when the threads have ended. False
     /// when one of them had panicked.
     pub fn stop(&mut self) -> bool {
-        self.compactor.stop()
+        let decay = self.decay.as_mut().is_none_or(|thread| thread.stop());
+        self.compactor.stop() && decay
+    }
+    /// Whether the read cache's sweep thread exists.
+    pub fn has_read_cache_sweep(&self) -> bool {
+        self.decay.is_some()
     }
     /// Whether the compactor thread has ended (it ends only when stopped, or by
     /// a panic).
@@ -112,7 +120,35 @@ impl Allocator {
             move |thread| compactor_loop(&alloc, thread),
         )
         .map_err(|e| Error::io(this.dir(), e))?;
-        Ok(BackgroundThreads { compactor })
+        let decay = if this.read_cache_on() {
+            let alloc = Arc::clone(this);
+            Some(
+                SegmentThread::start(
+                    "read_bit_decay",
+                    this.header_region(),
+                    state::OFFSET_READ_BIT_DECAY_THREAD_STATE,
+                    move |thread| crate::read_cache::decay_loop(&alloc, thread),
+                )
+                .map_err(|e| Error::io(this.dir(), e))?,
+            )
+        } else {
+            None
+        };
+        Ok(BackgroundThreads { compactor, decay })
+    }
+
+    /// Runs one promotion pass of the read cache on the calling thread
+    /// ([`crate::read_cache`]): for tools and tests; the compactor thread does
+    /// it in its loop. Nothing is done when the read cache is off.
+    pub fn promote_read_cache_now(&self) -> Result<crate::read_cache::PromoteStats> {
+        let mut stats = crate::read_cache::PromoteStats::default();
+        if !self.read_cache_on() {
+            return Ok(stats);
+        }
+        let mut ses = AllocatorSession::new(self)?;
+        let result = crate::read_cache::promote_rcache_data(self, &mut ses, &mut stats);
+        let finished = ses.finish();
+        result.and(finished).map(|()| stats)
     }
 
     /// Compacts, on the calling thread, every segment that is the compactor's to
@@ -155,10 +191,21 @@ fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
         return; // all 64 session numbers are taken: nothing to compact with
     };
     let mut stats = CompactStats::default();
+    let mut promoted = crate::read_cache::PromoteStats::default();
     while thread.yield_for(Duration::ZERO) {
+        // The read cache, when it is on: what the sessions queued is moved
+        // before and after a compaction, as in the C++ loop. Off: nothing of
+        // it is done.
+        let mut worked = false;
+        if alloc.read_cache_on() {
+            worked |= crate::read_cache::promote_rcache_data(alloc, &mut ses, &mut promoted).unwrap_or(false);
+        }
         // (an error: no room to copy into, or the file could not be extended:
         // the compactor waits, it does not stop)
-        let worked = compact_pass(alloc, &mut ses, thread, &mut stats).unwrap_or(false);
+        worked |= compact_pass(alloc, &mut ses, thread, &mut stats).unwrap_or(false);
+        if alloc.read_cache_on() {
+            worked |= crate::read_cache::promote_rcache_data(alloc, &mut ses, &mut promoted).unwrap_or(false);
+        }
         let _ = alloc.recycle_segments();
         if !worked && !thread.yield_for(Duration::from_millis(1)) {
             break;
@@ -497,6 +544,70 @@ fn compact_segment_locked(
     Ok(())
 }
 
+/// Copies `obj` into the session's active segment and publishes the copy
+/// with age `vage`: what a compaction and a promotion to the read cache both
+/// do before they point the control block at it. `None`: the engine could
+/// not copy the object, and nothing was claimed.
+pub(crate) fn copy_out(
+    alloc: &Allocator,
+    ses: &mut AllocatorSession<'_>,
+    ops: &dyn crate::ObjectTypeOps,
+    cfg: &crate::RuntimeConfig,
+    obj: crate::allocator::Object<'_>,
+    header: &AllocHeader,
+    vage: u64,
+) -> Result<Option<(usize, u32)>> {
+    let address = header.address();
+    let size = obj.size() as u32;
+    let mut compact_size = ops.compact_size(obj);
+    if compact_size < AllocHeader::SIZE as u32
+        || compact_size % CACHELINE_SIZE != 0
+        || compact_size > size
+    {
+        compact_size = size; // (an engine that answers nonsense gets a plain copy)
+    }
+    // The copy is made behind the destination segment's allocation position
+    // and published when it is whole: see `reserve_for_copy` for what a death
+    // in between would otherwise leave.
+    let dst_offset = ses.reserve_for_copy(compact_size)?;
+    {
+        // SAFETY: `[dst_offset, dst_offset + compact_size)` is unallocated space
+        // of the session's own active segment (see `AllocatorSession::alloc`):
+        // no control block points at it and no other thread walks that segment.
+        // It does not overlap `obj` (another segment, or bytes below it in a
+        // segment that is not read-only, which this one is).
+        let dst = unsafe {
+            alloc
+                .segs_region()
+                .slice_mut(dst_offset, compact_size as usize)
+        };
+        // alloc_header(compact_size, type, {address, sequence}): checksum 0
+        let sequence = header.sequence();
+        dst[0..2].copy_from_slice(&0u16.to_le_bytes());
+        dst[2..6].copy_from_slice(&address.0.to_le_bytes());
+        dst[6..10].copy_from_slice(&(sequence as u32).to_le_bytes());
+        dst[10..12].copy_from_slice(&((sequence >> 32) as u16).to_le_bytes());
+        dst[12..16].copy_from_slice(
+            &AllocHeader::pack_size_type(compact_size, header.header_type().0).to_le_bytes(),
+        );
+        if !ops.compact_to(obj, dst) {
+            return Ok(None); // nothing was claimed
+        }
+        // The copy may be a rebuilt object (a page without its dead bytes): the
+        // source's checksum is not the copy's. The compactor writes one when the
+        // configuration says so (a writer may leave checksums out for speed),
+        // else the copy has none.
+        dst[0] = 0;
+        dst[1] = 0;
+        if cfg.update_checksum_on_compact != 0 {
+            let sum = alloc_header::calculate_checksum(dst);
+            dst[..2].copy_from_slice(&sum.to_le_bytes());
+        }
+    }
+    ses.publish_reserved(dst_offset, compact_size, vage);
+    Ok(Some((dst_offset, compact_size)))
+}
+
 /// `try_copy_node`. False when the object is live and could not be moved.
 #[allow(clippy::too_many_arguments)]
 fn copy_node(
@@ -531,52 +642,9 @@ fn copy_node(
         return Ok(false);
     }
     let size = obj.size() as u32;
-    let mut compact_size = ops.compact_size(obj);
-    if compact_size < AllocHeader::SIZE as u32
-        || compact_size % CACHELINE_SIZE != 0
-        || compact_size > size
-    {
-        compact_size = size; // (an engine that answers nonsense gets a plain copy)
-    }
-    // The copy is made behind the destination segment's allocation position
-    // and published when it is whole: see `reserve_for_copy` for what a death
-    // in between would otherwise leave.
-    let dst_offset = ses.reserve_for_copy(compact_size)?;
-    {
-        // SAFETY: `[dst_offset, dst_offset + compact_size)` is unallocated space
-        // of the session's own active segment (see `AllocatorSession::alloc`):
-        // no control block points at it and no other thread walks that segment.
-        // It does not overlap `obj` (another segment, or bytes below it in a
-        // segment that is not read-only, which this one is).
-        let dst = unsafe {
-            alloc
-                .segs_region()
-                .slice_mut(dst_offset, compact_size as usize)
-        };
-        // alloc_header(compact_size, type, {address, sequence}): checksum 0
-        let sequence = header.sequence();
-        dst[0..2].copy_from_slice(&0u16.to_le_bytes());
-        dst[2..6].copy_from_slice(&address.0.to_le_bytes());
-        dst[6..10].copy_from_slice(&(sequence as u32).to_le_bytes());
-        dst[10..12].copy_from_slice(&((sequence >> 32) as u16).to_le_bytes());
-        dst[12..16].copy_from_slice(
-            &AllocHeader::pack_size_type(compact_size, header.header_type().0).to_le_bytes(),
-        );
-        if !ops.compact_to(obj, dst) {
-            return Ok(false); // nothing was claimed
-        }
-        // The copy may be a rebuilt object (a page without its dead bytes): the
-        // source's checksum is not the copy's. The compactor writes one when the
-        // configuration says so (a writer may leave checksums out for speed),
-        // else the copy has none.
-        dst[0] = 0;
-        dst[1] = 0;
-        if cfg.update_checksum_on_compact != 0 {
-            let sum = alloc_header::calculate_checksum(dst);
-            dst[..2].copy_from_slice(&sum.to_le_bytes());
-        }
-    }
-    ses.publish_reserved(dst_offset, compact_size, vage);
+    let Some((dst_offset, compact_size)) = copy_out(alloc, ses, ops, cfg, obj, header, vage)? else {
+        return Ok(false);
+    };
     if cb.cas_move(
         word.loc(),
         Location::from_absolute_address(dst_offset as u64),

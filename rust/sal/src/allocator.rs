@@ -250,6 +250,10 @@ struct ReadWrite {
     compaction: Mutex<()>,
     /// `_grow_refused`: the filesystem refused the last attempt to add a segment.
     grow_refused: AtomicBool,
+    /// `enable_read_cache` as this process goes by it: read by every read of
+    /// an object, so kept here beside what a read loads anyway and not read
+    /// out of the mapped configuration each time.
+    read_cache_on: AtomicBool,
     /// `_last_reservation_error`: its errno.
     last_reservation_error: core::sync::atomic::AtomicI32,
     closed: bool,
@@ -338,10 +342,17 @@ pub struct Reader<'a> {
     /// The address of the object the session is changing in place, which
     /// `resolve` refuses meanwhile (see [`crate::AllocatorSession::modify`]).
     writing: PtrAddress,
+    /// The reading session's part in the read cache ([`crate::read_cache`]):
+    /// none for a store opened read-only and for the compactor's own reads.
+    cache: Option<&'a crate::read_cache::SessionCache>,
 }
 impl<'a> Reader<'a> {
     pub(crate) fn new(alloc: &'a Allocator, writing: PtrAddress) -> Self {
-        Reader { alloc, writing }
+        Reader { alloc, writing, cache: None }
+    }
+    pub(crate) fn sampling(mut self, cache: &'a crate::read_cache::SessionCache) -> Self {
+        self.cache = Some(cache);
+        self
     }
     /// The store (roots, statistics). Objects are read through `resolve`.
     #[inline(always)]
@@ -395,7 +406,11 @@ impl<'a> Reader<'a> {
         if address == self.writing {
             return Err(self.alloc.bad_address(address, "is being modified"));
         }
-        self.alloc.object_at(address, cb.loc().absolute_address())
+        let object = self.alloc.object_at(address, cb.loc().absolute_address())?;
+        if let Some(cache) = self.cache {
+            cache.sampled_read(self.alloc, address, cb, object.size());
+        }
+        Ok(object)
     }
 }
 
@@ -697,6 +712,7 @@ impl Allocator {
                 sessions: AtomicU32::new(0),
                 compaction: Mutex::new(()),
                 grow_refused: AtomicBool::new(false),
+                read_cache_on: AtomicBool::new(cfg.enable_read_cache != 0),
                 last_reservation_error: core::sync::atomic::AtomicI32::new(0),
                 closed: false,
             })),
@@ -1176,6 +1192,11 @@ impl Allocator {
     pub fn compact_thresholds_now(&self) -> crate::compactor::CompactThresholds {
         self.health.thresholds_now()
     }
+    /// Bytes the compactor has copied since the store was opened (compaction
+    /// and promotion to the read cache).
+    pub fn compactor_bytes_copied(&self) -> u64 {
+        self.header.atomic_u64(state::OFFSET_COMPACTOR_BYTES_COPIED).load(Relaxed)
+    }
     /// One writer (the compactor): a load and a store, no locked add.
     pub(crate) fn add_compactor_bytes_copied(&self, bytes: u64) {
         let total = self.header.atomic_u64(state::OFFSET_COMPACTOR_BYTES_COPIED);
@@ -1496,6 +1517,76 @@ impl Allocator {
     }
     pub(crate) fn header_region(&self) -> MemRegion {
         self.header
+    }
+    pub(crate) fn header_region_ref(&self) -> &MemRegion {
+        &self.header
+    }
+
+    // ── the read cache ([`crate::read_cache`]) ────────────────────────────────
+
+    /// Whether the read cache is on. A store opened read-only has none.
+    #[inline(always)]
+    pub(crate) fn read_cache_on(&self) -> bool {
+        matches!(&self.files, Files::ReadWrite(rw) if rw.read_cache_on.load(Relaxed))
+    }
+    /// The difficulty as it is now: one load of a word that readers only read.
+    #[inline(always)]
+    pub(crate) fn cache_difficulty_now(&self) -> u64 {
+        self.header
+            .atomic_u64(state::cache_difficulty::CACHE_DIFFICULTY)
+            .load(Relaxed)
+    }
+    pub(crate) fn cache_difficulty(&self) -> crate::mapped_memory::cache_difficulty::CacheDifficulty<'_> {
+        crate::mapped_memory::cache_difficulty::CacheDifficulty::new(
+            &self.header,
+            state::OFFSET_CACHE_DIFFICULTY,
+        )
+    }
+    pub(crate) fn rcache_queue(&self, session: u32) -> crate::mapped_memory::rcache_queue::RcacheQueue<'_> {
+        crate::mapped_memory::rcache_queue::RcacheQueue::of_session(&self.header, session)
+    }
+    /// `read_cache_window_sec` as the mapped configuration has it.
+    pub(crate) fn read_cache_window_sec(&self) -> u64 {
+        self.header.atomic_u64(
+            state::OFFSET_CONFIG + core::mem::offset_of!(RuntimeConfig, read_cache_window_sec),
+        )
+        .load(Relaxed)
+    }
+    /// `allocator::is_read_only(loc)`: the object lies below its segment's
+    /// modify boundary, where no writer changes anything in place.
+    #[inline]
+    pub(crate) fn is_read_only_loc(&self, loc: crate::Location) -> bool {
+        if loc.absolute_address() + crate::AllocHeader::SIZE as u64 > self.segs_len() as u64 {
+            return false;
+        }
+        self.segment(loc.segment()).first_write_pos() > loc.segment_offset()
+    }
+    /// A segment's virtual age (`segment_meta::vage`).
+    pub(crate) fn segment_vage(&self, seg: u32) -> u64 {
+        self.header
+            .atomic_u64(state::OFFSET_SEGMENT_DATA + seg as usize * state::segment_meta::SIZE + state::segment_meta::VAGE)
+            .load(Relaxed)
+    }
+    /// Sets the read cache's difficulty (tests, and a tool that wants every
+    /// read, or none, to be a candidate).
+    pub fn set_read_cache_difficulty(&self, difficulty: u64) {
+        self.cache_difficulty().set_difficulty(difficulty);
+    }
+    /// The read cache's totals since the store was created.
+    pub fn read_cache_totals(&self) -> crate::CacheTotals {
+        self.cache_difficulty().totals()
+    }
+    /// The read cache's difficulty: a read makes an object a candidate with
+    /// probability `(u64::MAX - difficulty) / u64::MAX`, divided by the
+    /// object's size in 128-byte lines.
+    pub fn read_cache_difficulty(&self) -> u64 {
+        self.cache_difficulty_now()
+    }
+    /// Addresses waiting on the sessions' read-cache queues.
+    pub fn read_cache_backlog(&self) -> u64 {
+        (0..state::session_data::SESSION_CAP as u32)
+            .map(|session| self.rcache_queue(session).usage())
+            .sum()
     }
     /// `corruption_detected()`: the compactor found an object whose bytes do not
     /// match its checksum. Writers check it before they start a transaction.

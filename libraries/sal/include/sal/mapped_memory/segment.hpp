@@ -1,6 +1,8 @@
 #pragma once
 #include <cassert>
 #include <cstdint>
+#include <string>
+#include <stdexcept>
 #include <sal/config.hpp>
 #include <sal/control_block_alloc.hpp>
 #include <sal/crash_point.hpp>
@@ -59,7 +61,7 @@ namespace sal
         private:
 
          /// tracks if the segment is read only, set by the session thread when the
-         /// sync() method has moved the _first_writable_page to the end of the segment
+         /// sync() method has moved the modify boundary (_first_write_pos) to the end of the segment
          /// cleared by the provider thread when the segment is prepared for reuse.
          std::atomic<uint32_t> flags;
 
@@ -321,7 +323,7 @@ namespace sal
        * everything that has been written becomes mprotected as read only. At this point
        * the user can also call sync() to flush the data to disk.
        * 
-       * It is an invariant that _first_unsynced_page <= _first_writable_page <= _alloc_pos / os_page_size
+       * It is an invariant that _first_write_pos <= _alloc_pos (both byte positions)
        * because we never want to modify data that has already been synced to disk.
        * 
        * The segment is designed to hold a sequence of object_header derived objects where
@@ -352,7 +354,7 @@ namespace sal
          // Cross-thread reader (compactor) MUST use this: it acquire-loads the
          // value published by the writer's set_alloc_pos (release), establishing
          // happens-before so the read is neither torn nor stale. The design
-         // invariant "check _first_writable_page before using _alloc_pos" is the
+         // invariant "check _first_write_pos before using _alloc_pos" is the
          // intent; this pairs the exact accesses the verifier flagged.
          uint32_t get_alloc_pos_acquire() const
          {
@@ -484,6 +486,22 @@ namespace sal
             return pos < (segment_size - segment_footer_size);
          }
 
+         /// Before a sync header of `size` bytes is built at `alloc_pos`: the header
+         /// (sizeof(sync_header) bytes, its checksum last) and its whole region lie
+         /// before the footer. A real check, in release builds too: a header that ran
+         /// into the footer overwrote the allocation position (the footer's first
+         /// word), and a store that died then lost the segment at the next recovery.
+         void require_header_room(uint32_t alloc_pos, uint32_t size) const
+         {
+            if (size < 68 /* sizeof(sync_header) */ ||
+                uint64_t(alloc_pos) + size > segment_size - segment_footer_size) [[unlikely]]
+               throw std::logic_error(
+                   "sal: a sync header of " + std::to_string(size) + " bytes at position " +
+                   std::to_string(alloc_pos) +
+                   " does not fit before the segment's footer: the segment was written past "
+                   "the room it keeps for its closing header");
+         }
+
          inline uint32_t get_first_write_pos() const
          {
             return _first_write_pos.load(std::memory_order_relaxed);
@@ -509,7 +527,7 @@ namespace sal
          // modified by the thread that owns this segment and
          // set to uint64_t max when this segment is ready
          // to be marked read only to the seg_allocator, allocator
-         // thread must check _first_writable_page before before using
+         // thread must check _first_write_pos before using
          // _alloc_pos.
         private:
          // Renamed from _alloc_pos to surface any direct field access

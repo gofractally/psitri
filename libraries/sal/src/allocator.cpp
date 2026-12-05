@@ -3735,7 +3735,15 @@ namespace sal
                                      ? 0
                                      : _seg_room.load(std::memory_order_acquire);
             admitted = avail + room - n >= floor;
-            if (!admitted || avail < n)
+            // What exists is taken only down to the role's floor. The rest of what
+            // the arithmetic admits is segments the store has still to be given: the
+            // session waits for the provider to add them (below), it does not take
+            // the reserve on the strength of `room`, which is as old as the
+            // provider's last look and may no longer be there (a disk that
+            // something else has just filled).
+            // (An allocator without its provider thread, a test or a tool, has what
+            // its open prepared and nothing will add to it: it takes what exists.)
+            if (!admitted || avail < n || (avail - n < floor && _segment_provider_thread))
                return false;
             if (_seg_avail.compare_exchange_weak(avail, avail - n, std::memory_order_acq_rel))
             {
@@ -3767,8 +3775,9 @@ namespace sal
             if (admitted)
             {
                // tell the provider how many are wanted (the highest of what is asked)
+               // (the session's own and the floor it must leave)
                for (int64_t w = _seg_wanted.load(std::memory_order_relaxed);
-                    w < n && !_seg_wanted.compare_exchange_weak(w, n);)
+                    w < n + floor && !_seg_wanted.compare_exchange_weak(w, n + floor);)
                {
                }
                if (looked_twice && _demand_refused.load(std::memory_order_acquire))

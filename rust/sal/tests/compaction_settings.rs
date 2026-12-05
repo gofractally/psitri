@@ -630,9 +630,28 @@ fn health_reports_the_address_space_asked_for_and_granted() {
 #[test]
 fn health_counts_syncs_and_the_padding_their_headers_take() {
     let page = sal::mapped_memory::segment::os_page_size() as u32;
-    for st in [SyncType::None, SyncType::Mprotect] {
-        let pads = st != SyncType::None;
-        let name = if pads { "mprotect" } else { "none" };
+    // The rule: a sync pads to the page boundary if and only if it protects
+    // pages. The levels are cumulative, so every level but `None` protects,
+    // and pads for that reason.
+    for st in [
+        SyncType::None,
+        SyncType::Mprotect,
+        SyncType::MsyncAsync,
+        SyncType::MsyncSync,
+        SyncType::Fsync,
+        SyncType::Full,
+    ] {
+        assert_eq!(st.protects_pages(), st != SyncType::None);
+        assert_eq!(st.flushes_pages(), st >= SyncType::MsyncAsync);
+        assert_eq!(st.pads_to_page(), st.protects_pages());
+    }
+    for st in [SyncType::None, SyncType::Mprotect, SyncType::MsyncSync] {
+        let pads = st.pads_to_page();
+        let name = match st {
+            SyncType::None => "none",
+            SyncType::Mprotect => "mprotect",
+            _ => "msync_sync",
+        };
         let dir = Scratch::new(&format!("syncs-{name}"));
         {
             let a = open(&dir, config(255, 255), OpenMode::CreateNew);

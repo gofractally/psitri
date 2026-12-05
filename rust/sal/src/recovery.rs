@@ -1085,4 +1085,274 @@ mod tests {
         alloc.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ── sync headers at the end of a segment, and mid-page (gofractally/psitri#52) ──
+    // The C++ has the same cases: libraries/sal/test/sync_end_tests.cpp.
+    const SEG: u32 = SEGMENT_SIZE as u32;
+    fn end_config() -> RuntimeConfig {
+        RuntimeConfig {
+            max_pinned_cache_size_mb: 0,
+            enable_read_cache: 0,
+            compact_pinned_unused_threshold_mb: 255,
+            compact_unpinned_unused_threshold_mb: 255,
+            checksum_on_commit: 1, // every header carries its checksum
+            ..RuntimeConfig::default()
+        }
+    }
+    fn end_store(name: &str) -> (std::path::PathBuf, Allocator) {
+        let dir = std::env::temp_dir().join(format!("sal-sync-end-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let alloc =
+            Allocator::open_read_write(&dir, end_config(), OpenMode::CreateNew, Box::new(Plain))
+                .unwrap();
+        (dir, alloc)
+    }
+    fn place(alloc: &Allocator, ses: &AllocatorSession, a: PtrAddress) -> (u32, u32) {
+        let at = ses.resolve(a).unwrap().bytes().as_ptr() as usize - alloc.segs_region().ptr() as usize;
+        ((at / SEGMENT_SIZE as usize) as u32, (at % SEGMENT_SIZE as usize) as u32)
+    }
+    fn filled(b: u8) -> impl FnOnce(&mut [u8], crate::allocator::Reader<'_>) {
+        move |bytes, _| bytes[AllocHeader::SIZE..].fill(b)
+    }
+    fn whole(ses: &AllocatorSession, a: PtrAddress, b: u8) -> bool {
+        ses.resolve(a).unwrap().bytes()[AllocHeader::SIZE..].iter().all(|x| *x == b)
+    }
+
+    /// The last 8 grain positions a writer can leave its segment at, for sync
+    /// types that pad and for the one that does not; then a sync, commits that
+    /// write nothing (root information only), and a rollover. Whatever the
+    /// position: no header reaches the footer, the chain of headers with their
+    /// checksums is whole to the segment's end, and the freed count of the
+    /// emptied segment is exactly what a segment with nothing live has.
+    #[test]
+    fn sync_headers_in_the_last_grains_of_a_segment_stay_out_of_its_footer() {
+        for st in [SyncType::None, SyncType::Mprotect, SyncType::MsyncSync] {
+            for back in 0..8u32 {
+                for empty_commits in [true, false] {
+                    let what = format!("{st:?}, {} before the end, empty commits {empty_commits}", 256 + back * 128);
+                    let (dir, alloc) = end_store(&format!("{st:?}-{back}-{empty_commits}"));
+                    {
+                        let mut ses = AllocatorSession::new(&alloc).unwrap();
+                        // one object up to the position
+                        let stop = SEG - 256 - back * 128;
+                        let big = ses.alloc(HeaderType(5), stop as usize, &[], filled(0xB1)).unwrap();
+                        let (seg, at) = place(&alloc, &ses, big);
+                        assert_eq!(at, 0);
+                        let (_, writer) = ses.start_transaction(0).unwrap();
+                        ses.transaction_commit(writer, big, st).unwrap();
+                        if empty_commits {
+                            for _ in 0..3 {
+                                // a commit that writes nothing: root information only
+                                let (_, writer) = ses.start_transaction(0).unwrap();
+                                ses.transaction_commit(writer, big, st).unwrap();
+                            }
+                        }
+                        let small = ses.alloc(HeaderType(5), 128, &[], filled(7)).unwrap();
+                        ses.sync(st, &[]).unwrap();
+                        ses.next_allocation_segment();
+                        let next = ses.alloc(HeaderType(5), 128, &[], filled(8)).unwrap();
+                        assert_ne!(place(&alloc, &ses, next).0, seg, "{what}");
+                        ses.sync(st, &[]).unwrap();
+
+                        // the footer is what the writer left
+                        let s = alloc.segment(seg);
+                        assert!(s.is_finalized(), "{what}");
+                        assert!(s.is_read_only(), "{what}");
+                        let pos = s.alloc_pos();
+                        assert!(pos > stop && pos as u64 <= SEGMENT_END_POS, "{what}: {pos}");
+                        // every header continues the chain and its checksum
+                        // matches, to the segment's end
+                        let mut headers = 0;
+                        let (end, last) = alloc.scan_durable_prefix(seg, |_, _| headers += 1);
+                        assert_eq!(end, pos, "{what}");
+                        assert_eq!(last, s.last_aheader_pos(), "{what}");
+                        assert!(headers >= 1, "{what}");
+                        // the objects are whole
+                        assert!(whole(&ses, big, 0xB1), "{what}");
+                        assert!(whole(&ses, small, 7), "{what}");
+                        // with nothing live the freed count is exactly SEG - 64
+                        let small_there = place(&alloc, &ses, small).0 == seg;
+                        let (_, writer) = ses.start_transaction(0).unwrap();
+                        ses.transaction_commit(writer, NULL_PTR_ADDRESS, SyncType::None).unwrap();
+                        // (every reference to it given back: the allocation's and
+                        // what the commits of the same object left)
+                        while ses.ref_count(big) > 0 {
+                            ses.release(big).unwrap();
+                        }
+                        if small_there {
+                            ses.release(small).unwrap();
+                        }
+                        assert_eq!(alloc.meta_freed(seg).load(Relaxed) as u64, SEGMENT_END_POS, "{what}");
+                        ses.finish().unwrap();
+                    }
+                    alloc.close().unwrap();
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+    }
+
+    /// The state the fault needed: under `SyncType::None` the writer stops 384
+    /// bytes before the end, its commit's header takes the grain there and
+    /// leaves the position 256 before the end with the segment open; then a
+    /// commit that writes nothing.
+    #[test]
+    fn a_commit_that_writes_nothing_at_the_last_header_position_closes_the_segment() {
+        let (dir, alloc) = end_store("closing");
+        {
+            let mut ses = AllocatorSession::new(&alloc).unwrap();
+            let big = ses.alloc(HeaderType(5), (SEG - 384) as usize, &[], filled(1)).unwrap();
+            let seg = place(&alloc, &ses, big).0;
+            let (_, writer) = ses.start_transaction(0).unwrap();
+            ses.transaction_commit(writer, big, SyncType::None).unwrap();
+            let s = alloc.segment(seg);
+            assert_eq!(s.alloc_pos(), SEG - 256);
+            assert!(!s.is_finalized());
+            assert!(!ses.can_modify(big));
+
+            let syncs = alloc.health().syncs;
+            let (_, writer) = ses.start_transaction(0).unwrap();
+            ses.transaction_commit(writer, big, SyncType::None).unwrap();
+            // not a marker of one grain (the header after it would have had 64
+            // bytes): the closing header, to the end of the usable space
+            assert_eq!(s.alloc_pos() as u64, SEGMENT_END_POS);
+            assert!(s.is_finalized() && s.is_read_only());
+            assert_eq!(alloc.health().syncs, syncs + 1);
+            // further commits that write nothing find the segment closed
+            let (_, writer) = ses.start_transaction(0).unwrap();
+            ses.transaction_commit(writer, big, SyncType::None).unwrap();
+            assert_eq!(s.alloc_pos() as u64, SEGMENT_END_POS);
+
+            // one position earlier there is room for a marker and the header after it
+            let other = ses.alloc(HeaderType(5), (SEG - 512) as usize, &[], filled(2)).unwrap();
+            let seg2 = place(&alloc, &ses, other).0;
+            assert_ne!(seg2, seg);
+            let s2 = alloc.segment(seg2);
+            ses.sync(SyncType::None, &[]).unwrap();
+            assert_eq!(s2.alloc_pos(), SEG - 384);
+            let (_, writer) = ses.start_transaction(0).unwrap();
+            ses.transaction_commit(writer, big, SyncType::None).unwrap();
+            assert_eq!(s2.alloc_pos(), SEG - 256); // the marker
+            assert!(!s2.is_finalized());
+            ses.sync(SyncType::None, &[]).unwrap(); // (the marker is new: the closing header)
+            assert_eq!(s2.alloc_pos() as u64, SEGMENT_END_POS);
+            assert!(s2.is_finalized());
+            for seg in [seg, seg2] {
+                let (end, _) = alloc.scan_durable_prefix(seg, |_, _| {});
+                assert_eq!(end as u64, SEGMENT_END_POS);
+            }
+            assert!(whole(&ses, big, 1) && whole(&ses, other, 2));
+            ses.finish().unwrap();
+        }
+        alloc.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    /// Power-loss recovery over commits whose sync headers lie mid-page. It
+    /// walks each segment forward from its start and accepts a header only if
+    /// it continues the chain and, where the header carries a checksum, the
+    /// checksum of what it covers matches. What follows the last header it
+    /// accepts is not taken.
+    #[test]
+    fn power_loss_recovery_over_sync_headers_that_lie_mid_page() {
+        const COMMITS: usize = 10;
+        let (dir, alloc) = end_store("power-loss");
+        let image = dir.with_extension("image");
+        let roots_after = |i: usize| dir.with_extension(format!("roots{i}"));
+        let mut start_of = [0u32; COMMITS + 1];
+        let mut seg = 0;
+        {
+            let mut ses = AllocatorSession::new(&alloc).unwrap();
+            for i in 1..=COMMITS {
+                let a = ses.alloc(HeaderType(5), 256, &[], filled(i as u8)).unwrap();
+                (seg, start_of[i]) = place(&alloc, &ses, a);
+                let (_, writer) = ses.start_transaction(0).unwrap();
+                ses.transaction_commit(writer, a, SyncType::None).unwrap();
+                // (a commit's data is flushed before its root record: a store
+                // that lost the tail of commit i + 1 has the roots file of
+                // commit i or older)
+                if i == 5 || i == COMMITS - 1 {
+                    std::fs::copy(dir.join("roots"), roots_after(i)).unwrap();
+                }
+            }
+            // the commits lie a few hundred bytes apart: mid-page
+            assert!(start_of[COMMITS] - start_of[1] < 16 * 1024);
+            assert!(start_of[2] - start_of[1] < 1024);
+            ses.finish().unwrap();
+        }
+        // the store as a power loss right now leaves it; then damaged
+        let make_image = |roots: Option<usize>, damage: &[(u32, usize, u8)]| {
+            let _ = std::fs::remove_dir_all(&image);
+            std::fs::create_dir_all(&image).unwrap();
+            copy_tree(&dir, &image);
+            if let Some(i) = roots {
+                std::fs::copy(roots_after(i), image.join("roots")).unwrap();
+            }
+            use std::os::unix::fs::FileExt;
+            let segs = std::fs::OpenOptions::new().write(true).open(image.join("segs")).unwrap();
+            for &(pos, len, byte) in damage {
+                segs.write_all_at(&vec![byte; len], seg as u64 * SEGMENT_SIZE + pos as u64)
+                    .unwrap();
+            }
+        };
+        // What root 0 holds after a power-loss recovery of the image: the byte
+        // its object is filled with (0: no root), and whether the object is whole.
+        let root_after = || -> (u8, bool) {
+            let mut a =
+                Allocator::open_read_write(&image, end_config(), OpenMode::OpenExisting, Box::new(Plain))
+                    .unwrap();
+            let hooks = RecoveryHooks {
+                truncate_unsynced_tails: true, // only what the sync headers vouch for
+                ..RecoveryHooks::default()
+            };
+            a.recover_from_power_loss(&hooks).unwrap();
+            let root = a.get_root(0).unwrap();
+            let out = if root.is_null() {
+                (0, false)
+            } else {
+                let ses = AllocatorSession::new(&a).unwrap();
+                let bytes = ses.resolve(root).unwrap().bytes()[AllocHeader::SIZE..].to_vec();
+                (bytes[0], bytes.iter().all(|b| *b == bytes[0]))
+            };
+            a.close().unwrap();
+            out
+        };
+        let last = start_of[COMMITS];
+        // nothing torn: the newest commit
+        make_image(None, &[]);
+        assert_eq!(root_after(), (COMMITS as u8, true));
+        // the last commit's sync header never reached the disk
+        make_image(Some(COMMITS - 1), &[(last + 256, 128, 0)]);
+        assert_eq!(root_after(), (COMMITS as u8 - 1, true));
+        // the last commit's object is torn: its header's checksum does not match
+        make_image(Some(COMMITS - 1), &[(last + 128, 128, 0)]);
+        assert_eq!(root_after(), (COMMITS as u8 - 1, true));
+        // a header in the middle is torn: nothing behind it is taken
+        make_image(Some(5), &[(start_of[6] + 256 + 16, 8, 0xFF)]);
+        assert_eq!(root_after(), (5, true));
+        // a roots file that is ahead of what the segments hold: the root does
+        // not come back as a torn object
+        make_image(None, &[(last + 128, 128, 0)]);
+        let (byte, intact) = root_after();
+        assert_ne!(byte, COMMITS as u8);
+        assert!(byte == 0 || intact);
+
+        alloc.close().unwrap();
+        for p in [&dir, &image] {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        let _ = std::fs::remove_file(roots_after(5));
+        let _ = std::fs::remove_file(roots_after(COMMITS - 1));
+    }
 }

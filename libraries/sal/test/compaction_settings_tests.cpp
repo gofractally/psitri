@@ -748,11 +748,25 @@ TEST_CASE("health: the address space asked for and granted", "[sal][health][sett
 TEST_CASE("health: syncs and the padding their headers take", "[sal][health][settings]")
 {
    const uint32_t page = uint32_t(sal::system_config::os_page_size());
-   for (const sal::sync_type st : {sal::sync_type::none, sal::sync_type::mprotect})
+   // The rule: a sync pads to the page boundary if and only if it protects pages. The
+   // levels are cumulative, so every level but none protects, and pads for that reason.
+   for (const sal::sync_type st :
+        {sal::sync_type::none, sal::sync_type::mprotect, sal::sync_type::msync_async,
+         sal::sync_type::msync_sync, sal::sync_type::fsync, sal::sync_type::full})
    {
-      const bool pads = st != sal::sync_type::none;
-      INFO((pads ? "sync_type::mprotect" : "sync_type::none"));
-      temp_store dir(pads ? "syncs_mprotect" : "syncs_none");
+      CHECK(sal::sync_protects_pages(st) == (st != sal::sync_type::none));
+      CHECK(sal::sync_flushes_pages(st) == (st >= sal::sync_type::msync_async));
+      CHECK(sal::sync_pads_to_page(st) == sal::sync_protects_pages(st));
+   }
+   for (const sal::sync_type st :
+        {sal::sync_type::none, sal::sync_type::mprotect, sal::sync_type::msync_sync})
+   {
+      const bool        pads = sal::sync_pads_to_page(st);
+      const std::string kind = st == sal::sync_type::none       ? "none"
+                               : st == sal::sync_type::mprotect ? "mprotect"
+                                                                : "msync_sync";
+      INFO("sync_type::" << kind);
+      temp_store dir(("syncs_" + kind).c_str());
       {
          sal::allocator a(dir.path, config(255, 255), false);
          a.register_type_ops<cs_node>();
@@ -796,7 +810,7 @@ TEST_CASE("health: syncs and the padding their headers take", "[sal][health][set
                objects.pop_back();
                std::printf("[settings] %s: a 100-byte write then a sync: the object took %u "
                            "bytes, the sync header's region %u, padding %u (OS page %u)\n",
-                           pads ? "mprotect" : "none", 128u, region, region - 64, page);
+                           kind.c_str(), 128u, region, region - 64, page);
                // (that probe is freed space too; it is behind the header)
                expect_freed += 128;
                expect_padding += pads ? 0 : 0;
@@ -811,7 +825,7 @@ TEST_CASE("health: syncs and the padding their headers take", "[sal][health][set
             const uint32_t seg = segment_of(a, *ses, objects.back());
             std::printf("[settings] %s: %d syncs after small writes: %llu bytes of objects, "
                         "freed count %u, padding %llu\n",
-                        pads ? "mprotect" : "none", N, (unsigned long long)objects.size() * 128,
+                        kind.c_str(), N, (unsigned long long)objects.size() * 128,
                         segments(a)[seg].freed, (unsigned long long)a.health().sync_padding_bytes);
          }
          for (auto adr : objects)
@@ -1150,4 +1164,47 @@ TEST_CASE("writers that all roll over at once on a store at its limit, while the
                (unsigned long long)(a.health().compactor_bytes_copied >> 20));
    for (size_t i = 1; i < objects.size(); i += 2)
       main_ses->release(objects[i]);
+}
+
+// The reserve is enforced on what exists, not on what the provider last believed the
+// store could still be given. The disk fills (from outside) and, before the provider has
+// looked again, one writer rolls over again and again: it is given segments while more
+// than the reserve exist, and refused after that; the reserve is never taken.
+TEST_CASE("a writer that rolls over repeatedly on a store that has just become unable to grow",
+          "[sal][provider][full][settings]")
+{
+   for (int round = 0; round < 20; ++round)
+   {
+      temp_store     dir("stale_room");
+      sal::allocator a(dir.path, config(255, 255), false);
+      a.register_type_ops<cs_node>();
+      a.start_background_threads();
+      auto ses = a.create_session();
+      ses->release(ses->alloc<cs_node>(uint32_t(256), sal::alloc_hint{}));
+      REQUIRE(settles_at([&] { return a.storage().available_segments; },
+                         sal::allocator::reserve_segments + 1));
+
+      a.testing_set_free_disk_space(0);  // nothing more can be had, as of now
+      int     given = 0;
+      int64_t least = a.storage().available_segments;
+      bool    refused = false;
+      for (int i = 0; i < 12 && !refused; ++i)
+      {
+         try
+         {
+            ses->next_allocation_segment();
+            ses->release(ses->alloc<cs_node>(uint32_t(256), sal::alloc_hint{}));
+            ++given;
+         }
+         catch (const sal::storage_full&)
+         {
+            refused = true;
+         }
+         least = std::min(least, a.storage().available_segments);
+      }
+      INFO("round " << round << ": " << given << " given, least available " << least);
+      CHECK(refused);
+      CHECK(given <= 1);  // the one segment beyond the reserve
+      CHECK(least >= sal::allocator::reserve_segments);
+   }
 }

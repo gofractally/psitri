@@ -298,7 +298,7 @@ namespace sal
 
    void allocator_session::sync(sync_type st, const runtime_config& cfg, std::span<char> user_data)
    {
-      // Sync the active segment to advance _first_writable_page past all
+      // Sync the active segment to advance the modify boundary (_first_write_pos) past all
       // committed data. Without this, is_read_only() returns false for
       // objects in the current segment even after transaction commit.
       if (_alloc_seg_ptr and not _alloc_seg_ptr->is_finalized() and

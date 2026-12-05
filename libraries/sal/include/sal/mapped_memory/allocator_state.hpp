@@ -163,7 +163,7 @@ namespace sal
       SAL_PIN_LAYOUT(offsetof(segment, _last_aheader_pos), sizeof(segment) - 28);
       SAL_PIN_LAYOUT(offsetof(segment, age_accumulator), sizeof(segment) - 16);
       SAL_PIN_LAYOUT(sizeof(alloc_header), 16);
-      SAL_PIN_LAYOUT(sizeof(sync_header), 68);
+      SAL_PIN_LAYOUT(sizeof(sync_header), 68);  // (segment::require_header_room has the number)
 #undef SAL_PIN_LAYOUT_BY_LINE
 #undef SAL_PIN_LAYOUT
 #pragma GCC diagnostic pop

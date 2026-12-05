@@ -74,6 +74,7 @@ if(SAL_BUILD_TESTS)
         test/read_cache_tests.cpp
         test/atomic_ptr_tests.cpp
         test/compaction_settings_tests.cpp
+        test/sync_end_tests.cpp
     )
     
     

@@ -1087,17 +1087,19 @@ namespace sal
        * segment before it gives space back, and compacting one segment takes at
        * most two (the compactor's open destination and the next: a source holds less
        * than a segment). claim_segments keeps compactor_reserve_segments (2) from
-       * removes and remove_reserve_segments (2) more from ordinary writes: 4. An
-       * ordinary write is admitted only while what exists and what the store could
-       * still be given, less what it takes, stays at 4 or more. "Could still be
-       * given" is what the provider last worked out (a quarter second old at most):
-       * when something else fills the disk in that time, every active write session
-       * can still roll over once on the strength of it, one segment each (a session
-       * takes one at a time; a write that needs more announces it and waits for them
-       * to be added). So that those rollovers do not come out of the 4, there is one
-       * segment more per active write session: the prepared one. With one writer: 5.
-       * (Until #52 the two queues were kept at eight between them, which was this
-       * reserve for up to four writers, without saying so, and less than it for more.)
+       * removes and remove_reserve_segments (2) more from ordinary writes: 4, and
+       * it enforces it on what exists: an ordinary write takes existing segments only
+       * while 4 remain, a remove while 2 remain; what the arithmetic admits beyond
+       * that (the store may still grow) is waited for until the provider has added it.
+       * So the 4 cannot be taken by writers, however old the provider's figure of what
+       * the store may still be given is.
+       *
+       * Beyond the 4 there is one segment per active write session, the prepared
+       * one: a session takes one segment at a time, so each can roll over once
+       * without waiting for the provider (which tops the level up at its next pass,
+       * a millisecond, and asks the filesystem afresh each time it does). With one
+       * writer: 5. (Until #52 the two queues were kept at eight between them, which
+       * was this reserve for up to four writers, without saying so.)
        */
       uint32_t spare_segment_level() const noexcept;
 

@@ -41,7 +41,7 @@
 //! # What may be modified in place
 //!
 //! `can_modify`: an object in a segment this session owns, at or after the
-//! segment's `_first_writable_page`. A commit syncs, and a sync moves that page
+//! segment's `_first_write_pos` (a byte position). A commit syncs, and a sync moves it
 //! past everything written; so after a commit a unique object is no longer
 //! modifiable where it is, and [`AllocatorSession::modify`] first moves it to the
 //! active segment under the same address (`copy_on_write`).
@@ -1032,16 +1032,41 @@ impl<'a> AllocatorSession<'a> {
         s.set_last_aheader_pos(pos);
     }
 
+    /// C++ `segment::require_header_room`: before a sync header of `size`
+    /// bytes is written at `alloc_pos`, the header (68 bytes, its checksum
+    /// last) and its whole region lie before the footer. A real check: a header
+    /// that ran into the footer overwrote the allocation position, and a store
+    /// that died then lost the segment at the next recovery.
+    fn require_header_room(alloc_pos: u32, size: u32) -> Result<()> {
+        if size < 68 || alloc_pos as u64 + size as u64 > SEGMENT_END_POS {
+            return Err(Error::corrupt(format!(
+                "a sync header of {size} bytes at position {alloc_pos} does not fit before the \
+                 segment's footer: the segment was written past the room it keeps for its \
+                 closing header"
+            )));
+        }
+        Ok(())
+    }
+    /// Whole pages, for the protection and for the flush alike: `from` is a
+    /// page boundary, and the end is rounded up to one. (A sync that pads ends
+    /// on a page boundary. One that flushes without padding would flush the
+    /// page its header lies in as it is now, and the next sync would flush
+    /// that page again with what was written to it since.)
     fn protect_and_flush(&mut self, seg: u32, from: u32, len: u64, st: SyncType) -> Result<()> {
-        if st == SyncType::None || len == 0 {
+        if !(st.protects_pages() || st.flushes_pages()) || len == 0 {
             return Ok(());
         }
+        let page = os_page_size() as u64;
+        debug_assert!(from as u64 % page == 0);
+        let len = ((from as u64 + len).next_multiple_of(page).min(SEGMENT_SIZE) - from as u64) as usize;
         let offset = seg as usize * SEGMENT_SIZE as usize + from as usize;
         let segs = self.sega.segs_file();
-        segs.protect(offset, len as usize, false)?;
-        self.sega.set_protected();
-        if st >= SyncType::MsyncAsync {
-            segs.msync(offset, len as usize)?;
+        if st.protects_pages() {
+            segs.protect(offset, len, false)?;
+            self.sega.set_protected();
+        }
+        if st.flushes_pages() {
+            segs.msync(offset, len)?;
         }
         Ok(())
     }
@@ -1054,13 +1079,30 @@ impl<'a> AllocatorSession<'a> {
         let alloc_pos = s.alloc_pos();
         let cur_fwp_pos = s.first_write_pos() as u32; // SEG for a wholly read-only segment
         let wholly_read_only = s.is_read_only();
-        if wholly_read_only || alloc_pos <= cur_fwp_pos {
-            if !user_data.is_empty() && !s.is_finalized() && !wholly_read_only {
+        // A sync header is 68 bytes, its checksum last. A segment that is still
+        // written keeps room for the header that will close it. Every header
+        // written while the segment stays open must keep that: a marker (one
+        // grain, for a commit that wrote nothing but has root information) is
+        // written only where a whole grain is left behind it for the closing
+        // header. Where it is not, this header is the closing one: the segment
+        // is closed and the header written below, to the end of the usable
+        // space. (A marker in the last grains left the next header 64 bytes: it
+        // ran 4 bytes into the footer, over the allocation position.)
+        let nothing_new = wholly_read_only || alloc_pos <= cur_fwp_pos;
+        let wants_marker =
+            nothing_new && !user_data.is_empty() && !s.is_finalized() && !wholly_read_only;
+        let closes_instead = wants_marker && (alloc_pos + 2 * GRAIN) as u64 > SEGMENT_END_POS;
+        if closes_instead {
+            s.set_close_time(now_msec().max(1)); // finalize()
+        }
+        if nothing_new && !closes_instead {
+            if wants_marker {
                 // nothing new to protect, but the commit's root information must
                 // be in the segment: a marker header of one grain
+                Self::require_header_room(alloc_pos, GRAIN)?;
                 self.write_sync_header(seg, alloc_pos, GRAIN, user_data);
                 s.set_alloc_pos(alloc_pos + GRAIN);
-                if st >= SyncType::MsyncAsync {
+                if st.flushes_pages() {
                     let page_pos = alloc_pos & !(page - 1);
                     self.sega.segs_file().msync(
                         seg as usize * SEGMENT_SIZE as usize + page_pos as usize,
@@ -1073,6 +1115,7 @@ impl<'a> AllocatorSession<'a> {
                 return Ok(0);
             }
             // finalized with nothing unsynced: the terminal header of one grain
+            Self::require_header_room(alloc_pos, GRAIN)?;
             self.write_sync_header(seg, alloc_pos, GRAIN, user_data);
             s.set_alloc_pos(alloc_pos + GRAIN);
             s.set_first_write_pos(SEG);
@@ -1085,12 +1128,13 @@ impl<'a> AllocatorSession<'a> {
         // Where this sync ends. A sync that protects pages (every type but
         // `None`) ends at the next page boundary that leaves the header its 64
         // bytes: only whole pages can be protected, so what follows must start
-        // on a new one. A sync that protects nothing (`None`) has no reason
+        // on a new one (positions are whole grains, so "64 bytes on" leaves the
+        // 68-byte header a grain or more). A sync that protects nothing has no reason
         // to: its header takes one grain and allocation goes on right behind it.
-        let mut next_pos = if st == SyncType::None {
-            alloc_pos + GRAIN
-        } else {
+        let mut next_pos = if st.pads_to_page() {
             (alloc_pos + 64).next_multiple_of(page)
+        } else {
+            alloc_pos + GRAIN
         };
         if s.is_finalized() {
             next_pos = SEG;
@@ -1102,6 +1146,7 @@ impl<'a> AllocatorSession<'a> {
             next_pos = SEG;
         }
         let new_alloc_pos = next_pos.min(SEGMENT_END_POS as u32);
+        Self::require_header_room(alloc_pos, new_alloc_pos.saturating_sub(alloc_pos))?;
         self.write_sync_header(seg, alloc_pos, new_alloc_pos - alloc_pos, user_data);
         s.set_first_write_pos(next_pos);
         s.set_alloc_pos(new_alloc_pos);

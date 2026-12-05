@@ -45,6 +45,25 @@ pub enum SyncType {
     Full = 5,
 }
 impl SyncType {
+    /// C++ `sync_protects_pages`: the levels are cumulative; every level above
+    /// `None` write-protects (mprotect) what it commits.
+    pub const fn protects_pages(self) -> bool {
+        self as i32 >= SyncType::Mprotect as i32
+    }
+    /// C++ `sync_flushes_pages`: every level from `MsyncAsync` on also flushes it.
+    pub const fn flushes_pages(self) -> bool {
+        self as i32 >= SyncType::MsyncAsync as i32
+    }
+    /// C++ `sync_pads_to_page`. THE rule for where a sync ends: it pads to the
+    /// next OS page boundary if and only if it write-protects the pages it
+    /// commits (only whole pages can be protected, and a protected page takes
+    /// no further allocation). Flushing alone does not need it: the whole
+    /// pages that cover the committed range are flushed, and the rest of the
+    /// last one goes on being allocated. Today the flush levels pad because
+    /// they also protect, not because they flush.
+    pub const fn pads_to_page(self) -> bool {
+        self.protects_pages()
+    }
     pub fn from_raw(v: i32) -> Option<Self> {
         Some(match v {
             0 => SyncType::None,

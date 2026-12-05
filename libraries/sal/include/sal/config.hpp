@@ -94,6 +94,26 @@ namespace sal
       full        = 5,  ///< F_FULLFSYNC (macOS) / fsync + drive cache flush: data on physical media.
       default_sync_type = msync_sync
    };
+
+   /// What a sync of each type does to the pages it commits. The levels are
+   /// cumulative: every level above none write-protects (mprotect) what it commits,
+   /// every level from msync_async on also flushes it.
+   constexpr bool sync_protects_pages(sync_type st) noexcept { return st >= sync_type::mprotect; }
+   constexpr bool sync_flushes_pages(sync_type st) noexcept { return st >= sync_type::msync_async; }
+   /// THE rule for where a sync ends: it pads to the next OS page boundary if and only
+   /// if it write-protects the pages it commits (only whole pages can be protected, and
+   /// a protected page takes no further allocation). Flushing alone does not need it:
+   /// the whole pages that cover the committed range are flushed, and the rest of the
+   /// last one goes on being allocated (and is flushed again by the next sync).
+   /// Today the flush levels pad because they also protect, not because they flush.
+   ///
+   /// A sync protects and flushes from the start of the page its segment's modify
+   /// boundary lies in, to where it ends: what THIS sync closes, in the segment it
+   /// closes it in. A flushing sync after commits made with sync_type::none does not
+   /// make those earlier commits durable (their pages in other segments, and the roots
+   /// file as it was then, were never flushed): durability is that of the level each
+   /// commit was made with.
+   constexpr bool sync_pads_to_page(sync_type st) noexcept { return sync_protects_pages(st); }
    inline std::ostream& operator<<(std::ostream& os, sync_type st)
    {
       switch (st)

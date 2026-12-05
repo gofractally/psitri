@@ -28,6 +28,9 @@
 //   LGE_CRASH_VERBOSE    1: one line per life
 //   LGE_CRASH_DB_MB      max_database_size of the stores, in MiB (default 1024)
 #include <psitri/engines/big.hpp>
+#include <sal/allocator_impl.hpp>
+#include <sal/allocator_session_impl.hpp>
+#include <sal/smart_ptr_impl.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -4651,6 +4654,200 @@ TEST_CASE("large engine: death after small commits whose sync headers lie mid-pa
       }
       db->wait_for_compactor();
       audit_clean(*db, "after commits that followed the reopen");
+   });
+   REQUIRE(reopened == "");
+}
+
+// ── death inside the sync header that closes a segment, and across sync types ──────────
+// On the allocator itself (the engine cannot be made to stop a segment at a chosen
+// byte). A header that ran into a segment's footer zeroed the allocation position in
+// it until the sync had finished; a process that died in between left a segment the
+// next recovery took for empty and gave away, with everything committed in it.
+namespace
+{
+   struct raw_node : sal::alloc_header
+   {
+      static constexpr sal::header_type type_id = sal::header_type::start_user_type;
+      uint64_t                          magic;
+      raw_node(uint32_t size, sal::ptr_address_seq seq, uint64_t m) noexcept
+          : sal::alloc_header(size, type_id, seq), magic(m)
+      {
+         std::memset(reinterpret_cast<char*>(this) + sizeof(raw_node), char(m),
+                     size - sizeof(raw_node));
+      }
+      bool whole() const noexcept
+      {
+         for (const char *p = reinterpret_cast<const char*>(this) + sizeof(raw_node),
+                         *e = reinterpret_cast<const char*>(this) + size();
+              p < e; ++p)
+            if (*p != char(magic))
+               return false;
+         return true;
+      }
+   };
+   sal::runtime_config raw_config(sal::sync_type st)
+   {
+      sal::runtime_config cfg;
+      cfg.max_pinned_cache_size_mb             = 0;
+      cfg.enable_read_cache                    = false;
+      cfg.compact_pinned_unused_threshold_mb   = 255;
+      cfg.compact_unpinned_unused_threshold_mb = 255;
+      cfg.checksum_on_commit                   = true;
+      cfg.sync_mode                            = st;
+      return cfg;
+   }
+   // What roots 0..count-1 of the store hold after recover(): each root's magic (0: no
+   // root), and whether every object found is whole.
+   std::pair<std::vector<uint64_t>, bool> raw_roots_after_recovery(const fs::path& dir,
+                                                                   uint32_t        count)
+   {
+      sal::allocator                 a(dir, raw_config(sal::sync_type::none), false);
+      sal::allocator::recovery_hooks hooks;
+      hooks.restart_threads = false;
+      a.set_recovery_hooks(hooks);
+      a.register_type_ops<raw_node>();
+      a.recover();
+      auto                  ses = a.create_session();
+      std::vector<uint64_t> magics;
+      bool                  whole = true;
+      for (uint32_t r = 0; r < count; ++r)
+      {
+         auto root = ses->get_root<raw_node>(sal::root_object_number(r));
+         if (!root)
+         {
+            magics.push_back(0);
+            continue;
+         }
+         const auto* node = static_cast<const raw_node*>(a.resolve(root.address()).first);
+         magics.push_back(node->magic);
+         whole = whole && node->whole();
+      }
+      sal::verify_result checked;
+      a.verify_segments(checked);
+      whole = whole && checked.segment_checksums.failed == 0;
+      return {magics, whole};
+   }
+}  // namespace
+
+TEST_CASE("large engine: death inside the sync header that closes a segment at its last position",
+          "[large-crash][sync][segment-end]")
+{
+   const uint32_t SEG = uint32_t(sal::segment_size);
+   for (const char* point : {"segsync:header_built", "segsync:header_linked",
+                             "segsync:read_only_advanced", "segsync:alloc_pos_advanced"})
+   {
+      temporary_directory      dir;
+      uint32_t                 committed = 0;
+      std::vector<std::string> notes;
+      auto ended = in_reporting_child(committed, notes, [&](auto report) {
+         crash::install();
+         sal::allocator a(dir.path, raw_config(sal::sync_type::none), false);
+         a.register_type_ops<raw_node>();
+         a.start_background_threads();
+         auto ses = a.create_session();
+         // The writer stops 384 bytes before the segment's end; its commit's header
+         // takes the grain there and leaves the position 256 before the end, the
+         // segment open.
+         const auto big = ses->template alloc<raw_node>(SEG - 384, sal::alloc_hint{}, uint64_t(0xB1));
+         (void)ses->set_root(sal::root_object_number(0), sal::smart_ptr<raw_node>(ses, big),
+                             sal::sync_type::none);
+         report(1);
+         const auto seg = a.resolve(big).second.segment();
+         for (const auto& info : a.dump().segments)
+            if (info.segment_num == seg)
+               check(info.alloc_pos == int64_t(SEG - 256) && !info.is_finalized,
+                     "the segment is not open at its last header position");
+         // A commit that writes nothing: its header is the one that closes the segment.
+         crash::arm(point, 1);
+         (void)ses->set_root(sal::root_object_number(1), sal::smart_ptr<raw_node>(ses, big),
+                             sal::sync_type::none);
+         note("not reached");
+      });
+      INFO("crash point " << point);
+      REQUIRE(notes.empty());
+      REQUIRE(ended == "the child died of signal 9");
+      REQUIRE(committed == 1);
+      wait_for_store_lock(dir.path);
+      const auto reopened = in_child([&] {
+         const auto [magics, whole] = raw_roots_after_recovery(dir.path, 2);
+         check(magics[0] == 0xB1, "the committed object of the segment is gone after the death");
+         check(whole, "an object or a sync header's checksum is damaged after the death");
+      });
+      REQUIRE(reopened == "");
+   }
+}
+
+// The sync type changes between opens and, through set_runtime_config, while the store
+// is open; commits are made with each; the process is killed. Every commit that
+// returned is there after the recovery, whatever type it and its neighbours had: a
+// sync that pads and protects after ones that did not, and the reverse.
+TEST_CASE("large engine: death after commits of changing sync types", "[large-crash][sync]")
+{
+   temporary_directory dir;
+   constexpr uint32_t  roots = 8;
+   uint64_t            expect[roots]{};
+   {
+      // a first life, closed cleanly: sync none
+      const auto first = in_child([&] {
+         sal::allocator a(dir.path, raw_config(sal::sync_type::none), false);
+         a.register_type_ops<raw_node>();
+         a.start_background_threads();
+         auto ses = a.create_session();
+         for (uint32_t i = 0; i < 40; ++i)
+         {
+            const auto adr =
+                ses->template alloc<raw_node>(uint32_t(128 + 128 * (i % 5)), sal::alloc_hint{}, uint64_t(1 + i));
+            (void)ses->set_root(sal::root_object_number(i % roots),
+                                sal::smart_ptr<raw_node>(ses, adr), sal::sync_type::none);
+         }
+      });
+      REQUIRE(first == "");
+      for (uint32_t i = 0; i < 40; ++i)
+         expect[i % roots] = 1 + i;
+   }
+   uint32_t                 committed = 0;
+   std::vector<std::string> notes;
+   auto ended = in_reporting_child(committed, notes, [&](auto report) {
+      // a second life with a flushing type, then the type changed while open
+      sal::allocator a(dir.path, raw_config(sal::sync_type::msync_sync), false);
+      a.register_type_ops<raw_node>();
+      a.start_background_threads();
+      auto                 ses     = a.create_session();
+      const sal::sync_type types[] = {sal::sync_type::msync_sync, sal::sync_type::none,
+                                      sal::sync_type::mprotect,   sal::sync_type::none,
+                                      sal::sync_type::none,       sal::sync_type::msync_async};
+      for (uint32_t i = 0; i < 240; ++i)
+      {
+         if (i == 80)
+            a.set_runtime_config(raw_config(sal::sync_type::none));
+         if (i == 160)
+            a.set_runtime_config(raw_config(sal::sync_type::mprotect));
+         const sal::sync_type st = i < 80 ? sal::sync_type::msync_sync : types[i % 6];
+         const auto           adr =
+             ses->template alloc<raw_node>(uint32_t(128 + 128 * (i % 7)), sal::alloc_hint{}, uint64_t(100 + i));
+         (void)ses->set_root(sal::root_object_number(i % roots),
+                             sal::smart_ptr<raw_node>(ses, adr), st);
+         report(i + 1);
+      }
+      // written and not committed
+      (void)ses->template alloc<raw_node>(uint32_t(4096), sal::alloc_hint{}, uint64_t(0xDEAD));
+      ::kill(::getpid(), SIGKILL);
+      for (;;)
+         ::pause();
+   });
+   REQUIRE(notes.empty());
+   REQUIRE(ended == "the child died of signal 9");
+   REQUIRE(committed == 240);
+   for (uint32_t i = 0; i < committed; ++i)
+      expect[i % roots] = 100 + i;
+   wait_for_store_lock(dir.path);
+   const auto reopened = in_child([&] {
+      const auto [magics, whole] = raw_roots_after_recovery(dir.path, roots);
+      for (uint32_t r = 0; r < roots; ++r)
+         check(magics[r] == expect[r], "root " + std::to_string(r) + " holds " +
+                                           std::to_string(magics[r]) + ", committed " +
+                                           std::to_string(expect[r]));
+      check(whole, "an object or a sync header's checksum is damaged after the death");
    });
    REQUIRE(reopened == "");
 }

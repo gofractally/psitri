@@ -313,7 +313,7 @@ impl BlockAllocator {
         };
         // SAFETY: mprotect inside this value's own mapping; the pages made
         // read-only hold synced objects, which are never written again (a session
-        // modifies only what lies at or after `_first_writable_page`).
+        // modifies only what lies at or after the segment's `_first_write_pos`).
         if unsafe { libc::mprotect(self.base.add(offset) as *mut _, len, prot) } != 0 {
             return Err(Error::io(&self.path, std::io::Error::last_os_error()));
         }

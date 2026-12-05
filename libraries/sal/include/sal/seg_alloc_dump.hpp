@@ -29,7 +29,7 @@ namespace sal
          bool           is_pinned     = false;  // From segment metadata
          bool           bitmap_pinned = false;  // From mlock_segments bitmap
          bool           is_read_only  = false;  // metadata flag (compactor eligible)
-         bool           hdr_read_only = false;  // segment header _first_writable_page check
+         bool           hdr_read_only = false;  // segment header: wholly read-only (_first_write_pos at the end)
          bool           is_finalized  = false;  // segment header close time set
          bool           is_free       = false;
          uint64_t       age           = 0;

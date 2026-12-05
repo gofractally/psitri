@@ -1855,6 +1855,11 @@ TEST_CASE("large engine: death at every crash point", "[large-crash][points]")
         "needs a session that does not allocate to pinned segments"},
        {"provider:spare_pushed", "needs a session that does not allocate to pinned segments"},
        {"provider:spare_take_free", "needs a session that does not allocate to pinned segments"},
+       {"provider:surplus_popped", "write sessions that close while the store stays open, "
+                                   "leaving more segments prepared than sessions: the "
+                                   "[provider] case dies here"},
+       {"provider:surplus_word_free", "as provider:surplus_popped: the [provider] case dies here"},
+       {"provider:surplus_bit_set", "as provider:surplus_popped: the [provider] case dies here"},
        {"segment:refused", "a writer refused at the limit: the [full] case dies here"},
        {"segment:none_left", "needs an allocation no operation announced, on a store that "
                              "cannot grow: every write announces what it needs"},
@@ -4451,6 +4456,118 @@ TEST_CASE("large engine: death as a write is refused for want of control blocks"
 }
 
 
+
+// ── death in the provider's keeping of prepared and spare segments ─────────────────────
+// gofractally/psitri#52: the provider prepares one segment per active write session,
+// gives prepared segments back to the free ones when sessions close, and keeps a
+// reserve of free segments with their storage. The process is killed inside each of
+// those, and with writers holding segments. The next open recovers: every
+// acknowledged commit is there, the audit is clean (no segment claimed and lost), one
+// segment is prepared again, and the store takes writes.
+namespace
+{
+   enum provider_scenario
+   {
+      sessions_close,    // surplus prepared segments go back to the free ones
+      writers_take,      // segments are taken: the reserve is topped up
+      writers_holding    // nothing in progress: four writers each hold a segment
+   };
+   void die_in_the_provider(const std::string& point, uint64_t at, provider_scenario what)
+   {
+      temporary_directory      dir;
+      uint32_t                 committed = 0;
+      std::vector<std::string> notes;
+      const int64_t            limit = int64_t(4) << 30;
+      auto ended = in_reporting_child(committed, notes, [&](auto report) {
+         crash::install();
+         auto db = database::open(dir.path, psitri::open_mode::create_or_open, full_config(limit));
+         auto ws = db->start_write_session();
+         std::optional<psitri::storage_full> why;
+         uint32_t n = fill(*ws, 0, 0, 20, why, report);
+         // three more writers, each on its own root, each holding a segment
+         std::vector<decltype(ws)> more;
+         for (uint32_t root = 1; root <= 3; ++root)
+         {
+            more.push_back(db->start_write_session());
+            fill(*more.back(), root, 0, 1, why);
+         }
+         const auto prepared_for_all = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+         while (db->health().segments_queued != 4 &&
+                std::chrono::steady_clock::now() < prepared_for_all)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+         check(db->health().segments_queued == 4,
+               "four writers hold segments and " + std::to_string(db->health().segments_queued) +
+                   " are prepared");
+         if (what == writers_holding)
+         {
+            ::kill(::getpid(), SIGKILL);
+            for (;;)
+               ::pause();
+         }
+         crash::arm(point, at);
+         if (what == sessions_close)
+            more.clear();
+         else
+            fill(*ws, 0, n, 400, why, report);
+         std::this_thread::sleep_for(std::chrono::seconds(5));
+         note("not reached");
+      });
+      INFO("crash point " << point << ", pass " << at);
+      REQUIRE(notes.empty());  // "not reached": the marker was never passed
+      REQUIRE(ended == "the child died of signal 9");
+      REQUIRE(committed >= 20);
+      wait_for_store_lock(dir.path);
+      const auto reopened = in_child([&] {
+         auto db = database::open(dir.path, psitri::open_mode::open_existing, full_config(limit));
+         check(db->recovery_performed() == sal::recovery_mode::app_crash,
+               "the open after a death ran no recovery");
+         check(damaged_in(*db, 0, 0, committed) == 0,
+               "acknowledged values are missing or damaged after the death");
+         audit_clean(*db, "after a death at " + point);
+         // no session writes: one segment is prepared, whatever the dead owner had
+         const auto settled = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+         while (db->health().segments_queued != 1 && std::chrono::steady_clock::now() < settled)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+         check(db->health().segments_queued == 1,
+               std::to_string(db->health().segments_queued) +
+                   " segments are prepared after the reopen, with no writer");
+         const auto h = db->health();
+         check(h.segments_free + h.segments_active + h.segments_read_only + h.segments_pending +
+                       h.segments_queued ==
+                   h.segment_count,
+               "a segment is in no state after the reopen");
+         {
+            auto           ws  = db->start_write_session();
+            const uint32_t end = fill_patiently(*ws, 0, committed + 1, 20, 60);
+            check(end == committed + 21, "the recovered store takes no writes");
+         }
+         db->wait_for_compactor();
+         audit_clean(*db, "after writes that followed a death at " + point);
+      });
+      REQUIRE(reopened == "");
+   }
+}  // namespace
+
+TEST_CASE("large engine: death as surplus prepared segments are given back",
+          "[large-crash][provider]")
+{
+   die_in_the_provider("provider:surplus_popped", 1, sessions_close);
+   die_in_the_provider("provider:surplus_word_free", 2, sessions_close);
+   die_in_the_provider("provider:surplus_bit_set", 1, sessions_close);
+}
+TEST_CASE("large engine: death as the reserve of spare segments is topped up",
+          "[large-crash][provider]")
+{
+   die_in_the_provider("provider:reserve_obtained", 1, writers_take);
+   die_in_the_provider("provider:reserve_bit_set", 2, writers_take);
+   die_in_the_provider("provider:reserve_kept", 3, writers_take);
+}
+TEST_CASE("large engine: death with writers holding segments leaves one prepared segment",
+          "[large-crash][provider]")
+{
+   die_in_the_provider("", 0, writers_holding);
+}
 
 // ── more of the store at its limit ──────────────────────────────────────────────────────
 // Several writers at once, each on its own root, fill the store together and are all

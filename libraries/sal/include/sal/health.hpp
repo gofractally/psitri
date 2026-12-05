@@ -131,9 +131,9 @@ namespace sal
       /// at most 32 TiB.
       uint64_t address_space_asked_bytes = 0;
       /// What the system granted: the same, or a half, a quarter, ... of it when it
-      /// refused. The segment file cannot grow past it in this open. Less than
-      /// address_space_asked_bytes: the request was refused and the store is capped
-      /// below what was configured.
+      /// refused. The segment file cannot grow past it in this open.
+      /// (Both are the READ-WRITE owner's: a read-only open reports what the last
+      /// owner recorded, 0 for a store whose last owner predates the record.)
       uint64_t address_space_granted_bytes = 0;
       /// Bytes the compactor has copied since open (the copies of what was live in the
       /// segments it compacted, and of what it promoted to the cache). Zeroed at open.
@@ -152,6 +152,20 @@ namespace sal
       /// reach the segment's end and adds that tail. Measurement only: none of it is
       /// in a segment's freed count because of this counter. Zeroed at open.
       uint64_t sync_padding_bytes = 0;
+      /// The operator's limit as configured for this open (runtime_config::
+      /// max_database_size, or what set_storage_limits last gave), bytes; 32 TiB
+      /// (sal::max_database_size) when none is configured.
+      ///
+      /// THE STORE IS CAPPED BELOW ITS CONFIGURED SIZE exactly when
+      ///    address_space_granted_bytes < address_space_asked_bytes   (the system
+      ///        refused the reservation; it was halved), and
+      ///    address_space_granted_bytes < max_database_size_bytes     (what was
+      ///        granted is less than the limit the operator set).
+      /// The first alone is not that: the store asks for four times its limit (so
+      /// that the limit can be raised while open), and a half of that still holds it.
+      /// The second alone is not that either: with no limit configured the store asks
+      /// for the filesystem's capacity, which is below 32 TiB on most machines.
+      uint64_t max_database_size_bytes = 0;
    };
 
    /// One segment of the segment map: its meta as it lies in the header (16 bytes).

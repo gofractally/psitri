@@ -966,6 +966,7 @@ namespace sal
       std::atomic<int64_t> _meta_reserved{0};
       [[noreturn]] void throw_storage_full(const char* what_needed) const;
       [[noreturn]] void throw_cannot_give(const char* what_needed) const;
+      [[noreturn]] void throw_no_provider() const;
 
      public:
       /// Slots (control blocks, share counters) a write is assumed to need at most: one
@@ -1013,7 +1014,11 @@ namespace sal
        * Each is 0..sal::max_compact_threshold_mb (the segment size in MiB: 32); 0:
        * every segment the compactor may take qualifies; the largest value: only a
        * segment that is wholly freed. A value out of range throws
-       * std::invalid_argument and nothing is changed.
+       * std::invalid_argument and nothing is changed. On a store opened read-only:
+       * std::logic_error (the Rust port refuses it too).
+       *
+       * This is the only way the thresholds of an open store change:
+       * set_runtime_config leaves them as they are.
        *
        * Any thread, at any time after open, while the compactor runs: the values are
        * written to the mapped configuration, one byte each, and the compactor loads
@@ -1029,7 +1034,8 @@ namespace sal
       compact_thresholds compact_thresholds_now() const noexcept
       {
          const auto mb = get_compact_thresholds();
-         return {compact_threshold_bytes(mb.unpinned_mb), compact_threshold_bytes(mb.pinned_mb)};
+         return {compact_threshold_bytes(mb.unpinned_mb), compact_threshold_bytes(mb.pinned_mb),
+                 _grow_refused.load(std::memory_order_relaxed) ? deadest_min_freed_bytes : 0};
       }
 
       /**
@@ -1072,13 +1078,26 @@ namespace sal
       /**
        * How many segments the provider keeps existing with their storage, in nobody's
        * hands and promised to no session (storage_usage::available_segments), prepared
-       * or free: reserve_segments + 1 (five), or the prepared
-       * segments of the write sessions when those are more. The prepared segments are
-       * part of it; the rest are free segments that keep their storage. They are what
-       * removes and the compactor draw on when the store can no longer grow (a disk
-       * that something else has filled gives nothing): the reserve has to exist
-       * before it is needed. (Until #52 the two queues were kept at eight between
-       * them, which held the reserve without saying so.)
+       * or free: reserve_segments plus one for each active write session, at least
+       * one (prepared_segment_target; those are the prepared ones, the reserve is free
+       * segments that keep their storage).
+       *
+       * Where the count comes from. What a store that can no longer grow must still
+       * be able to do without being given a segment: a remove takes at most one
+       * segment before it gives space back, and compacting one segment takes at
+       * most two (the compactor's open destination and the next: a source holds less
+       * than a segment). claim_segments keeps compactor_reserve_segments (2) from
+       * removes and remove_reserve_segments (2) more from ordinary writes: 4. An
+       * ordinary write is admitted only while what exists and what the store could
+       * still be given, less what it takes, stays at 4 or more. "Could still be
+       * given" is what the provider last worked out (a quarter second old at most):
+       * when something else fills the disk in that time, every active write session
+       * can still roll over once on the strength of it, one segment each (a session
+       * takes one at a time; a write that needs more announces it and waits for them
+       * to be added). So that those rollovers do not come out of the 4, there is one
+       * segment more per active write session: the prepared one. With one writer: 5.
+       * (Until #52 the two queues were kept at eight between them, which was this
+       * reserve for up to four writers, without saying so, and less than it for more.)
        */
       uint32_t spare_segment_level() const noexcept;
 

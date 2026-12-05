@@ -106,14 +106,12 @@ namespace sal
          /// A segment the provider has just obtained storage for (a new one at the end
          /// of the file, or a free one whose blocks had been given back) comes to the
          /// free map without having held anything in this life: it is not read-only, it
-         /// is in no queue and no session has it. Its state word is 0 (never used),
-         /// `free` (it was free before), or `queued`: the word of a block the file has
-         /// just grown by can be the one a prepared segment at that place left when an
-         /// earlier owner closed (truncate_free_tail_stopped returns the queues to the
-         /// free map and cuts the free tail off the file without rewriting the words).
+         /// is in no queue and no session has it. Its state word is 0 (never used) or
+         /// `free` (it was free before).
          void added_to_free_list_unused()
          {
-            assert(not(flags.load(std::memory_order_relaxed) & (active | read_only | pending)));
+            assert(not(flags.load(std::memory_order_relaxed) &
+                       (active | queued | read_only | pending)));
             enter(free);
          }
          /// transition to active from queued

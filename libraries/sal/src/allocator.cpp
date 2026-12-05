@@ -527,12 +527,17 @@ namespace sal
       // opener believe dead sessions are still alive.
       _mapped_state->_session_data.reset_process_state();
       // (zeroed at open like the sessions' bytes written; and what this open asked for
-      // and was granted of address space, for health())
-      _mapped_state->compactor_bytes_copied.store(0, std::memory_order_relaxed);
-      _mapped_state->address_space_asked.store(_block_alloc.address_space_asked(),
-                                               std::memory_order_relaxed);
-      _mapped_state->address_space_granted.store(_block_alloc.address_space_granted(),
-                                                 std::memory_order_relaxed);
+      // and was granted of address space, for health(). A read-only open leaves the
+      // three words as the last read-write owner stored them: its own reservation is
+      // not the store's, and its copy of the header is private.)
+      if (!_read_only)
+      {
+         _mapped_state->compactor_bytes_copied.store(0, std::memory_order_relaxed);
+         _mapped_state->address_space_asked.store(_block_alloc.address_space_asked(),
+                                                  std::memory_order_relaxed);
+         _mapped_state->address_space_granted.store(_block_alloc.address_space_granted(),
+                                                    std::memory_order_relaxed);
+      }
 
       // Reset all session read locks. Stale locks from a previous crash would
       // otherwise block the segment provider from draining the recycled-segments
@@ -621,10 +626,19 @@ namespace sal
       // Drain the provider's ready queues back into free_segments bitmap.
       // These segments were popped from free_segments (or freshly allocated)
       // and prepared for reuse but never claimed by a session.
+      // Their state words say `queued`: they say `free` again, like the map. (A word
+      // left `queued` outlived the truncation below and was found, by the next owner,
+      // on the block the file grew by at that place.)
       while (auto seg = provider_state.ready_pinned_segments.try_pop())
+      {
+         _mapped_state->_segment_data.returned_to_free(*seg);
          provider_state.free_segments.set(*(*seg));
+      }
       while (auto seg = provider_state.ready_unpinned_segments.try_pop())
+      {
+         _mapped_state->_segment_data.returned_to_free(*seg);
          provider_state.free_segments.set(*(*seg));
+      }
       SAL_CRASH_POINT("close:ready_queues_returned");
 
       uint32_t num_segs  = _block_alloc.num_blocks();
@@ -650,6 +664,9 @@ namespace sal
             update_segment_pinned_state(segment_number(i), false);
          }
          provider_state.free_segments.reset(i);
+         // The block goes; its word says so (free, nothing freed), for whatever the
+         // file later grows by at this place.
+         _mapped_state->_segment_data.recovered_free(segment_number(i));
       }
       SAL_INFO("truncate_free_tail: {} -> {} segments (freeing {} MB)",
                num_segs, new_count,
@@ -2008,10 +2025,15 @@ namespace sal
       {
          return false;
       }
+      // (sal::qualifies decides here too: the clause for a store that cannot grow)
+      const compact_thresholds thresholds = compact_thresholds::for_deadest_pass();
+      const uint64_t           now_ms     = *get_current_time_msec();
       for (segment_number i{0}; i < total_segs; ++i)
-         if (seg_data.may_compact(i))
-            if (const auto freed = seg_data.get_freed_space(i); freed >= 64 * 1024)
-               dead.emplace_back(uint32_t(freed), i);
+      {
+         const auto freed = seg_data.get_freed_space(i);
+         if (qualifies(i, freed, seg_data.get_flags_acquire(i), now_ms, thresholds))
+            dead.emplace_back(uint32_t(freed), i);
+      }
       const size_t n = std::min(most, dead.size());
       std::partial_sort(dead.begin(), dead.begin() + n, dead.end(),
                         [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -2310,7 +2332,7 @@ namespace sal
       const auto& seg_data             = _mapped_state->_segment_data;
       // The thresholds as they are now: loaded at each pass, never kept between passes
       // (set_compact_thresholds). sal::qualifies decides, as it does for health().
-      const compact_thresholds thresholds = compact_thresholds_now();
+      const compact_thresholds thresholds = compact_thresholds_now().for_threshold_pass();
       const uint64_t           now_ms     = *get_current_time_msec();
       for (segment_number i{0}; i < total_segs; ++i)
       {
@@ -2361,7 +2383,7 @@ namespace sal
 
       // The thresholds as they are now: loaded at each pass, never kept between passes
       // (set_compact_thresholds). sal::qualifies decides, as it does for health().
-      const compact_thresholds thresholds = compact_thresholds_now();
+      const compact_thresholds thresholds = compact_thresholds_now().for_threshold_pass();
       const uint64_t           now_ms     = *get_current_time_msec();
       for (segment_number i{0}; i < total_segs; ++i)
       {
@@ -3018,6 +3040,8 @@ namespace sal
       h.address_space_asked_bytes   = state.address_space_asked.load(std::memory_order_relaxed);
       h.address_space_granted_bytes = state.address_space_granted.load(std::memory_order_relaxed);
       h.compactor_bytes_copied      = state.compactor_bytes_copied.load(std::memory_order_relaxed);
+      h.max_database_size_bytes     = uint64_t(
+          std::max<int64_t>(0, _max_database_size.load(std::memory_order_relaxed)));
       const auto& seg_data = state._segment_data;
       for (uint64_t i = 0; i < segs; ++i)
       {
@@ -3183,6 +3207,9 @@ namespace sal
              "sal: a compaction threshold is 0 to " + std::to_string(max_compact_threshold_mb) +
              " MiB (the segment size); given " + std::to_string(unpinned_mb) + " (unpinned) and " +
              std::to_string(pinned_mb) + " (pinned)");
+      if (_read_only)
+         throw std::logic_error(
+             "sal: the store is open read-only: its configuration cannot be changed");
       auto& cfg = _mapped_state->_config;
       __atomic_store_n(&cfg.compact_unpinned_unused_threshold_mb, uint8_t(unpinned_mb),
                        __ATOMIC_RELAXED);
@@ -3211,8 +3238,8 @@ namespace sal
 
    uint32_t allocator::spare_segment_level() const noexcept
    {
-      return std::max<uint32_t>(uint32_t(reserve_segments) + 1,
-                                prepared_segment_target(true) + prepared_segment_target(false));
+      return uint32_t(reserve_segments) + prepared_segment_target(true) +
+             prepared_segment_target(false);
    }
 
    void allocator::set_storage_limits(int64_t max_database_size,
@@ -3598,8 +3625,11 @@ namespace sal
          auto seg = queue.try_pop();
          if (!seg)
             continue;  // a session took it meanwhile
+         SAL_CRASH_POINT("provider:surplus_popped");
          _mapped_state->_segment_data.returned_to_free(*seg);
+         SAL_CRASH_POINT("provider:surplus_word_free");
          provider_state.free_segments.set(**seg);
+         SAL_CRASH_POINT("provider:surplus_bit_set");
          provider_set_backing(*seg, backing_yes);
          ++_free_backed;
       }
@@ -3633,8 +3663,8 @@ namespace sal
 
    // The store keeps spare_segment_level() segments that exist with their storage and
    // are nobody's (prepared in a queue, or free): the reserve that removes and the
-   // compactor draw on when the store can no longer grow, and one beyond it, or the
-   // prepared segments of the write sessions when those are more. Until
+   // compactor draw on when the store can no longer grow, and beyond it the prepared
+   // segments of the write sessions (see spare_segment_level for the count). Until
    // gofractally/psitri#52 the eight segments the two queues were kept at were that
    // reserve; with a queue that follows the sessions it is held here. The storage is
    // asked for as ordinary growth is (into the disk's margin only below the reserve),
@@ -3650,9 +3680,12 @@ namespace sal
          auto seg = provider_obtain_storage(false);
          if (!seg)
             return;
+         SAL_CRASH_POINT("provider:reserve_obtained");
          provider_state.free_segments.set(**seg);
+         SAL_CRASH_POINT("provider:reserve_bit_set");
          _mapped_state->_segment_data.added_unused_to_free_segments(*seg);
          ++_free_backed;
+         SAL_CRASH_POINT("provider:reserve_kept");
       }
    }
 
@@ -3674,6 +3707,18 @@ namespace sal
     * still be returning segments, and is then refused. A session that only fails the
     * second waits for the provider to add the segments, and is refused if it cannot.
     */
+   // A session needs a segment that the provider thread would have to add or prepare,
+   // and there is none (start_threads_now false, or the threads are stopped). Since the
+   // store prepares one segment per active write session, such an allocator has the one
+   // segment its open prepared. Said in release builds too; never waited for.
+   void allocator::throw_no_provider() const
+   {
+      throw std::logic_error(
+          "sal: a session needs a segment, none is prepared, and the allocator has no "
+          "segment_provider thread to prepare one (it was made with start_threads_now "
+          "false, or its background threads are stopped): start_background_threads() first");
+   }
+
    bool allocator::claim_segments(uint32_t count, space_role role)
    {
       const int64_t n     = int64_t(count);
@@ -3737,6 +3782,12 @@ namespace sal
          if (got)
             return true;
       }
+      else if (admitted)
+      {
+         // The limits allow the segments; they have to be added or prepared, and
+         // nothing will: that is not a full store.
+         throw_no_provider();
+      }
       SAL_CRASH_POINT("segment:refused");
       throw_cannot_give(role == space_role::freeing ? "a remove the segment it may need"
                                                     : "a write the segments it may need");
@@ -3786,9 +3837,15 @@ namespace sal
       // allocator made without its threads (start_threads_now false: a unit test, a
       // tool) has the segments its open prepared and no more; once they are used this
       // wait would never end. A hang is the bug: fail loudly instead.
-      assert(_segment_provider_thread.has_value() &&
-             "a session needs a segment and the allocator has no segment_provider thread "
-             "(start_threads_now false) to prepare one: this wait would not end");
+      // (In release builds too: the store prepares one segment per active write session,
+      // so an allocator without its threads has the one its open prepared.)
+      if (!_segment_provider_thread.has_value())
+      {
+         // give the promise back
+         _seg_promised.fetch_sub(1, std::memory_order_relaxed);
+         _seg_avail.fetch_add(1, std::memory_order_release);
+         throw_no_provider();
+      }
       // (the provider prepares for those who wait as for those who hold a segment:
       // prepared_segment_target)
       _queue_waiters[alloc_to_pinned ? 1 : 0].fetch_add(1, std::memory_order_acq_rel);
@@ -4139,7 +4196,17 @@ namespace sal
       // grows again, without being reopened, once they allow it.
       _max_database_size.store(cfg.max_database_size, std::memory_order_release);
       _min_free_disk_space.store(cfg.min_free_disk_space, std::memory_order_release);
-      _mapped_state->_config = cfg;
+      // Everything but the compaction thresholds: those two bytes are set by
+      // set_compact_thresholds alone (validated, stored as atomics while the compactor
+      // loads them). A caller that passes back the configuration it opened with would
+      // otherwise undo a threshold set since, without saying so.
+      static_assert(offsetof(runtime_config, compact_unpinned_unused_threshold_mb) ==
+                    offsetof(runtime_config, compact_pinned_unused_threshold_mb) + 1);
+      const size_t first = offsetof(runtime_config, compact_pinned_unused_threshold_mb);
+      auto*        to    = reinterpret_cast<char*>(&_mapped_state->_config);
+      const auto*  from  = reinterpret_cast<const char*>(&cfg);
+      std::memcpy(to, from, first);
+      std::memcpy(to + first + 2, from + first + 2, sizeof(runtime_config) - first - 2);
       _mapped_state->_cache_difficulty_state.configure_cache(
           cfg.max_pinned_cache_size_mb * 1024ULL * 1024ULL, cfg.read_cache_window_sec);
    }

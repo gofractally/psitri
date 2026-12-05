@@ -20,8 +20,31 @@ namespace sal
    {
       uint64_t unpinned_bytes = 0;
       uint64_t pinned_bytes   = 0;
+      /// Not 0 while the store cannot grow: space is then what is short, not write
+      /// volume, and a segment qualifies from this much freed space on, whatever its
+      /// kind (deadest_min_freed_bytes; allocator::compact_deadest_segments takes the
+      /// deadest of them). 0: the store can grow, the thresholds above decide alone.
+      uint64_t cannot_grow_bytes = 0;
       friend bool operator==(const compact_thresholds&, const compact_thresholds&) = default;
+
+      /// What the threshold passes go by (compact_pinned_segment,
+      /// compact_unpinned_segment): the thresholds of the two kinds alone.
+      constexpr compact_thresholds for_threshold_pass() const noexcept
+      {
+         return {unpinned_bytes, pinned_bytes, 0};
+      }
+      /// What the pass of a store that cannot grow goes by (compact_deadest_segments):
+      /// the cannot-grow clause alone.
+      static constexpr compact_thresholds for_deadest_pass() noexcept;
    };
+
+   /// The least freed space from which a segment of a store that cannot grow is worth
+   /// moving (64 KiB).
+   inline constexpr uint64_t deadest_min_freed_bytes = 64 * 1024;
+   constexpr compact_thresholds compact_thresholds::for_deadest_pass() noexcept
+   {
+      return {~uint64_t(0), ~uint64_t(0), deadest_min_freed_bytes};
+   }
 
    /// The freed-space count of a segment in which nothing is live: everything but its
    /// footer. (The count never reaches segment_size: the footer is never freed.)
@@ -50,7 +73,12 @@ namespace sal
     *
     * Today: the state word gives the segment to the compactor (read-only and in no
     * other state; `pinned` is beside the state) and its freed space is at or over the
-    * threshold of its kind.
+    * threshold of its kind, or, while the store cannot grow, at or over
+    * thresholds.cannot_grow_bytes.
+    *
+    * (What a pass then does with the segments that qualify is the pass's: the
+    * threshold passes move them when together they free a segment, the pass of a
+    * store that cannot grow moves the deadest of them on the same condition.)
     */
    constexpr bool qualifies(segment_number            seg,
                             uint32_t                  freed,
@@ -62,7 +90,8 @@ namespace sal
       (void)now_ms;
       using meta = mapped_memory::segment_meta;
       return meta::may_compact(flags) &&
-             freed >= ((flags & meta::pinned) ? thresholds.pinned_bytes
-                                              : thresholds.unpinned_bytes);
+             (freed >= ((flags & meta::pinned) ? thresholds.pinned_bytes
+                                               : thresholds.unpinned_bytes) ||
+              (thresholds.cannot_grow_bytes != 0 && freed >= thresholds.cannot_grow_bytes));
    }
 }  // namespace sal

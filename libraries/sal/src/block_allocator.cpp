@@ -103,7 +103,9 @@ namespace sal
       return block_size;  // At least one block
    }
 
-   // [testing] see block_allocator::testing_refuse_address_space_above
+   // [testing] see block_allocator::testing_refuse_address_space_above. Compiled into
+   // release builds too (the tests run against them): a thread-local word that is 0
+   // unless a test sets it, read once per block_allocator constructed.
    static thread_local uint64_t testing_refuse_above = 0;
    void block_allocator::testing_refuse_address_space_above(uint64_t bytes) noexcept
    {

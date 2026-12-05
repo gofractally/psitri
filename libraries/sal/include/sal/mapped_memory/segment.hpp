@@ -471,10 +471,11 @@ namespace sal
 
          /**
           * We can only modify data in the range [_first_write_pos, _alloc_pos): what a
-          * sync has not yet closed. The boundary is a byte position: under a sync type
-          * that protects pages it is a page boundary (the sync pads to one), under
-          * sync_type::none it is right behind the sync header, wherever in a page
-          * that is. An object lies wholly on one side of it: the boundary is always the
+          * sync has not yet closed. The boundary is a byte position: after a sync that
+          * write-protects (runtime_config::write_protect_on_commit, or the level
+          * sync_type::mprotect) it is a page boundary (the sync pads to one); after
+          * one that does not, flushed or not, it is right behind the sync header,
+          * wherever in a page that is. An object lies wholly on one side of it: the boundary is always the
           * end of a sync header, and objects do not span headers.
           */
          bool can_modify(uint32_t pos) const

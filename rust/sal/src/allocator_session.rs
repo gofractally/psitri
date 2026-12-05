@@ -1056,8 +1056,14 @@ impl<'a> AllocatorSession<'a> {
     /// on a page boundary. One that flushes without padding would flush the
     /// page its header lies in as it is now, and the next sync would flush
     /// that page again with what was written to it since.)
-    fn protect_and_flush(&mut self, seg: u32, from: u32, len: u64, st: SyncType) -> Result<()> {
-        let protects = st.protects_pages(self.write_protect());
+    fn protect_and_flush(
+        &mut self,
+        seg: u32,
+        from: u32,
+        len: u64,
+        st: SyncType,
+        protects: bool,
+    ) -> Result<()> {
         if !(protects || st.flushes_pages()) || len == 0 {
             return Ok(());
         }
@@ -1084,6 +1090,10 @@ impl<'a> AllocatorSession<'a> {
         let alloc_pos = s.alloc_pos();
         let cur_fwp_pos = s.first_write_pos() as u32; // SEG for a wholly read-only segment
         let wholly_read_only = s.is_read_only();
+        // What this sync does, decided once (as in C++, where the switch can
+        // change under a running sync): whether it pads and whether it
+        // protects are one answer, used for both.
+        let protects = st.protects_pages(self.write_protect());
         // A sync header is 68 bytes, its checksum last. A segment that is still
         // written keeps room for the header that will close it. Every header
         // written while the segment stays open must keep that: a marker (one
@@ -1129,16 +1139,17 @@ impl<'a> AllocatorSession<'a> {
             // (a boundary left mid-page by a sync without protection: the page
             // it is in holds only committed data below it, and is protected whole)
             let from = cur_fwp_pos & !(page - 1);
-            self.protect_and_flush(seg, from, SEGMENT_SIZE - from as u64, st)?;
+            self.protect_and_flush(seg, from, SEGMENT_SIZE - from as u64, st, protects)?;
             return Ok(SEGMENT_SIZE - cur_fwp_pos as u64);
         }
-        // Where this sync ends. A sync that protects pages (every type but
-        // `None`) ends at the next page boundary that leaves the header its 64
-        // bytes: only whole pages can be protected, so what follows must start
-        // on a new one (positions are whole grains, so "64 bytes on" leaves the
-        // 68-byte header a grain or more). A sync that protects nothing has no reason
+        // Where this sync ends. A sync that protects pages
+        // (`write_protect_on_commit`, or the level `Mprotect`) ends at the next
+        // page boundary at least 64 bytes on: only whole pages can be
+        // protected, so what follows must start on a new one (positions are
+        // whole grains, so that leaves the 68-byte header a grain or more). A
+        // sync that protects nothing, whether it flushes or not, has no reason
         // to: its header takes one grain and allocation goes on right behind it.
-        let mut next_pos = if st.pads_to_page(self.write_protect()) {
+        let mut next_pos = if protects {
             (alloc_pos + 64).next_multiple_of(page)
         } else {
             alloc_pos + GRAIN
@@ -1161,7 +1172,7 @@ impl<'a> AllocatorSession<'a> {
         s.set_alloc_pos(new_alloc_pos);
         // (rounded down to its page: see the terminal case above)
         let from = cur_fwp_pos & !(page - 1);
-        self.protect_and_flush(seg, from, (next_pos - from) as u64, st)?;
+        self.protect_and_flush(seg, from, (next_pos - from) as u64, st, protects)?;
         Ok((next_pos - cur_fwp_pos) as u64) // what this sync closed
     }
 

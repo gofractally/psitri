@@ -141,6 +141,17 @@ namespace sal
    // make those earlier commits durable (their pages in other segments, and the roots
    // file as it was then, were never flushed): durability is that of the level each
    // commit was made with.
+   //
+   // Two more things an operator should know about the levels:
+   //  - The compactor syncs what it copies at the STORE's level
+   //    (runtime_config::sync_mode), not at the level a commit asked for. A store
+   //    opened with sync_mode none whose commits ask for fsync one by one has durable
+   //    commits and unflushed compactor copies of them (the sources stay until the
+   //    copies' segment is flushed by something else; this is as it was).
+   //  - After a power loss the Large Engine distrusts a segment's footer, and keeps
+   //    only what the sync headers vouch for (recovery_hooks::truncate_unsynced_tails),
+   //    for stores whose sync_mode is fsync or full. A store at msync_sync or below is
+   //    recovered by the path that trusts the footer's allocation position.
    inline std::ostream& operator<<(std::ostream& os, sync_type st)
    {
       switch (st)

@@ -12,6 +12,18 @@ namespace sal
       /// POD and <= 44 bytes
       uint64_t segment::sync(sync_type st, const runtime_config& cfg, std::span<char> user_data)
       {
+         // What this sync does, decided ONCE. `cfg` is, on the commit paths, the store's
+         // live configuration, which allocator::set_runtime_config rewrites from another
+         // thread: were the switch read where the sync decides to pad and again where
+         // it decides to protect, a change between the two would protect a page the
+         // sync did not pad, with allocation going on in it, and the writer's next
+         // allocation would fault.
+         const bool protects = sync_protects_pages(st, cfg.write_protect_on_commit);
+         const bool pads     = protects;  // sync_pads_to_page: the same question
+         const bool flushes  = sync_flushes_pages(st);
+         static_assert(sync_pads_to_page(sync_type::none, true) &&
+                       !sync_pads_to_page(sync_type::fsync, false));
+
          auto alloc_pos = get_alloc_pos();
 
          uint32_t cur_first_writable_page_pos = _first_write_pos.load(std::memory_order_relaxed);
@@ -89,7 +101,7 @@ namespace sal
                set_alloc_pos(alloc_pos + marker_size);
                SAL_TRACK_ALLOC(ahead, marker_size, "metadata_sync_header");
                SAL_CRASH_POINT("segsync:marker_written");
-               if (sync_flushes_pages(st))
+               if (flushes)
                {
                   const uint32_t page_size = system_config::os_page_size();
                   const uint32_t page_pos  = alloc_pos & ~(page_size - 1);
@@ -144,12 +156,12 @@ namespace sal
             SAL_CRASH_POINT("segsync:terminal_read_only");
             uint64_t protect_size = segment_size - old_fwp_pos;
 
-            if (sync_protects_pages(st, cfg.write_protect_on_commit) && mprotect(data + old_fwp_pos, protect_size, PROT_READ))
+            if (protects && mprotect(data + old_fwp_pos, protect_size, PROT_READ))
             {
                SAL_ERROR("mprotect failed: {}", strerror(errno));
                throw std::runtime_error("mprotect failed");
             }
-            if (sync_flushes_pages(st))
+            if (flushes)
             {
                int mode = st == sync_type::msync_async ? MS_ASYNC : MS_SYNC;
                durable_msync(data + old_fwp_pos, protect_size, mode);
@@ -160,14 +172,15 @@ namespace sal
 
          char* alloc_ptr = data + alloc_pos;
 
-         // Where this sync ends. A sync that protects pages (every type but none) ends
-         // at the next page boundary at least 64 bytes on (positions are whole grains
-         // of 128, so that leaves the 68-byte header a grain or more): only whole
-         // pages can be protected, so what follows must start on a new one. A sync
-         // that protects nothing (sync_type::none) has no reason to: its header takes
-         // one grain and allocation goes on right behind it.
+         // Where this sync ends. A sync that protects pages
+         // (runtime_config::write_protect_on_commit, or the level sync_type::mprotect)
+         // ends at the next page boundary at least 64 bytes on (positions are whole
+         // grains of 128, so that leaves the 68-byte header a grain or more): only
+         // whole pages can be protected, so what follows must start on a new one. A
+         // sync that protects nothing, whether it flushes or not, has no reason to:
+         // its header takes one grain and allocation goes on right behind it.
          uint32_t next_page_pos =
-             sync_pads_to_page(st, cfg.write_protect_on_commit)
+             pads
                  ? ucc::round_up_multiple<uint32_t>(alloc_pos + 64,
                                                     system_config::os_page_size())
                  : alloc_pos + cacheline_size;
@@ -235,13 +248,13 @@ namespace sal
                                            ucc::round_up_multiple<uint64_t>(
                                                next_page_pos, system_config::os_page_size())) -
                         old_first_writable_page_pos;
-         if (sync_protects_pages(st, cfg.write_protect_on_commit) &&
+         if (protects &&
              mprotect(data + old_first_writable_page_pos, protect_size, PROT_READ))
          {
             SAL_ERROR("mprotect failed: {}", strerror(errno));
             throw std::runtime_error("mprotect failed");
          }
-         if (sync_flushes_pages(st))
+         if (flushes)
          {
             int mode = st == sync_type::msync_async ? MS_ASYNC : MS_SYNC;
             durable_msync(data + old_first_writable_page_pos, protect_size, mode);

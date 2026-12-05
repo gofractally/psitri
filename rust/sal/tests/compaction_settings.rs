@@ -631,8 +631,9 @@ fn health_reports_the_address_space_asked_for_and_granted() {
 fn health_counts_syncs_and_the_padding_their_headers_take() {
     let page = sal::mapped_memory::segment::os_page_size() as u32;
     // The rule: a sync pads to the page boundary if and only if it protects
-    // pages. The levels are cumulative, so every level but `None` protects,
-    // and pads for that reason.
+    // pages, and whether it protects is the store's switch
+    // (`write_protect_on_commit`), whatever its flush level; `Mprotect` is
+    // "no flush, protected" by itself.
     for st in [
         SyncType::None,
         SyncType::Mprotect,
@@ -641,20 +642,30 @@ fn health_counts_syncs_and_the_padding_their_headers_take() {
         SyncType::Fsync,
         SyncType::Full,
     ] {
-        assert_eq!(st.protects_pages(), st != SyncType::None);
         assert_eq!(st.flushes_pages(), st >= SyncType::MsyncAsync);
-        assert_eq!(st.pads_to_page(), st.protects_pages());
+        assert!(st.protects_pages(true));
+        assert_eq!(st.protects_pages(false), st == SyncType::Mprotect);
+        assert_eq!(st.pads_to_page(true), st.protects_pages(true));
+        assert_eq!(st.pads_to_page(false), st.protects_pages(false));
     }
-    for st in [SyncType::None, SyncType::Mprotect, SyncType::MsyncSync] {
-        let pads = st.pads_to_page();
-        let name = match st {
-            SyncType::None => "none",
-            SyncType::Mprotect => "mprotect",
-            _ => "msync_sync",
+    assert_eq!(RuntimeConfig::default().write_protect_on_commit, 0); // the default: off
+    for (st, protect, name) in [
+        (SyncType::None, false, "none"),
+        (SyncType::None, true, "none+protect"),
+        (SyncType::Mprotect, false, "mprotect"),
+        (SyncType::MsyncSync, false, "msync_sync"),
+        (SyncType::MsyncSync, true, "msync_sync+protect"),
+        (SyncType::Fsync, false, "fsync"),
+        (SyncType::Fsync, true, "fsync+protect"),
+    ] {
+        let pads = st.pads_to_page(protect);
+        let store_config = RuntimeConfig {
+            write_protect_on_commit: protect as u8,
+            ..config(255, 255)
         };
         let dir = Scratch::new(&format!("syncs-{name}"));
         {
-            let a = open(&dir, config(255, 255), OpenMode::CreateNew);
+            let a = open(&dir, store_config, OpenMode::CreateNew);
             assert_eq!((a.health().syncs, a.health().sync_padding_bytes), (0, 0));
             let mut ses = AllocatorSession::new(&a).unwrap();
             const N: u64 = 12;
@@ -718,7 +729,7 @@ fn health_counts_syncs_and_the_padding_their_headers_take() {
         }
         {
             // zeroed at open
-            let a = open(&dir, config(255, 255), OpenMode::OpenExisting);
+            let a = open(&dir, store_config, OpenMode::OpenExisting);
             let h = through_reader(&a);
             assert_eq!((h.syncs, h.sync_padding_bytes, h.compactor_bytes_copied), (0, 0, 0));
             close(a);
@@ -776,13 +787,23 @@ fn a_sync_without_page_protection_the_modify_boundary_is_right_behind_its_header
 #[test]
 fn ten_thousand_small_commits_the_space_they_take() {
     let page = sal::mapped_memory::segment::os_page_size() as u64;
-    for st in [SyncType::None, SyncType::Mprotect] {
-        let pads = st != SyncType::None;
-        let name = if pads { "mprotect" } else { "none" };
+    for (st, protect, n, name) in [
+        (SyncType::None, false, 10_000u64, "none"),
+        (SyncType::None, true, 10_000, "none+protect"),
+        (SyncType::MsyncSync, false, 10_000, "msync_sync"),
+        (SyncType::Fsync, false, 1_000, "fsync"),
+        (SyncType::Fsync, true, 1_000, "fsync+protect"),
+    ] {
+        let pads = st.pads_to_page(protect);
         let dir = Scratch::new(&format!("commits-{name}"));
-        let a = open(&dir, config(255, 255), OpenMode::CreateNew);
+        let store_config = RuntimeConfig {
+            write_protect_on_commit: protect as u8,
+            ..config(255, 255)
+        };
+        let a = open(&dir, store_config, OpenMode::CreateNew);
         let mut ses = AllocatorSession::new(&a).unwrap();
-        const N: u64 = 10_000;
+        #[allow(non_snake_case)]
+        let N: u64 = n;
         for _ in 0..N {
             ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
             ses.sync(st, &[]).unwrap();

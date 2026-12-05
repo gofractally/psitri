@@ -45,24 +45,33 @@ pub enum SyncType {
     Full = 5,
 }
 impl SyncType {
-    /// C++ `sync_protects_pages`: the levels are cumulative; every level above
-    /// `None` write-protects (mprotect) what it commits.
-    pub const fn protects_pages(self) -> bool {
-        self as i32 >= SyncType::Mprotect as i32
-    }
-    /// C++ `sync_flushes_pages`: every level from `MsyncAsync` on also flushes it.
+    /// C++ `sync_flushes_pages`: whether a sync of this level flushes what it
+    /// commits. The level says only that (`None`: no flush); whether a sync
+    /// write-protects what it commits is `RuntimeConfig::write_protect_on_commit`,
+    /// for every level. `Mprotect` is kept as the name of "no flush, protected".
+    ///
+    /// Until gofractally/psitri#52 the levels were cumulative: every level
+    /// above `None` also protected. What each did, and the pair that does the
+    /// same now: `None` = (None, switch off); `Mprotect` = (Mprotect, either)
+    /// or (None, switch on); `MsyncAsync`, `MsyncSync`, `Fsync`, `Full` = the
+    /// same level with the switch on.
     pub const fn flushes_pages(self) -> bool {
         self as i32 >= SyncType::MsyncAsync as i32
+    }
+    /// C++ `sync_protects_pages`.
+    pub const fn protects_pages(self, write_protect_on_commit: bool) -> bool {
+        write_protect_on_commit || self as i32 == SyncType::Mprotect as i32
     }
     /// C++ `sync_pads_to_page`. THE rule for where a sync ends: it pads to the
     /// next OS page boundary if and only if it write-protects the pages it
     /// commits (only whole pages can be protected, and a protected page takes
-    /// no further allocation). Flushing alone does not need it: the whole
-    /// pages that cover the committed range are flushed, and the rest of the
-    /// last one goes on being allocated. Today the flush levels pad because
-    /// they also protect, not because they flush.
-    pub const fn pads_to_page(self) -> bool {
-        self.protects_pages()
+    /// no further allocation). Flushing does not need it: the whole pages that
+    /// cover the committed range are flushed, allocation goes on in the rest
+    /// of the last one, and the next sync flushes that page again. (See the
+    /// C++ `sync_pads_to_page` for what that means on storage that can leave
+    /// a sector half written.)
+    pub const fn pads_to_page(self, write_protect_on_commit: bool) -> bool {
+        self.protects_pages(write_protect_on_commit)
     }
     pub fn from_raw(v: i32) -> Option<Self> {
         Some(match v {
@@ -109,7 +118,7 @@ impl Default for RuntimeConfig {
             read_cache_window_sec: 60 * 60 * 5,
             enable_read_cache: 1,
             sync_mode: SyncType::None as i32,
-            write_protect_on_commit: 1,
+            write_protect_on_commit: 0,
             checksum_on_commit: 0,
             checksum_on_compact: 1,
             update_checksum_on_upsert: 0,

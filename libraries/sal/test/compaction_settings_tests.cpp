@@ -748,27 +748,43 @@ TEST_CASE("health: the address space asked for and granted", "[sal][health][sett
 TEST_CASE("health: syncs and the padding their headers take", "[sal][health][settings]")
 {
    const uint32_t page = uint32_t(sal::system_config::os_page_size());
-   // The rule: a sync pads to the page boundary if and only if it protects pages. The
-   // levels are cumulative, so every level but none protects, and pads for that reason.
+   // The rule: a sync pads to the page boundary if and only if it protects pages, and
+   // whether it protects is the store's switch (write_protect_on_commit), whatever
+   // its flush level; sync_type::mprotect is "no flush, protected" by itself.
    for (const sal::sync_type st :
         {sal::sync_type::none, sal::sync_type::mprotect, sal::sync_type::msync_async,
          sal::sync_type::msync_sync, sal::sync_type::fsync, sal::sync_type::full})
    {
-      CHECK(sal::sync_protects_pages(st) == (st != sal::sync_type::none));
       CHECK(sal::sync_flushes_pages(st) == (st >= sal::sync_type::msync_async));
-      CHECK(sal::sync_pads_to_page(st) == sal::sync_protects_pages(st));
+      CHECK(sal::sync_protects_pages(st, true));
+      CHECK(sal::sync_protects_pages(st, false) == (st == sal::sync_type::mprotect));
+      CHECK(sal::sync_pads_to_page(st, true) == sal::sync_protects_pages(st, true));
+      CHECK(sal::sync_pads_to_page(st, false) == sal::sync_protects_pages(st, false));
    }
-   for (const sal::sync_type st :
-        {sal::sync_type::none, sal::sync_type::mprotect, sal::sync_type::msync_sync})
+   CHECK(!sal::runtime_config{}.write_protect_on_commit);  // the default: off
+   struct pair
    {
-      const bool        pads = sal::sync_pads_to_page(st);
-      const std::string kind = st == sal::sync_type::none       ? "none"
-                               : st == sal::sync_type::mprotect ? "mprotect"
-                                                                : "msync_sync";
-      INFO("sync_type::" << kind);
+      sal::sync_type st;
+      bool           protect;
+      const char*    name;
+   };
+   for (const pair& c : {pair{sal::sync_type::none, false, "none"},
+                         pair{sal::sync_type::none, true, "none+protect"},
+                         pair{sal::sync_type::mprotect, false, "mprotect"},
+                         pair{sal::sync_type::msync_sync, false, "msync_sync"},
+                         pair{sal::sync_type::msync_sync, true, "msync_sync+protect"},
+                         pair{sal::sync_type::fsync, false, "fsync"},
+                         pair{sal::sync_type::fsync, true, "fsync+protect"}})
+   {
+      const sal::sync_type st   = c.st;
+      const bool           pads = sal::sync_pads_to_page(st, c.protect);
+      const std::string    kind = c.name;
+      INFO("sync " << kind);
+      auto store_config = config(255, 255);
+      store_config.write_protect_on_commit = c.protect;
       temp_store dir(("syncs_" + kind).c_str());
       {
-         sal::allocator a(dir.path, config(255, 255), false);
+         sal::allocator a(dir.path, store_config, false);
          a.register_type_ops<cs_node>();
          a.start_background_threads();
          CHECK(a.health().syncs == 0);
@@ -833,7 +849,7 @@ TEST_CASE("health: syncs and the padding their headers take", "[sal][health][set
       }
       {
          // zeroed at open
-         sal::allocator a(dir.path, config(255, 255), false);
+         sal::allocator a(dir.path, store_config, false);
          a.register_type_ops<cs_node>();
          a.start_background_threads();
          CHECK(a.health().syncs == 0);
@@ -901,15 +917,29 @@ TEST_CASE("ten thousand small commits: the space they take, with and without pag
           "[sal][sync][settings]")
 {
    const uint32_t page = uint32_t(sal::system_config::os_page_size());
-   for (const sal::sync_type st : {sal::sync_type::none, sal::sync_type::mprotect})
+   struct run
    {
-      const bool     pads = st != sal::sync_type::none;
-      temp_store     dir(pads ? "commits_mprotect" : "commits_none");
-      sal::allocator a(dir.path, config(255, 255), false);
+      sal::sync_type st;
+      bool           protect;
+      uint64_t       commits;
+      const char*    name;
+   };
+   for (const run& c : {run{sal::sync_type::none, false, 10'000, "none"},
+                        run{sal::sync_type::none, true, 10'000, "none+protect"},
+                        run{sal::sync_type::msync_sync, false, 10'000, "msync_sync"},
+                        run{sal::sync_type::fsync, false, 1'000, "fsync"},
+                        run{sal::sync_type::fsync, true, 1'000, "fsync+protect"}})
+   {
+      const sal::sync_type st   = c.st;
+      const bool           pads = sal::sync_pads_to_page(st, c.protect);
+      temp_store           dir((std::string("commits_") + c.name).c_str());
+      auto                 store_config = config(255, 255);
+      store_config.write_protect_on_commit = c.protect;
+      sal::allocator a(dir.path, store_config, false);
       a.register_type_ops<cs_node>();
       a.start_background_threads();
       auto                          ses = a.create_session();
-      constexpr uint64_t            N   = 10'000;
+      const uint64_t                N   = c.commits;
       std::vector<sal::ptr_address> objects;
       for (uint64_t i = 0; i < N; ++i)
       {
@@ -930,7 +960,7 @@ TEST_CASE("ten thousand small commits: the space they take, with and without pag
          CHECK(taken == N * 256);  // the object and one grain of header
       std::printf("[settings] %llu commits of 100 bytes under %s: %llu bytes of segment "
                   "(%llu a commit), %u segments written or being written\n",
-                  (unsigned long long)N, pads ? "mprotect" : "none", (unsigned long long)taken,
+                  (unsigned long long)N, c.name, (unsigned long long)taken,
                   (unsigned long long)(taken / N), h.segments_active + h.segments_read_only);
       for (auto adr : objects)
          ses->release(adr);

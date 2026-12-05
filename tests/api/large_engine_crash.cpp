@@ -4685,9 +4685,10 @@ namespace
          return true;
       }
    };
-   sal::runtime_config raw_config(sal::sync_type st)
+   sal::runtime_config raw_config(sal::sync_type st, bool protect = false)
    {
       sal::runtime_config cfg;
+      cfg.write_protect_on_commit              = protect;
       cfg.max_pinned_cache_size_mb             = 0;
       cfg.enable_read_cache                    = false;
       cfg.compact_pinned_unused_threshold_mb   = 255;
@@ -4777,10 +4778,12 @@ TEST_CASE("large engine: death inside the sync header that closes a segment at i
    }
 }
 
-// The sync type changes between opens and, through set_runtime_config, while the store
-// is open; commits are made with each; the process is killed. Every commit that
-// returned is there after the recovery, whatever type it and its neighbours had: a
-// sync that pads and protects after ones that did not, and the reverse.
+// The flush level and the protection of committed pages change between opens and,
+// through set_runtime_config, while the store is open; commits are made with each; the
+// process is killed. Every commit that returned is there after the recovery, whatever
+// it and its neighbours were: a sync that pads and protects after ones that did not,
+// and the reverse (the writer does not fault on its own last page when protection goes
+// off: a protected sync ended on a page boundary, and what follows starts a new page).
 TEST_CASE("large engine: death after commits of changing sync types", "[large-crash][sync]")
 {
    temporary_directory dir;
@@ -4809,7 +4812,7 @@ TEST_CASE("large engine: death after commits of changing sync types", "[large-cr
    std::vector<std::string> notes;
    auto ended = in_reporting_child(committed, notes, [&](auto report) {
       // a second life with a flushing type, then the type changed while open
-      sal::allocator a(dir.path, raw_config(sal::sync_type::msync_sync), false);
+      sal::allocator a(dir.path, raw_config(sal::sync_type::msync_sync, true), false);
       a.register_type_ops<raw_node>();
       a.start_background_threads();
       auto                 ses     = a.create_session();
@@ -4818,10 +4821,16 @@ TEST_CASE("large engine: death after commits of changing sync types", "[large-cr
                                       sal::sync_type::none,       sal::sync_type::msync_async};
       for (uint32_t i = 0; i < 240; ++i)
       {
+         if (i == 40)
+            a.set_runtime_config(raw_config(sal::sync_type::msync_sync, false));
          if (i == 80)
-            a.set_runtime_config(raw_config(sal::sync_type::none));
+            a.set_runtime_config(raw_config(sal::sync_type::none, false));
+         if (i == 120)
+            a.set_runtime_config(raw_config(sal::sync_type::none, true));
          if (i == 160)
-            a.set_runtime_config(raw_config(sal::sync_type::mprotect));
+            a.set_runtime_config(raw_config(sal::sync_type::fsync, false));
+         if (i == 200)
+            a.set_runtime_config(raw_config(sal::sync_type::msync_sync, true));
          const sal::sync_type st = i < 80 ? sal::sync_type::msync_sync : types[i % 6];
          const auto           adr =
              ses->template alloc<raw_node>(uint32_t(128 + 128 * (i % 7)), sal::alloc_hint{}, uint64_t(100 + i));

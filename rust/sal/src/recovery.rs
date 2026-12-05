@@ -1090,7 +1090,11 @@ mod tests {
     // The C++ has the same cases: libraries/sal/test/sync_end_tests.cpp.
     const SEG: u32 = SEGMENT_SIZE as u32;
     fn end_config() -> RuntimeConfig {
+        end_config_with(false)
+    }
+    fn end_config_with(protect: bool) -> RuntimeConfig {
         RuntimeConfig {
+            write_protect_on_commit: protect as u8,
             max_pinned_cache_size_mb: 0,
             enable_read_cache: 0,
             compact_pinned_unused_threshold_mb: 255,
@@ -1100,11 +1104,18 @@ mod tests {
         }
     }
     fn end_store(name: &str) -> (std::path::PathBuf, Allocator) {
+        end_store_with(name, false)
+    }
+    fn end_store_with(name: &str, protect: bool) -> (std::path::PathBuf, Allocator) {
         let dir = std::env::temp_dir().join(format!("sal-sync-end-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let alloc =
-            Allocator::open_read_write(&dir, end_config(), OpenMode::CreateNew, Box::new(Plain))
-                .unwrap();
+        let alloc = Allocator::open_read_write(
+            &dir,
+            end_config_with(protect),
+            OpenMode::CreateNew,
+            Box::new(Plain),
+        )
+        .unwrap();
         (dir, alloc)
     }
     fn place(alloc: &Allocator, ses: &AllocatorSession, a: PtrAddress) -> (u32, u32) {
@@ -1118,19 +1129,27 @@ mod tests {
         ses.resolve(a).unwrap().bytes()[AllocHeader::SIZE..].iter().all(|x| *x == b)
     }
 
-    /// The last 8 grain positions a writer can leave its segment at, for sync
-    /// types that pad and for the one that does not; then a sync, commits that
-    /// write nothing (root information only), and a rollover. Whatever the
+    /// The last 8 grain positions a writer can leave its segment at, for every
+    /// pair of flush level and protection (and for protection that comes on at
+    /// the tail: the writer's commit unprotected, the ones that follow of the
+    /// protecting level `Mprotect`); then commits that write nothing (root
+    /// information only), and a rollover. Whatever the
     /// position: no header reaches the footer, the chain of headers with their
     /// checksums is whole to the segment's end, and the freed count of the
     /// emptied segment is exactly what a segment with nothing live has.
     #[test]
     fn sync_headers_in_the_last_grains_of_a_segment_stay_out_of_its_footer() {
-        for st in [SyncType::None, SyncType::Mprotect, SyncType::MsyncSync] {
+        for st in [SyncType::None, SyncType::MsyncSync, SyncType::Fsync] {
+          // 0: protection off; 1: on; 2: on at the tail
+          for protect in 0..3u32 {
             for back in 0..8u32 {
                 for empty_commits in [true, false] {
-                    let what = format!("{st:?}, {} before the end, empty commits {empty_commits}", 256 + back * 128);
-                    let (dir, alloc) = end_store(&format!("{st:?}-{back}-{empty_commits}"));
+                    let what = format!("flush {st:?}, protection {protect}, {} before the end, empty commits {empty_commits}", 256 + back * 128);
+                    let (dir, alloc) =
+                        end_store_with(&format!("{st:?}-{protect}-{back}-{empty_commits}"), protect == 1);
+                    // (this port has no set_runtime_config: protection comes on
+                    // at the tail through the level that protects by itself)
+                    let tail = if protect == 2 { SyncType::Mprotect } else { st };
                     {
                         let mut ses = AllocatorSession::new(&alloc).unwrap();
                         // one object up to the position
@@ -1144,15 +1163,15 @@ mod tests {
                             for _ in 0..3 {
                                 // a commit that writes nothing: root information only
                                 let (_, writer) = ses.start_transaction(0).unwrap();
-                                ses.transaction_commit(writer, big, st).unwrap();
+                                ses.transaction_commit(writer, big, tail).unwrap();
                             }
                         }
                         let small = ses.alloc(HeaderType(5), 128, &[], filled(7)).unwrap();
-                        ses.sync(st, &[]).unwrap();
+                        ses.sync(tail, &[]).unwrap();
                         ses.next_allocation_segment();
                         let next = ses.alloc(HeaderType(5), 128, &[], filled(8)).unwrap();
                         assert_ne!(place(&alloc, &ses, next).0, seg, "{what}");
-                        ses.sync(st, &[]).unwrap();
+                        ses.sync(tail, &[]).unwrap();
 
                         // the footer is what the writer left
                         let s = alloc.segment(seg);
@@ -1189,6 +1208,98 @@ mod tests {
                     let _ = std::fs::remove_dir_all(&dir);
                 }
             }
+          }
+        }
+    }
+
+    /// Protection that comes on exactly where the segment closes: an
+    /// unprotected sync leaves the position 256 bytes before the end, the
+    /// segment open; then a commit that writes nothing, of the protecting
+    /// level. Its header is the closing one (192 bytes, to the usable end), and
+    /// the last page is protected from its start, with the committed data in it.
+    #[test]
+    fn a_protected_commit_that_writes_nothing_closes_a_segment_left_open_by_unprotected_ones() {
+        let (dir, alloc) = end_store("tail-protect");
+        {
+            let mut ses = AllocatorSession::new(&alloc).unwrap();
+            let big = ses.alloc(HeaderType(5), (SEG - 384) as usize, &[], filled(1)).unwrap();
+            let seg = place(&alloc, &ses, big).0;
+            let (_, writer) = ses.start_transaction(0).unwrap();
+            ses.transaction_commit(writer, big, SyncType::None).unwrap();
+            let s = alloc.segment(seg);
+            assert_eq!(s.alloc_pos(), SEG - 256);
+            assert!(!s.is_finalized());
+            let (_, writer) = ses.start_transaction(0).unwrap();
+            ses.transaction_commit(writer, big, SyncType::Mprotect).unwrap();
+            assert_eq!(s.alloc_pos() as u64, SEGMENT_END_POS);
+            assert!(s.is_finalized() && s.is_read_only());
+            let mut headers = 0;
+            let (end, _) = alloc.scan_durable_prefix(seg, |_, _| headers += 1);
+            assert_eq!(end as u64, SEGMENT_END_POS);
+            assert_eq!(headers, 2);
+            assert!(whole(&ses, big, 1));
+            // the writer goes on, in a new segment
+            let next = ses.alloc(HeaderType(5), 128, &[], filled(2)).unwrap();
+            assert_ne!(place(&alloc, &ses, next).0, seg);
+            ses.sync(SyncType::None, &[]).unwrap();
+            ses.finish().unwrap();
+        }
+        alloc.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A commit that writes nothing after its segment was closed writes no
+    /// sync header (there is no segment to write it to until the next
+    /// allocation): its root information is in the roots file alone.
+    /// Power-loss recovery takes the roots file's record when no sync header
+    /// is newer and the record's object is there, so the commit survives.
+    #[test]
+    fn a_commit_that_writes_nothing_after_its_segment_closed_is_recovered_from_the_roots_file() {
+        let (dir, alloc) = end_store("closed-roots");
+        let image = dir.with_extension("image");
+        {
+            let mut ses = AllocatorSession::new(&alloc).unwrap();
+            let big = ses.alloc(HeaderType(5), (SEG - 384) as usize, &[], filled(0x77)).unwrap();
+            let seg = place(&alloc, &ses, big).0;
+            ses.retain(big).unwrap();
+            ses.retain(big).unwrap();
+            let (_, writer) = ses.start_transaction(0).unwrap();
+            ses.transaction_commit(writer, big, SyncType::None).unwrap();
+            assert_eq!(alloc.segment(seg).alloc_pos(), SEG - 256);
+            // root 1: nothing new; this commit's header closes the segment
+            let (_, writer) = ses.start_transaction(1).unwrap();
+            ses.transaction_commit(writer, big, SyncType::None).unwrap();
+            assert!(alloc.segment(seg).is_finalized());
+            let syncs = alloc.health().syncs;
+            // root 2: nothing new, and no open segment: no header is written
+            let (_, writer) = ses.start_transaction(2).unwrap();
+            ses.transaction_commit(writer, big, SyncType::None).unwrap();
+            assert_eq!(alloc.health().syncs, syncs);
+            ses.finish().unwrap();
+        }
+        copy_tree(&dir, &image);
+        {
+            let mut a =
+                Allocator::open_read_write(&image, end_config(), OpenMode::OpenExisting, Box::new(Plain))
+                    .unwrap();
+            let hooks = RecoveryHooks {
+                truncate_unsynced_tails: true,
+                ..RecoveryHooks::default()
+            };
+            a.recover_from_power_loss(&hooks).unwrap();
+            {
+                let ses = AllocatorSession::new(&a).unwrap();
+                for root in 0..3 {
+                    let address = a.get_root(root).unwrap();
+                    assert!(!address.is_null(), "root {root}");
+                    assert!(whole(&ses, address, 0x77), "root {root}");
+                }
+            }
+            a.close().unwrap();
+        }
+        alloc.close().unwrap();
+        for p in [&dir, &image] {
+            let _ = std::fs::remove_dir_all(p);
         }
     }
 
@@ -1266,8 +1377,15 @@ mod tests {
     /// accepts is not taken.
     #[test]
     fn power_loss_recovery_over_sync_headers_that_lie_mid_page() {
+        // (commits that are not flushed, and commits that are flushed and not
+        // protected: both leave their headers mid-page)
+        for st in [SyncType::None, SyncType::MsyncSync] {
+            power_loss_over_mid_page_headers(st);
+        }
+    }
+    fn power_loss_over_mid_page_headers(st: SyncType) {
         const COMMITS: usize = 10;
-        let (dir, alloc) = end_store("power-loss");
+        let (dir, alloc) = end_store(&format!("power-loss-{st:?}"));
         let image = dir.with_extension("image");
         let roots_after = |i: usize| dir.with_extension(format!("roots{i}"));
         let mut start_of = [0u32; COMMITS + 1];
@@ -1278,7 +1396,7 @@ mod tests {
                 let a = ses.alloc(HeaderType(5), 256, &[], filled(i as u8)).unwrap();
                 (seg, start_of[i]) = place(&alloc, &ses, a);
                 let (_, writer) = ses.start_transaction(0).unwrap();
-                ses.transaction_commit(writer, a, SyncType::None).unwrap();
+                ses.transaction_commit(writer, a, st).unwrap();
                 // (a commit's data is flushed before its root record: a store
                 // that lost the tail of commit i + 1 has the roots file of
                 // commit i or older)

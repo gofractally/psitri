@@ -153,7 +153,8 @@ impl KvEngine for BigEngine {
 /// | `compact_pinned_unused_threshold_mb`, `compact_unpinned_unused_threshold_mb` | how much dead space makes the compactor move a segment's live objects: the first when `max_pinned_cache_size_mb` is not 0, the second when it is 0 (the C++ pins nothing then) |
 /// | `checksum_on_compact`, `update_checksum_on_compact`, `validate_checksum_on_compact` | the compactor's checksums, as in C++ |
 /// | `max_pinned_cache_size_mb`, `enable_read_cache`, `read_cache_window_sec` | stored in the header for a C++ owner; nothing is `mlock`ed or promoted to a read cache here, apart from the choice of threshold above |
-/// | `write_protect_on_commit`, `update_checksum_on_upsert`, `update_checksum_on_modify` | stored; read by neither implementation |
+/// | `write_protect_on_commit` | every sync write-protects what it commits (and pads to the OS page for it), whatever the sync level; off by default, as in C++ |
+/// | `update_checksum_on_upsert`, `update_checksum_on_modify` | stored; read by neither implementation |
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     runtime: RuntimeConfig,

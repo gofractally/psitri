@@ -95,25 +95,52 @@ namespace sal
       default_sync_type = msync_sync
    };
 
-   /// What a sync of each type does to the pages it commits. The levels are
-   /// cumulative: every level above none write-protects (mprotect) what it commits,
-   /// every level from msync_async on also flushes it.
-   constexpr bool sync_protects_pages(sync_type st) noexcept { return st >= sync_type::mprotect; }
+   /// A sync has two independent properties (gofractally/psitri#52):
+   ///
+   ///  - whether it FLUSHES what it commits, and how hard: the sync level. none: no
+   ///    flush; msync_async, msync_sync, fsync, full: as the enum says.
+   ///  - whether it WRITE-PROTECTS what it commits (mprotect PROT_READ):
+   ///    runtime_config::write_protect_on_commit, for every level. The level
+   ///    sync_type::mprotect is kept as the name of "no flush, protected": a sync of
+   ///    that level protects whatever the switch says.
+   ///
+   /// Until then the levels were cumulative: every level above none also protected.
+   /// What each did, and the pair that does the same now:
+   ///    none         no flush, not protected    (none, switch off)
+   ///    mprotect     no flush, protected        (mprotect, either) or (none, switch on)
+   ///    msync_async  flushed, protected         (msync_async, switch on)
+   ///    msync_sync   flushed, protected         (msync_sync, switch on)
+   ///    fsync        flushed, protected         (fsync, switch on)
+   ///    full         flushed, protected         (full, switch on)
    constexpr bool sync_flushes_pages(sync_type st) noexcept { return st >= sync_type::msync_async; }
+   constexpr bool sync_protects_pages(sync_type st, bool write_protect_on_commit) noexcept
+   {
+      return write_protect_on_commit || st == sync_type::mprotect;
+   }
    /// THE rule for where a sync ends: it pads to the next OS page boundary if and only
    /// if it write-protects the pages it commits (only whole pages can be protected, and
-   /// a protected page takes no further allocation). Flushing alone does not need it:
-   /// the whole pages that cover the committed range are flushed, and the rest of the
-   /// last one goes on being allocated (and is flushed again by the next sync).
-   /// Today the flush levels pad because they also protect, not because they flush.
+   /// a protected page takes no further allocation). Flushing does not need it: the
+   /// whole pages that cover the committed range are flushed (the start rounded down,
+   /// the end rounded up to a page), allocation goes on in the rest of the last one,
+   /// and the next sync flushes that page again.
    ///
-   /// A sync protects and flushes from the start of the page its segment's modify
-   /// boundary lies in, to where it ends: what THIS sync closes, in the segment it
-   /// closes it in. A flushing sync after commits made with sync_type::none does not
-   /// make those earlier commits durable (their pages in other segments, and the roots
-   /// file as it was then, were never flushed): durability is that of the level each
-   /// commit was made with.
-   constexpr bool sync_pads_to_page(sync_type st) noexcept { return sync_protects_pages(st); }
+   /// What that means for a flushed, unprotected commit: once its sync has returned,
+   /// everything up to its header is on disk. The page its header lies in is written
+   /// again by later commits, with the same bytes where this commit lies. On storage
+   /// that writes a sector whole or not at all, a power loss during such a rewrite
+   /// leaves each sector old or new, and this commit's bytes are the same in both. On
+   /// storage that can leave a sector half written, it can damage a commit that was
+   /// already durable; with protection on, a committed page is never written again.
+   constexpr bool sync_pads_to_page(sync_type st, bool write_protect_on_commit) noexcept
+   {
+      return sync_protects_pages(st, write_protect_on_commit);
+   }
+   // A sync protects and flushes from the start of the page its segment's modify
+   // boundary lies in, to where it ends: what THIS sync closes, in the segment it
+   // closes it in. A flushing sync after commits made with sync_type::none does not
+   // make those earlier commits durable (their pages in other segments, and the roots
+   // file as it was then, were never flushed): durability is that of the level each
+   // commit was made with.
    inline std::ostream& operator<<(std::ostream& os, sync_type st)
    {
       switch (st)
@@ -264,22 +291,27 @@ namespace sal
       sync_type sync_mode = sync_type::none;
 
       /**
-       * @brief Write-protect committed pages even when sync_mode is none.
+       * @brief Write-protect committed pages, whatever the sync level.
        *
-       * When true, committed segments are marked PROT_READ via mprotect().
-       * Any stray write to committed data (e.g. from a bug) triggers SIGSEGV
-       * immediately rather than silently corrupting the database.
+       * When true, every sync marks what it commits PROT_READ via mprotect(): a
+       * stray write to committed data (a bug) is a SIGSEGV at once instead of silent
+       * corruption, and a committed page is never written again. Independent of the
+       * sync level, which says only whether and how a commit is flushed
+       * (sal::sync_protects_pages, sal::sync_pads_to_page).
        *
-       * This also forces copy-on-write for all mutations to committed data,
-       * which is already the normal path — the overhead is the mprotect()
-       * syscall itself (~microseconds per segment transition).
+       * The price: only whole pages can be protected, so a protected sync ends at the
+       * next OS page boundary; a commit takes at least a page (16 KiB on Apple
+       * silicon, 4 KiB on x86) where an unprotected one takes what it wrote and 128
+       * bytes for its header. And an mprotect() call per commit.
        *
-       * Only has effect when sync_mode is none. Higher sync modes already
-       * write-protect as part of the sync process.
+       * May be changed while the store is open (allocator::set_runtime_config): it
+       * is read at each sync.
        *
-       * Default: true.
+       * Default: false. (It was declared, defaulted to true and read by nothing;
+       * protection came with every sync level above none. To have what a level gave
+       * before, set this to true beside the level.)
        */
-      bool write_protect_on_commit = true;
+      bool write_protect_on_commit = false;
 
       ///@}
 

@@ -55,7 +55,11 @@ namespace sal
              nothing_new && !user_data.empty() && not is_finalized() && not is_read_only();
          const bool closes_instead = wants_marker && alloc_pos + 2 * cacheline_size > end_pos();
          if (closes_instead)
+         {
+            // (checked before the segment is closed: a refusal leaves it as it was)
+            require_header_room(alloc_pos, end_pos() - alloc_pos);
             finalize();
+         }
          if (nothing_new && !closes_instead)
          {
             if (wants_marker)
@@ -140,7 +144,7 @@ namespace sal
             SAL_CRASH_POINT("segsync:terminal_read_only");
             uint64_t protect_size = segment_size - old_fwp_pos;
 
-            if (sync_protects_pages(st) && mprotect(data + old_fwp_pos, protect_size, PROT_READ))
+            if (sync_protects_pages(st, cfg.write_protect_on_commit) && mprotect(data + old_fwp_pos, protect_size, PROT_READ))
             {
                SAL_ERROR("mprotect failed: {}", strerror(errno));
                throw std::runtime_error("mprotect failed");
@@ -163,27 +167,26 @@ namespace sal
          // that protects nothing (sync_type::none) has no reason to: its header takes
          // one grain and allocation goes on right behind it.
          uint32_t next_page_pos =
-             sync_pads_to_page(st)
+             sync_pads_to_page(st, cfg.write_protect_on_commit)
                  ? ucc::round_up_multiple<uint32_t>(alloc_pos + 64,
                                                     system_config::os_page_size())
                  : alloc_pos + cacheline_size;
 
-         if (is_finalized())
+         // Nothing fits behind this header (a segment that is still written keeps one
+         // grain for its last header): the segment is full. It is closed, and wholly
+         // read-only from here on.
+         const bool fills = !is_finalized() && next_page_pos + cacheline_size > end_pos();
+         if (is_finalized() || fills)
             next_page_pos = segment_size;
-         else if (next_page_pos + cacheline_size > end_pos())
-         {
-            // Nothing fits behind this header (a segment that is still written keeps
-            // one grain for its last header): the segment is full. It is closed, and
-            // wholly read-only from here on.
-            finalize();
-            next_page_pos = segment_size;
-         }
 
          auto new_alloc_pos = std::min<uint32_t>(next_page_pos, end_pos());
 
          // Set size to reach page boundary
          auto asize = new_alloc_pos - alloc_pos;
+         // (before the segment is closed: a refusal leaves it as it was)
          require_header_room(alloc_pos, asize);
+         if (fills)
+            finalize();
 
          auto ahead = new (alloc_ptr) sync_header(asize);
          ahead->set_timestamp(sal::get_current_time_usec());
@@ -232,7 +235,7 @@ namespace sal
                                            ucc::round_up_multiple<uint64_t>(
                                                next_page_pos, system_config::os_page_size())) -
                         old_first_writable_page_pos;
-         if (sync_protects_pages(st) &&
+         if (sync_protects_pages(st, cfg.write_protect_on_commit) &&
              mprotect(data + old_first_writable_page_pos, protect_size, PROT_READ))
          {
             SAL_ERROR("mprotect failed: {}", strerror(errno));

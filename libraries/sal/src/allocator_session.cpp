@@ -353,7 +353,18 @@ namespace sal
          const bool was_partial_finalized =
              seg->is_finalized() and not seg->is_read_only();
 
-         const auto bytes_synced = seg->sync(st, cfg, user_data);
+         uint64_t bytes_synced = 0;
+         try
+         {
+            bytes_synced = seg->sync(st, cfg, user_data);
+         }
+         catch (...)
+         {
+            // It stays in the queue for the next sync (as the Rust port keeps it):
+            // dropped here it would stay flagged active for good.
+            _dirty_segments.push(seg_num);
+            throw;
+         }
          count_sync(pos_before, seg->get_alloc_pos());
          SAL_CRASH_POINT("sync:dirty_synced");
          _sega.record_session_write(_session_num, bytes_synced);

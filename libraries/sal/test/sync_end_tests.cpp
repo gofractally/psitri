@@ -10,7 +10,7 @@
 // footer, over the segment's allocation position. A marker is now written only where a
 // grain is left behind it; otherwise that sync closes the segment.
 //
-// The Rust port has the same cases: rust/sal/tests/sync_end.rs.
+// The Rust port has the same cases: rust/sal/src/recovery.rs (mod tests).
 #include <catch2/catch_test_macros.hpp>
 #include <fcntl.h>
 #include <unistd.h>
@@ -63,9 +63,10 @@ namespace
       }
       ~temp_store() { fs::remove_all(path); }
    };
-   sal::runtime_config config()
+   sal::runtime_config config(bool protect = false)
    {
       sal::runtime_config cfg;
+      cfg.write_protect_on_commit              = protect;
       cfg.max_pinned_cache_size_mb             = 0;
       cfg.enable_read_cache                    = false;
       cfg.compact_pinned_unused_threshold_mb   = 255;
@@ -96,9 +97,10 @@ namespace
    }
    const char* name_of(sal::sync_type st)
    {
-      return st == sal::sync_type::none       ? "none"
-             : st == sal::sync_type::mprotect ? "mprotect"
-                                              : "msync_sync";
+      return st == sal::sync_type::none         ? "none"
+             : st == sal::sync_type::mprotect   ? "mprotect"
+             : st == sal::sync_type::msync_sync ? "msync_sync"
+                                                : "fsync";
    }
 
    // The files as a reader of the file system finds them now (what a process killed at
@@ -161,82 +163,147 @@ namespace
    }
 }  // namespace
 
-// The last 8 grain positions a writer can leave its segment at, for a sync type that
-// pads and for the one that does not; then a sync, a commit that writes nothing (root
-// information only), another, and a rollover. Whatever the position: no header
-// reaches the footer (the allocation position in it stays what the segment was written
-// to), every header's checksum verifies, and the freed count of the emptied segment is
-// exactly what a segment with nothing live has.
+// The last 8 grain positions a writer can leave its segment at, for every pair of
+// flush level and protection (and for protection that comes on at the tail: commits
+// made unprotected, then the ones that close the segment protected); then a sync,
+// commits that write nothing (root information only), and a rollover. Whatever the
+// position: no header reaches the footer (the allocation position in it stays what
+// the segment was written to), every header's checksum verifies, and the freed count
+// of the emptied segment is exactly what a segment with nothing live has.
 TEST_CASE("sync headers in the last grains of a segment stay out of its footer",
           "[sal][sync][segment_end]")
 {
+   enum protection
+   {
+      off,
+      on,
+      on_at_the_tail  // off for the writer's sync, on (set_runtime_config) from then on
+   };
    for (const sal::sync_type st :
-        {sal::sync_type::none, sal::sync_type::mprotect, sal::sync_type::msync_sync})
-      for (uint32_t back = 0; back < 8; ++back)
-         for (const bool empty_commits : {true, false})
-         {
-            INFO("sync_type::" << name_of(st) << ", the writer stops " << (256 + back * 128)
-                               << " bytes before the segment's end"
-                               << (empty_commits ? ", then commits that write nothing" : ""));
-            temp_store     dir(std::string(name_of(st)) + "_" + std::to_string(back) +
-                               (empty_commits ? "_e" : "_n"));
-            sal::allocator a(dir.path, config(), false);
-            a.register_type_ops<end_node>();
-            a.start_background_threads();
-            auto       ses = a.create_session();
-            const auto cfg = a.get_runtime_config();
-
-            // one object up to the position (the largest object ends 256 before the end)
-            const uint32_t stop = SEG - 256 - back * 128;
-            const auto big = ses->alloc<end_node>(stop, sal::alloc_hint{}, uint64_t(0xB16));
-            const auto [obj, loc] = a.resolve(big);
-            const uint32_t seg    = *loc.segment();
-            REQUIRE(loc.segment_offset() == 0);
-            ses->sync(st);
-            if (empty_commits)
+        {sal::sync_type::none, sal::sync_type::msync_sync, sal::sync_type::fsync})
+      for (const protection protect : {off, on, on_at_the_tail})
+         for (uint32_t back = 0; back < 8; ++back)
+            for (const bool empty_commits : {true, false})
             {
-               char root_info[24];
-               std::memset(root_info, 0x5A, sizeof(root_info));
-               ses->sync(st, cfg, std::span<char>(root_info));
-               ses->sync(st, cfg, std::span<char>(root_info));
-               ses->sync(st, cfg, std::span<char>(root_info));
-            }
-            // the next object: in what is left of the segment, or in the next
-            const auto small = ses->alloc<end_node>(uint32_t(128), sal::alloc_hint{}, uint64_t(7));
-            ses->sync(st);
-            ses->next_allocation_segment();
-            const auto next = ses->alloc<end_node>(uint32_t(128), sal::alloc_hint{}, uint64_t(8));
-            REQUIRE(*a.resolve(next).second.segment() != seg);
-            ses->sync(st);
+               INFO("flush " << name_of(st) << ", protection "
+                             << (protect == off ? "off" : protect == on ? "on" : "on at the tail")
+                             << ", the writer stops " << (256 + back * 128)
+                             << " bytes before the segment's end"
+                             << (empty_commits ? ", then commits that write nothing" : ""));
+               temp_store     dir(std::string(name_of(st)) + "_" + std::to_string(int(protect)) +
+                                  "_" + std::to_string(back) + (empty_commits ? "_e" : "_n"));
+               sal::allocator a(dir.path, config(protect == on), false);
+               a.register_type_ops<end_node>();
+               a.start_background_threads();
+               auto ses = a.create_session();
+               auto cfg = a.get_runtime_config();
 
-            // the footer is what the writer left: the segment written to its usable end
-            // (or to where the rollover closed it), closed, wholly read-only
-            const auto info = info_of(a, seg);
-            CHECK(info.is_finalized);
-            CHECK(info.hdr_read_only);
-            CHECK(info.alloc_pos > int64_t(stop));
-            CHECK(info.alloc_pos <= int64_t(SEG - 64));
-            CHECK(info.alloc_pos % 128 == ((info.alloc_pos == int64_t(SEG - 64)) ? 64 : 0));
-            // every sync header's checksum verifies (none was cut short by the footer)
-            sal::verify_result checked;
-            a.verify_segments(checked);
-            CHECK(checked.segment_checksums.failed == 0);
-            CHECK(checked.segment_failures.empty());
-            CHECK(checked.segment_checksums.passed >= 2);
-            // the objects are whole
-            CHECK(static_cast<const end_node*>(a.resolve(big).first)->body_intact());
-            CHECK(static_cast<const end_node*>(a.resolve(small).first)->magic == 7);
-            // and with nothing live the segment's freed count is exactly segment_size - 64
-            const bool small_there = *a.resolve(small).second.segment() == seg;
-            ses->release(big);
-            if (small_there)
-               ses->release(small);
-            CHECK(eventually([&] { return info_of(a, seg).freed_bytes == SEG - 64; }));
-            CHECK(info_of(a, seg).freed_bytes == SEG - 64);
-            if (!small_there)
-               ses->release(small);
-            ses->release(next);
-         }
+               // one object up to the position (the largest object ends 256 before the end)
+               const uint32_t stop = SEG - 256 - back * 128;
+               const auto big = ses->alloc<end_node>(stop, sal::alloc_hint{}, uint64_t(0xB16));
+               const auto [obj, loc] = a.resolve(big);
+               const uint32_t seg    = *loc.segment();
+               REQUIRE(loc.segment_offset() == 0);
+               ses->sync(st);
+               if (protect == on_at_the_tail)
+               {
+                  a.set_runtime_config(config(true));
+                  cfg = a.get_runtime_config();
+                  REQUIRE(cfg.write_protect_on_commit);
+               }
+               if (empty_commits)
+               {
+                  char root_info[24];
+                  std::memset(root_info, 0x5A, sizeof(root_info));
+                  ses->sync(st, cfg, std::span<char>(root_info));
+                  ses->sync(st, cfg, std::span<char>(root_info));
+                  ses->sync(st, cfg, std::span<char>(root_info));
+               }
+               // the next object: in what is left of the segment, or in the next
+               const auto small =
+                   ses->alloc<end_node>(uint32_t(128), sal::alloc_hint{}, uint64_t(7));
+               ses->sync(st);
+               ses->next_allocation_segment();
+               const auto next =
+                   ses->alloc<end_node>(uint32_t(128), sal::alloc_hint{}, uint64_t(8));
+               REQUIRE(*a.resolve(next).second.segment() != seg);
+               ses->sync(st);
+
+               // the footer is what the writer left: the segment written to its usable
+               // end (or to where the rollover closed it), closed, wholly read-only
+               const auto info = info_of(a, seg);
+               CHECK(info.is_finalized);
+               CHECK(info.hdr_read_only);
+               CHECK(info.alloc_pos > int64_t(stop));
+               CHECK(info.alloc_pos <= int64_t(SEG - 64));
+               CHECK(info.alloc_pos % 128 == ((info.alloc_pos == int64_t(SEG - 64)) ? 64 : 0));
+               // every sync header's checksum verifies (none was cut short by the footer)
+               sal::verify_result checked;
+               a.verify_segments(checked);
+               CHECK(checked.segment_checksums.failed == 0);
+               CHECK(checked.segment_failures.empty());
+               CHECK(checked.segment_checksums.passed >= 2);
+               // the objects are whole
+               CHECK(static_cast<const end_node*>(a.resolve(big).first)->body_intact());
+               CHECK(static_cast<const end_node*>(a.resolve(small).first)->magic == 7);
+               // and with nothing live the freed count is exactly segment_size - 64
+               const bool small_there = *a.resolve(small).second.segment() == seg;
+               ses->release(big);
+               if (small_there)
+                  ses->release(small);
+               CHECK(eventually([&] { return info_of(a, seg).freed_bytes == SEG - 64; }));
+               CHECK(info_of(a, seg).freed_bytes == SEG - 64);
+               if (!small_there)
+                  ses->release(small);
+               ses->release(next);
+            }
+}
+
+// Protection that comes on exactly where the segment closes: an unprotected sync
+// leaves the position 256 bytes before the end, the segment open; then a commit that
+// writes nothing, protected. Its header is the closing one (192 bytes, to the usable
+// end), and the last page is protected from its start, with the committed data in it.
+TEST_CASE("a protected commit that writes nothing closes a segment left open by unprotected ones",
+          "[sal][sync][segment_end]")
+{
+   for (const bool by_level : {true, false})  // sync_type::mprotect, or the switch
+   {
+      temp_store     dir(by_level ? "tail_level" : "tail_switch");
+      sal::allocator a(dir.path, config(false), false);
+      a.register_type_ops<end_node>();
+      a.start_background_threads();
+      auto ses = a.create_session();
+
+      const auto     big = ses->alloc<end_node>(SEG - 384, sal::alloc_hint{}, uint64_t(1));
+      const uint32_t seg = *a.resolve(big).second.segment();
+      ses->sync(sal::sync_type::none);
+      REQUIRE(info_of(a, seg).alloc_pos == int64_t(SEG - 256));
+      REQUIRE(!info_of(a, seg).is_finalized);
+
+      if (!by_level)
+         a.set_runtime_config(config(true));
+      const auto cfg = a.get_runtime_config();
+      char       root_info[24];
+      std::memset(root_info, 0x22, sizeof(root_info));
+      ses->sync(by_level ? sal::sync_type::mprotect : sal::sync_type::none, cfg,
+                std::span<char>(root_info));
+      const auto info = info_of(a, seg);
+      CHECK(info.alloc_pos == int64_t(SEG - 64));
+      CHECK(info.is_finalized);
+      CHECK(info.hdr_read_only);
+      sal::verify_result checked;
+      a.verify_segments(checked);
+      CHECK(checked.segment_checksums.failed == 0);
+      CHECK(checked.segment_checksums.passed >= 2);
+      CHECK(static_cast<const end_node*>(a.resolve(big).first)->body_intact());
+      // the writer goes on, in a new segment
+      const auto next = ses->alloc<end_node>(uint32_t(128), sal::alloc_hint{}, uint64_t(2));
+      CHECK(*a.resolve(next).second.segment() != seg);
+      ses->sync(sal::sync_type::none);
+      ses->release(big);
+      CHECK(eventually([&] { return info_of(a, seg).freed_bytes == SEG - 64; }));
+      ses->release(next);
+   }
 }
 
 // The state the fault needed, step by step: under sync_type::none the writer stops 384
@@ -303,7 +370,12 @@ TEST_CASE("a commit that writes nothing at the last header position closes the s
 TEST_CASE("power-loss recovery over sync headers that lie mid-page",
           "[sal][sync][recovery][power_loss]")
 {
-   temp_store     dir("power_loss");
+ // (commits that are not flushed, and commits that are flushed and not protected: both
+ // leave their headers mid-page)
+ for (const sal::sync_type st : {sal::sync_type::none, sal::sync_type::msync_sync})
+ {
+   INFO("flush " << name_of(st) << ", protection off");
+   temp_store     dir(std::string("power_loss_") + name_of(st));
    const fs::path image = dir.path.string() + "_image";
    constexpr int  commits = 10;
    uint32_t       seg = 0;
@@ -327,7 +399,7 @@ TEST_CASE("power-loss recovery over sync headers that lie mid-page",
          seg            = *loc.segment();
          start_of[i]    = uint32_t(loc.segment_offset());
          (void)ses->set_root(sal::root_object_number(0), sal::smart_ptr<end_node>(ses, adr),
-                             sal::sync_type::none);
+                             st);
          // (the roots file as it was after this commit: a commit's data is flushed
          // before its root record, so a store that lost the tail of commit i + 1 has
          // the roots file of commit i or older)
@@ -408,4 +480,58 @@ TEST_CASE("power-loss recovery over sync headers that lie mid-page",
    fs::remove_all(image);
    fs::remove(roots_after(5));
    fs::remove(roots_after(commits - 1));
+ }
+}
+
+// A commit that writes nothing after its segment was closed writes no sync header
+// (there is no segment to write it to until the next allocation): its root information
+// is in the roots file alone. Power-loss recovery takes the roots file's record when
+// no sync header is newer and the record's object is there, so the commit survives.
+TEST_CASE("a commit that writes nothing after its segment closed is recovered from the roots file",
+          "[sal][sync][recovery][power_loss]")
+{
+   temp_store     dir("closed_roots");
+   const fs::path image = dir.path.string() + "_image";
+   {
+      sal::allocator a(dir.path, config(), false);
+      a.register_type_ops<end_node>();
+      a.start_background_threads();
+      auto           ses = a.create_session();
+      const auto     big = ses->alloc<end_node>(SEG - 384, sal::alloc_hint{}, uint64_t(0x77));
+      const uint32_t seg = *a.resolve(big).second.segment();
+      const auto     ptr = [&] { return sal::smart_ptr<end_node>(ses, big); };
+      ses->retain(big);
+      ses->retain(big);
+      (void)ses->set_root(sal::root_object_number(0), ptr(), sal::sync_type::none);
+      CHECK(info_of(a, seg).alloc_pos == int64_t(SEG - 256));
+      // root 1: nothing new; this commit's header closes the segment
+      (void)ses->set_root(sal::root_object_number(1), ptr(), sal::sync_type::none);
+      CHECK(info_of(a, seg).is_finalized);
+      const uint64_t syncs = a.health().syncs;
+      // root 2: nothing new, and no open segment: no header is written
+      (void)ses->set_root(sal::root_object_number(2), ptr(), sal::sync_type::none);
+      CHECK(a.health().syncs == syncs);
+      CHECK(info_of(a, seg).alloc_pos == int64_t(SEG - 64));
+      copy_store(dir.path, image);
+   }
+   {
+      sal::allocator                 a(image, config(), false);
+      sal::allocator::recovery_hooks hooks;
+      hooks.restart_threads         = false;
+      hooks.truncate_unsynced_tails = true;
+      a.set_recovery_hooks(hooks);
+      a.register_type_ops<end_node>();
+      a.recover_from_power_loss();
+      auto ses = a.create_session();
+      for (uint32_t r = 0; r < 3; ++r)
+      {
+         INFO("root " << r);
+         auto root = ses->get_root<end_node>(sal::root_object_number(r));
+         REQUIRE(bool(root));
+         const auto* node = static_cast<const end_node*>(a.resolve(root.address()).first);
+         CHECK(node->magic == 0x77);
+         CHECK(node->body_intact());
+      }
+   }
+   fs::remove_all(image);
 }

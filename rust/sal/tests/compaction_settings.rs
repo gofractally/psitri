@@ -622,73 +622,169 @@ fn health_reports_the_address_space_asked_for_and_granted() {
     }
 }
 
+/// What a sync takes of its segment. A sync type that protects pages (every
+/// one but `None`) ends at the next page boundary that leaves its header 64
+/// bytes; `None` protects nothing and takes one grain (128 bytes) for its
+/// header, wherever in the page that is. Either way the header's region is
+/// counted as freed.
 #[test]
 fn health_counts_syncs_and_the_padding_their_headers_take() {
-    let dir = Scratch::new("syncs");
     let page = sal::mapped_memory::segment::os_page_size() as u32;
-    {
-        let a = open(&dir, config(255, 255), OpenMode::CreateNew);
-        assert_eq!((a.health().syncs, a.health().sync_padding_bytes), (0, 0));
-        let mut ses = AllocatorSession::new(&a).unwrap();
-        const N: u64 = 12;
-        let (mut expect_padding, mut expect_freed) = (0u64, 0u64);
-        let mut objects = Vec::new();
-        let mut seg = 0;
-        for i in 0..N {
-            // a small write (100 bytes; more of them each round), then a sync
-            let mut pos = 0;
-            for _ in 0..=i % 3 {
-                let o = ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
-                pos = end_in_segment(&a, &ses, o); // the allocation position
-                seg = segment_of(&a, &ses, o);
-                objects.push(o);
+    for st in [SyncType::None, SyncType::Mprotect] {
+        let pads = st != SyncType::None;
+        let name = if pads { "mprotect" } else { "none" };
+        let dir = Scratch::new(&format!("syncs-{name}"));
+        {
+            let a = open(&dir, config(255, 255), OpenMode::CreateNew);
+            assert_eq!((a.health().syncs, a.health().sync_padding_bytes), (0, 0));
+            let mut ses = AllocatorSession::new(&a).unwrap();
+            const N: u64 = 12;
+            let mut expect_padding = 0u64;
+            let mut objects = Vec::new();
+            let mut seg = 0;
+            for i in 0..N {
+                // a small write (100 bytes; more of them each round), then a sync
+                let mut pos = 0;
+                for _ in 0..=i % 3 {
+                    let o = ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
+                    pos = end_in_segment(&a, &ses, o); // the allocation position
+                    seg = segment_of(&a, &ses, o);
+                    objects.push(o);
+                }
+                let region = if pads {
+                    (pos + 64).next_multiple_of(page) - pos
+                } else {
+                    128
+                };
+                expect_padding += region as u64 - 64;
+                let freed_before = segments(&a)[seg as usize].freed;
+                ses.sync(st, &[]).unwrap();
+                let h = through_reader(&a);
+                assert_eq!(h.syncs, i + 1, "{name}");
+                assert_eq!(h.sync_padding_bytes, expect_padding, "{name}");
+                // The header's whole region is counted as freed in the segment,
+                // as a released object's bytes are: nothing copies it when the
+                // segment is compacted.
+                assert_eq!(segments(&a)[seg as usize].freed, freed_before + region, "{name}");
+                if i == 0 {
+                    // the next object starts right behind the region
+                    let o = ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
+                    assert_eq!(end_in_segment(&a, &ses, o), pos + region + 128, "{name}");
+                    ses.release(o).unwrap();
+                    println!(
+                        "[settings] {name}: a 100-byte write then a sync: the object took 128 \
+                         bytes, the sync header's region {region}, padding {} (OS page {page})",
+                        region - 64
+                    );
+                }
             }
-            // the header's region runs from the position to the next page
-            // boundary that leaves the header 64 bytes
-            let region = (pos + 64).next_multiple_of(page) - pos;
-            expect_padding += region as u64 - 64;
-            let freed_before = segments(&a)[seg as usize].freed;
-            ses.sync(SyncType::None, &[]).unwrap();
+            // a sync with nothing new writes no header and counts nothing
+            let syncs_now = a.health().syncs;
+            ses.sync(st, &[]).unwrap();
+            ses.sync(st, &[]).unwrap();
             let h = through_reader(&a);
-            assert_eq!(h.syncs, i + 1);
-            assert_eq!(h.sync_padding_bytes, expect_padding);
-            // The header's whole region (its own 64 bytes and the padding) is
-            // counted as freed in the segment, as a released object's bytes
-            // are: nothing copies it when the segment is compacted.
-            assert_eq!(segments(&a)[seg as usize].freed, freed_before + region);
-            expect_freed += region as u64;
-            if i == 0 {
-                println!(
-                    "[settings] a 100-byte write then a sync: the object took {} bytes, the \
-                     sync header's region {region}, padding {} (OS page {page})",
-                    ses.resolve(objects[0]).unwrap().bytes().len(),
-                    region - 64
-                );
+            assert_eq!(h.syncs, syncs_now);
+            println!(
+                "[settings] {name}: {N} syncs after small writes: {} bytes of objects, freed \
+                 count {}, padding {}",
+                objects.len() * 128,
+                segments(&a)[seg as usize].freed,
+                h.sync_padding_bytes
+            );
+            for o in objects {
+                ses.release(o).unwrap();
             }
+            ses.finish().unwrap();
+            close(a);
         }
-        // a sync with nothing new writes no header and counts nothing
-        ses.sync(SyncType::None, &[]).unwrap();
-        ses.sync(SyncType::None, &[]).unwrap();
-        let h = through_reader(&a);
-        assert_eq!((h.syncs, h.sync_padding_bytes), (N, expect_padding));
-        assert_eq!(segments(&a)[seg as usize].freed as u64, expect_freed);
-        println!(
-            "[settings] {N} syncs after small writes: {} bytes of objects, freed count {} \
-             (sync header regions), padding {expect_padding}",
-            objects.len() * 128,
-            segments(&a)[seg as usize].freed
-        );
-        for o in objects {
-            ses.release(o).unwrap();
+        {
+            // zeroed at open
+            let a = open(&dir, config(255, 255), OpenMode::OpenExisting);
+            let h = through_reader(&a);
+            assert_eq!((h.syncs, h.sync_padding_bytes, h.compactor_bytes_copied), (0, 0, 0));
+            close(a);
         }
-        ses.finish().unwrap();
-        close(a);
     }
-    {
-        // zeroed at open
-        let a = open(&dir, config(255, 255), OpenMode::OpenExisting);
+}
+
+/// The boundary of what may be modified in place is a position, not a page:
+/// under `SyncType::None` a sync header lies mid-page, with committed objects
+/// before it and new ones after it in the same page.
+#[test]
+fn a_sync_without_page_protection_the_modify_boundary_is_right_behind_its_header() {
+    let page = sal::mapped_memory::segment::os_page_size() as u32;
+    let dir = Scratch::new("boundary");
+    let a = open(&dir, config(255, 255), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    let start = |ses: &AllocatorSession<'_>, o| end_in_segment(&a, ses, o) - 128;
+
+    let before = ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
+    assert!(ses.can_modify(before)); // not committed yet: its writer may modify it
+    ses.sync(SyncType::None, &[]).unwrap();
+    let after = ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
+    // one grain for the header between them, all in one page
+    assert_eq!(start(&ses, after), start(&ses, before) + 128 + 128);
+    assert_eq!(start(&ses, before) / page, start(&ses, after) / page);
+    // the committed object is not modifiable; the new one behind the header is
+    assert!(!ses.can_modify(before));
+    assert!(ses.can_modify(after));
+    // the next sync sees the new object (it is not "nothing new") and closes it
+    let syncs = a.health().syncs;
+    ses.sync(SyncType::None, &[]).unwrap();
+    assert_eq!(a.health().syncs, syncs + 1);
+    assert!(!ses.can_modify(after));
+    // a sync that protects pages after ones that did not: it pads to the page
+    // boundary and protects the page, whose first part was already committed
+    let third = ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
+    assert!(ses.can_modify(third));
+    ses.sync(SyncType::Mprotect, &[]).unwrap();
+    assert!(!ses.can_modify(third));
+    let fourth = ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
+    assert_eq!(start(&ses, fourth) % page, 0);
+    assert_eq!(start(&ses, fourth) / page, start(&ses, third) / page + 1);
+    assert!(ses.can_modify(fourth));
+    // and one that does not, after it: mid-page again
+    ses.sync(SyncType::None, &[]).unwrap();
+    let fifth = ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
+    assert_eq!(start(&ses, fifth), start(&ses, fourth) + 256);
+    assert!(!ses.can_modify(fourth));
+    assert!(ses.can_modify(fifth));
+    ses.finish().unwrap();
+    close(a);
+}
+
+/// 10,000 commits of 100 bytes each: what they take of the segment file.
+#[test]
+fn ten_thousand_small_commits_the_space_they_take() {
+    let page = sal::mapped_memory::segment::os_page_size() as u64;
+    for st in [SyncType::None, SyncType::Mprotect] {
+        let pads = st != SyncType::None;
+        let name = if pads { "mprotect" } else { "none" };
+        let dir = Scratch::new(&format!("commits-{name}"));
+        let a = open(&dir, config(255, 255), OpenMode::CreateNew);
+        let mut ses = AllocatorSession::new(&a).unwrap();
+        const N: u64 = 10_000;
+        for _ in 0..N {
+            ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
+            ses.sync(st, &[]).unwrap();
+        }
         let h = through_reader(&a);
-        assert_eq!((h.syncs, h.sync_padding_bytes, h.compactor_bytes_copied), (0, 0, 0));
+        assert_eq!(h.syncs, N);
+        // every byte taken: the objects, and what the syncs took
+        let taken = N * 128 + N * 64 + h.sync_padding_bytes;
+        if pads {
+            // a page a commit (less the footer of each segment that was filled)
+            assert!(taken <= N * page && taken >= N * page - 16 * 64, "{taken}");
+        } else {
+            assert_eq!(taken, N * 256); // the object and one grain of header
+        }
+        println!(
+            "[settings] {N} commits of 100 bytes under {name}: {taken} bytes of segment ({} a \
+             commit), {} segments written or being written",
+            taken / N,
+            h.segments_active + h.segments_read_only
+        );
+        ses.finish().unwrap();
         close(a);
     }
 }

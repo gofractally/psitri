@@ -1051,7 +1051,6 @@ impl<'a> AllocatorSession<'a> {
     fn segment_sync(&mut self, seg: u32, st: SyncType, user_data: &[u8]) -> Result<u64> {
         let s = self.sega.segment(seg);
         let page = os_page_size() as u32;
-        let pages_per_segment = SEG / page;
         let alloc_pos = s.alloc_pos();
         let cur_fwp_pos = s.first_write_pos() as u32; // SEG for a wholly read-only segment
         let wholly_read_only = s.is_read_only();
@@ -1076,24 +1075,40 @@ impl<'a> AllocatorSession<'a> {
             // finalized with nothing unsynced: the terminal header of one grain
             self.write_sync_header(seg, alloc_pos, GRAIN, user_data);
             s.set_alloc_pos(alloc_pos + GRAIN);
-            s.set_first_writable_page(pages_per_segment as u16);
-            let protect = SEGMENT_SIZE - cur_fwp_pos as u64;
-            self.protect_and_flush(seg, cur_fwp_pos, protect, st)?;
-            return Ok(protect);
+            s.set_first_write_pos(SEG);
+            // (a boundary left mid-page by a sync without protection: the page
+            // it is in holds only committed data below it, and is protected whole)
+            let from = cur_fwp_pos & !(page - 1);
+            self.protect_and_flush(seg, from, SEGMENT_SIZE - from as u64, st)?;
+            return Ok(SEGMENT_SIZE - cur_fwp_pos as u64);
         }
-        let mut next_page_pos = (alloc_pos + 64).next_multiple_of(page);
+        // Where this sync ends. A sync that protects pages (every type but
+        // `None`) ends at the next page boundary that leaves the header its 64
+        // bytes: only whole pages can be protected, so what follows must start
+        // on a new one. A sync that protects nothing (`None`) has no reason
+        // to: its header takes one grain and allocation goes on right behind it.
+        let mut next_pos = if st == SyncType::None {
+            alloc_pos + GRAIN
+        } else {
+            (alloc_pos + 64).next_multiple_of(page)
+        };
         if s.is_finalized() {
-            next_page_pos = SEG;
-        } else if next_page_pos as u64 >= SEGMENT_END_POS {
+            next_pos = SEG;
+        } else if (next_pos + GRAIN) as u64 > SEGMENT_END_POS {
+            // Nothing fits behind this header (a segment that is still written
+            // keeps one grain for its last header): the segment is full. It is
+            // closed, and wholly read-only from here on.
             s.set_close_time(now_msec().max(1)); // finalize()
+            next_pos = SEG;
         }
-        let new_alloc_pos = next_page_pos.min(SEGMENT_END_POS as u32);
+        let new_alloc_pos = next_pos.min(SEGMENT_END_POS as u32);
         self.write_sync_header(seg, alloc_pos, new_alloc_pos - alloc_pos, user_data);
-        s.set_first_writable_page((next_page_pos / page) as u16);
+        s.set_first_write_pos(next_pos);
         s.set_alloc_pos(new_alloc_pos);
-        let protect = (next_page_pos - cur_fwp_pos) as u64;
-        self.protect_and_flush(seg, cur_fwp_pos, protect, st)?;
-        Ok(protect)
+        // (rounded down to its page: see the terminal case above)
+        let from = cur_fwp_pos & !(page - 1);
+        self.protect_and_flush(seg, from, (next_pos - from) as u64, st)?;
+        Ok((next_pos - cur_fwp_pos) as u64) // what this sync closed
     }
 
     /// Ends the session as `~allocator_session` does: the active segment is

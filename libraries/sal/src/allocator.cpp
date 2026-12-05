@@ -923,8 +923,8 @@ namespace sal
             SAL_CRASH_POINT("recover:segment_emptied");
             if (seg->get_alloc_pos() != 0)
                seg->set_alloc_pos(0);
-            if (seg->_first_writable_page.load(std::memory_order_relaxed) != 0)
-               seg->_first_writable_page.store(0, std::memory_order_relaxed);
+            if (seg->_first_write_pos.load(std::memory_order_relaxed) != 0)
+               seg->_first_write_pos.store(0, std::memory_order_relaxed);
             if (seg->_provider_sequence != 0)
                seg->_provider_sequence = 0;
             if (seg->_last_aheader_pos != 0)
@@ -942,8 +942,8 @@ namespace sal
          // A segment that is already wholly read-only has its footer
          // write-protected along with its data (segment::sync); it needs no
          // store, and one would fault.
-         if (seg->_first_writable_page.load(std::memory_order_relaxed) != pages_per_segment)
-            seg->_first_writable_page.store(pages_per_segment, std::memory_order_relaxed);
+         if (seg->_first_write_pos.load(std::memory_order_relaxed) != segment_size)
+            seg->_first_write_pos.store(uint32_t(segment_size), std::memory_order_relaxed);
          seg_data.recovered_with_data(num, seg->age_accumulator.average(),
                                       static_cast<uint32_t>(seg->end_pos() - live));
          SAL_CRASH_POINT("recover:segment_kept");
@@ -2690,7 +2690,7 @@ namespace sal
          SAL_WARN("mprotect error({}) {}", errno, strerror(errno));
 
       // reset the first writable page to 0, so everyone knows it is safe
-      seg->_first_writable_page = 0;
+      seg->_first_write_pos = 0;
    }
 
    seg_alloc_dump allocator::dump() const
@@ -3986,7 +3986,7 @@ namespace sal
       auto shp = new (sp) mapped_memory::segment();
       SAL_CRASH_POINT("provider:header_reset");
       shp->set_alloc_pos(0);
-      shp->_first_writable_page = 0;
+      shp->_first_write_pos = 0;
       shp->_session_id          = allocator_session_number(-1);
       shp->_open_time_usec      = msec_timestamp(0);
       shp->_close_time_usec     = msec_timestamp(0);

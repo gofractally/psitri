@@ -14,9 +14,7 @@ namespace sal
       {
          auto alloc_pos = get_alloc_pos();
 
-         uint32_t cur_first_writable_page_pos =
-             uint32_t(_first_writable_page.load(std::memory_order_relaxed))
-             << system_config::os_page_size_log2;
+         uint32_t cur_first_writable_page_pos = _first_write_pos.load(std::memory_order_relaxed);
 
          // Detect the fall-through case: a segment was finalized via
          // allocator_session::finalize_active_segment() (which doesn't run
@@ -114,13 +112,17 @@ namespace sal
             SAL_CRASH_POINT("segsync:terminal_written");
 
             // Make the entire remainder of the segment read-only.
-            uint32_t old_fwp_pos = cur_first_writable_page_pos;
-            _first_writable_page.store(pages_per_segment, std::memory_order_relaxed);
+            // (a position left mid-page by a sync without protection: the page it is
+            // in holds only committed data below it, and is protected whole)
+            const uint64_t newly_read_only = segment_size - cur_first_writable_page_pos;
+            uint32_t old_fwp_pos =
+                cur_first_writable_page_pos & ~uint32_t(system_config::os_page_size() - 1);
+            _first_write_pos.store(uint32_t(segment_size), std::memory_order_relaxed);
             SAL_CRASH_POINT("segsync:terminal_read_only");
             uint64_t protect_size = segment_size - old_fwp_pos;
 
             if (st == sync_type::none)
-               return protect_size;
+               return newly_read_only;
 
             if (mprotect(data + old_fwp_pos, protect_size, PROT_READ))
             {
@@ -133,18 +135,32 @@ namespace sal
                durable_msync(data + old_fwp_pos, protect_size, mode);
             }
             assert(is_finalized() ? is_read_only() : true);
-            return protect_size;
+            return newly_read_only;
          }
 
          char* alloc_ptr = data + alloc_pos;
 
+         // Where this sync ends. A sync that protects pages (every type but none) ends
+         // at the next page boundary that leaves the header its 64 bytes: only whole
+         // pages can be protected, so what follows must start on a new one. A sync
+         // that protects nothing (sync_type::none) has no reason to: its header takes
+         // one grain and allocation goes on right behind it.
          uint32_t next_page_pos =
-             ucc::round_up_multiple<uint32_t>(alloc_pos + 64, system_config::os_page_size());
+             st == sync_type::none
+                 ? alloc_pos + cacheline_size
+                 : ucc::round_up_multiple<uint32_t>(alloc_pos + 64,
+                                                    system_config::os_page_size());
 
          if (is_finalized())
             next_page_pos = segment_size;
-         else if (next_page_pos >= end_pos())
+         else if (next_page_pos + cacheline_size > end_pos())
+         {
+            // Nothing fits behind this header (a segment that is still written keeps
+            // one grain for its last header): the segment is full. It is closed, and
+            // wholly read-only from here on.
             finalize();
+            next_page_pos = segment_size;
+         }
 
          auto new_alloc_pos = std::min<uint32_t>(next_page_pos, end_pos());
 
@@ -171,13 +187,13 @@ namespace sal
          if (cfg.checksum_on_commit)
             ahead->set_sync_checksum(XXH3_64bits(data + ahead->start_checksum_pos(), cheksum_size));
 
-         auto old_first_writable_page_pos =
-             uint32_t(_first_writable_page.load(std::memory_order_relaxed))
-             << system_config::os_page_size_log2;
+         // (rounded down to its page: see the terminal case above)
+         const uint32_t boundary_before         = _first_write_pos.load(std::memory_order_relaxed);
+         auto           old_first_writable_page_pos =
+             boundary_before & ~uint32_t(system_config::os_page_size() - 1);
 
          SAL_CRASH_POINT("segsync:header_linked");
-         _first_writable_page.store(next_page_pos >> system_config::os_page_size_log2,
-                                    std::memory_order_relaxed);
+         _first_write_pos.store(next_page_pos, std::memory_order_relaxed);
          SAL_CRASH_POINT("segsync:read_only_advanced");
          uint64_t protect_size = next_page_pos - old_first_writable_page_pos;
          assert(protect_size > 0);
@@ -190,7 +206,7 @@ namespace sal
          SAL_CRASH_POINT("segsync:alloc_pos_advanced");
 
          if (st == sync_type::none)
-            return protect_size;
+            return next_page_pos - boundary_before;  // what this sync closed
 
          if (mprotect(data + old_first_writable_page_pos, protect_size, PROT_READ))
          {
@@ -203,7 +219,7 @@ namespace sal
             durable_msync(data + old_first_writable_page_pos, protect_size, mode);
          }
          assert(is_finalized() ? is_read_only() : true);
-         return protect_size;
+         return next_page_pos - boundary_before;
       }
    }  // namespace mapped_memory
 }  // namespace sal

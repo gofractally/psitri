@@ -4569,6 +4569,92 @@ TEST_CASE("large engine: death with writers holding segments leaves one prepared
    die_in_the_provider("", 0, writers_holding);
 }
 
+// ── death after commits whose sync headers lie mid-page ────────────────────────────────
+// Under sync none a commit's sync header takes one grain right behind what the commit
+// wrote: headers, committed objects and the next transaction's objects share pages
+// (they were a page apart, each commit padded to the next page boundary). The process
+// is killed after many small commits, with a transaction open that has written and not
+// committed. The next open recovers: every acknowledged commit is there, and nothing of
+// the open transaction.
+TEST_CASE("large engine: death after small commits whose sync headers lie mid-page",
+          "[large-crash][sync]")
+{
+   temporary_directory      dir;
+   uint32_t                 committed = 0;
+   std::vector<std::string> notes;
+   auto small_key   = [](uint32_t i) { return "small-" + std::to_string(1000000 + i); };
+   auto small_value = [](uint32_t i) { return std::string(40 + i % 50, char('a' + i % 26)); };
+   auto ended = in_reporting_child(committed, notes, [&](auto report) {
+      auto cfg = store_config();
+      check(cfg.sync_mode == sal::sync_type::none, "the suite's stores do not use sync none");
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open, cfg);
+      auto ws = db->start_write_session();
+      for (uint32_t i = 0; i < 2000; ++i)
+      {
+         auto tx = ws->start_transaction(0);
+         tx.upsert(small_key(i), small_value(i));
+         tx.commit();
+         report(i + 1);
+      }
+      // the commits' headers took a grain each, not the rest of a page each
+      const auto h = db->health();
+      check(h.syncs >= 2000, "fewer syncs than commits");
+      check(h.sync_padding_bytes <= h.syncs * 64 + 4 * (uint64_t(32) << 20),
+            "the commits' sync headers were padded: " + std::to_string(h.sync_padding_bytes) +
+                " bytes for " + std::to_string(h.syncs) + " syncs");
+      check(h.sync_padding_bytes < h.syncs * 1024,
+            "the commits' sync headers were padded to their pages");
+      auto tx = ws->start_transaction(0);
+      for (uint32_t i = 0; i < 50; ++i)
+         tx.upsert("uncommitted-" + std::to_string(i), std::string(100, 'u'));
+      tx.upsert(small_key(7), "overwritten and not committed");
+      ::kill(::getpid(), SIGKILL);
+      for (;;)
+         ::pause();
+   });
+   REQUIRE(notes.empty());
+   REQUIRE(ended == "the child died of signal 9");
+   REQUIRE(committed == 2000);
+   wait_for_store_lock(dir.path);
+   const auto reopened = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::open_existing, store_config());
+      check(db->recovery_performed() == sal::recovery_mode::app_crash,
+            "the open after a death ran no recovery");
+      {
+         auto rs = db->start_read_session();
+         auto c  = rs->create_cursor(0);
+         for (uint32_t i = 0; i < committed; ++i)
+         {
+            auto v = c.template get<std::string>(small_key(i));
+            check(v && *v == small_value(i), "committed key " + small_key(i) + " is missing or changed");
+         }
+         for (uint32_t i = 0; i < 50; ++i)
+            check(!c.template get<std::string>("uncommitted-" + std::to_string(i)),
+                  "a key of the transaction that was open at the death is there");
+         check(c.count_keys() == committed, "the root holds other keys than the committed ones");
+      }
+      audit_clean(*db, "after a death that followed small commits");
+      // and the store goes on: more small commits, read back
+      {
+         auto ws = db->start_write_session();
+         for (uint32_t i = committed; i < committed + 200; ++i)
+         {
+            auto tx = ws->start_transaction(0);
+            tx.upsert(small_key(i), small_value(i));
+            tx.commit();
+         }
+         auto tx = ws->start_transaction(0);
+         for (uint32_t i = 0; i < committed + 200; i += 37)
+            check(tx.template get<std::string>(small_key(i)) == small_value(i),
+                  "a key does not read back after the reopen");
+         tx.abort();
+      }
+      db->wait_for_compactor();
+      audit_clean(*db, "after commits that followed the reopen");
+   });
+   REQUIRE(reopened == "");
+}
+
 // ── more of the store at its limit ──────────────────────────────────────────────────────
 // Several writers at once, each on its own root, fill the store together and are all
 // refused; nothing any of them committed is lost, and the reserve is still there: no

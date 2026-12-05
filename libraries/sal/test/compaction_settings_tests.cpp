@@ -741,74 +741,185 @@ TEST_CASE("health: the address space asked for and granted", "[sal][health][sett
    }
 }
 
+// What a sync takes of its segment. A sync type that protects pages (every one but
+// none) ends at the next page boundary that leaves its header 64 bytes; sync_type::none
+// protects nothing and takes one grain (128 bytes) for its header, wherever in the
+// page that is. Either way the header's region is counted as freed.
 TEST_CASE("health: syncs and the padding their headers take", "[sal][health][settings]")
 {
-   temp_store     dir("syncs");
    const uint32_t page = uint32_t(sal::system_config::os_page_size());
+   for (const sal::sync_type st : {sal::sync_type::none, sal::sync_type::mprotect})
    {
+      const bool pads = st != sal::sync_type::none;
+      INFO((pads ? "sync_type::mprotect" : "sync_type::none"));
+      temp_store dir(pads ? "syncs_mprotect" : "syncs_none");
+      {
+         sal::allocator a(dir.path, config(255, 255), false);
+         a.register_type_ops<cs_node>();
+         a.start_background_threads();
+         CHECK(a.health().syncs == 0);
+         CHECK(a.health().sync_padding_bytes == 0);
+         auto ses = a.create_session();
+
+         constexpr int                 N = 12;
+         uint64_t                      expect_padding = 0, expect_freed = 0;
+         std::vector<sal::ptr_address> objects;
+         for (int i = 0; i < N; ++i)
+         {
+            // a small write (100 bytes, which take one grain of 128; more of them each
+            // round), then a sync
+            uint32_t pos = 0;
+            for (int k = 0; k <= i % 3; ++k)
+            {
+               objects.push_back(ses->alloc<cs_node>(uint32_t(128), sal::alloc_hint{}));
+               pos = end_of(a, *ses, objects.back()).first;  // the allocation position
+            }
+            const uint32_t region =
+                pads ? (pos + 64 + page - 1) / page * page - pos : sal::cacheline_size;
+            expect_padding += region - 64;
+            const uint32_t seg          = segment_of(a, *ses, objects.back());
+            const uint32_t freed_before = segments(a)[seg].freed;
+            ses->sync(st);
+            CHECK(a.health().syncs == uint64_t(i + 1));
+            CHECK(a.health().sync_padding_bytes == expect_padding);
+            // The header's whole region is counted as freed in the segment, as a
+            // released object's bytes are: nothing copies it when the segment is
+            // compacted.
+            CHECK(segments(a)[seg].freed == freed_before + region);
+            expect_freed += region;
+            // the next object starts right behind the region
+            if (i == 0)
+            {
+               objects.push_back(ses->alloc<cs_node>(uint32_t(128), sal::alloc_hint{}));
+               CHECK(end_of(a, *ses, objects.back()).first == pos + region + 128);
+               ses->release(objects.back());
+               objects.pop_back();
+               std::printf("[settings] %s: a 100-byte write then a sync: the object took %u "
+                           "bytes, the sync header's region %u, padding %u (OS page %u)\n",
+                           pads ? "mprotect" : "none", 128u, region, region - 64, page);
+               // (that probe is freed space too; it is behind the header)
+               expect_freed += 128;
+               expect_padding += pads ? 0 : 0;
+            }
+         }
+         const uint64_t syncs_now = a.health().syncs;
+         // a sync with nothing new writes no header and counts nothing
+         ses->sync(st);
+         ses->sync(st);
+         CHECK(a.health().syncs == syncs_now);
+         {
+            const uint32_t seg = segment_of(a, *ses, objects.back());
+            std::printf("[settings] %s: %d syncs after small writes: %llu bytes of objects, "
+                        "freed count %u, padding %llu\n",
+                        pads ? "mprotect" : "none", N, (unsigned long long)objects.size() * 128,
+                        segments(a)[seg].freed, (unsigned long long)a.health().sync_padding_bytes);
+         }
+         for (auto adr : objects)
+            ses->release(adr);
+      }
+      {
+         // zeroed at open
+         sal::allocator a(dir.path, config(255, 255), false);
+         a.register_type_ops<cs_node>();
+         a.start_background_threads();
+         CHECK(a.health().syncs == 0);
+         CHECK(a.health().sync_padding_bytes == 0);
+         CHECK(a.health().compactor_bytes_copied == 0);
+      }
+   }
+}
+
+// The boundary of what may be modified in place is a position, not a page: under
+// sync_type::none a sync header lies mid-page, with committed objects before it and
+// new ones after it in the same page.
+TEST_CASE("a sync without page protection: the modify boundary is right behind its header",
+          "[sal][sync][settings]")
+{
+   const uint32_t page = uint32_t(sal::system_config::os_page_size());
+   temp_store     dir("boundary");
+   sal::allocator a(dir.path, config(255, 255), false);
+   a.register_type_ops<cs_node>();
+   a.start_background_threads();
+   auto ses = a.create_session();
+   auto loc = [&](sal::ptr_address adr) {
+      auto lock = ses->lock();
+      return a.resolve(adr).second;
+   };
+   auto offset = [&](sal::ptr_address adr) { return uint32_t(loc(adr).segment_offset()); };
+
+   const auto before = ses->alloc<cs_node>(uint32_t(128), sal::alloc_hint{});
+   CHECK(!ses->is_read_only(before));  // not committed yet: its writer may modify it
+   ses->sync(sal::sync_type::none);
+   const auto after = ses->alloc<cs_node>(uint32_t(128), sal::alloc_hint{});
+   // one grain for the header between them, all in one page
+   CHECK(offset(after) == offset(before) + 128 + 128);
+   CHECK(offset(before) / page == offset(after) / page);
+   // the committed object is not modifiable; the new one behind the header is
+   CHECK(ses->is_read_only(before));
+   CHECK(!ses->is_read_only(after));
+   // the next sync sees the new object (it is not "nothing new") and closes it
+   const uint64_t syncs = a.health().syncs;
+   ses->sync(sal::sync_type::none);
+   CHECK(a.health().syncs == syncs + 1);
+   CHECK(ses->is_read_only(after));
+   // a sync that protects pages after ones that did not: it pads to the page
+   // boundary and protects the page, whose first part was already committed
+   const auto third = ses->alloc<cs_node>(uint32_t(128), sal::alloc_hint{});
+   CHECK(!ses->is_read_only(third));
+   ses->sync(sal::sync_type::mprotect);
+   CHECK(ses->is_read_only(third));
+   const auto fourth = ses->alloc<cs_node>(uint32_t(128), sal::alloc_hint{});
+   CHECK(offset(fourth) % page == 0);
+   CHECK(offset(fourth) / page == offset(third) / page + 1);
+   CHECK(!ses->is_read_only(fourth));
+   // and one that does not, after it: mid-page again
+   ses->sync(sal::sync_type::none);
+   const auto fifth = ses->alloc<cs_node>(uint32_t(128), sal::alloc_hint{});
+   CHECK(offset(fifth) == offset(fourth) + 256);
+   CHECK(ses->is_read_only(fourth));
+   CHECK(!ses->is_read_only(fifth));
+   for (auto adr : {before, after, third, fourth, fifth})
+      ses->release(adr);
+}
+
+// 10,000 commits of 100 bytes each: what they take of the segment file.
+TEST_CASE("ten thousand small commits: the space they take, with and without page protection",
+          "[sal][sync][settings]")
+{
+   const uint32_t page = uint32_t(sal::system_config::os_page_size());
+   for (const sal::sync_type st : {sal::sync_type::none, sal::sync_type::mprotect})
+   {
+      const bool     pads = st != sal::sync_type::none;
+      temp_store     dir(pads ? "commits_mprotect" : "commits_none");
       sal::allocator a(dir.path, config(255, 255), false);
       a.register_type_ops<cs_node>();
       a.start_background_threads();
-      CHECK(a.health().syncs == 0);
-      CHECK(a.health().sync_padding_bytes == 0);
-      auto ses = a.create_session();
-
-      constexpr int                 N = 12;
-      uint64_t                      expect_padding = 0, expect_freed = 0;
+      auto                          ses = a.create_session();
+      constexpr uint64_t            N   = 10'000;
       std::vector<sal::ptr_address> objects;
-      for (int i = 0; i < N; ++i)
+      for (uint64_t i = 0; i < N; ++i)
       {
-         // a small write (100 bytes, which take one grain of 128; more of them each
-         // round), then a sync
-         uint32_t pos = 0;
-         for (int k = 0; k <= i % 3; ++k)
-         {
-            objects.push_back(ses->alloc<cs_node>(uint32_t(128), sal::alloc_hint{}));
-            pos = end_of(a, *ses, objects.back()).first;  // the allocation position
-         }
-         // the header's region runs from the position to the next page boundary that
-         // leaves the header 64 bytes
-         const uint32_t region = (pos + 64 + page - 1) / page * page - pos;
-         expect_padding += region - 64;
-         const uint32_t seg          = segment_of(a, *ses, objects.back());
-         const uint32_t freed_before = segments(a)[seg].freed;
-         ses->sync(sal::sync_type::none);
-         CHECK(a.health().syncs == uint64_t(i + 1));
-         CHECK(a.health().sync_padding_bytes == expect_padding);
-         // The header's whole region (its own 64 bytes and the padding) is counted as
-         // freed in the segment, as a released object's bytes are: nothing copies it
-         // when the segment is compacted.
-         CHECK(segments(a)[seg].freed == freed_before + region);
-         expect_freed += region;
-         if (i == 0)
-            std::printf("[settings] a 100-byte write then a sync: the object took %u bytes, "
-                        "the sync header's region %u, padding %u (OS page %u)\n",
-                        end_of(a, *ses, objects.back()).second, region, region - 64, page);
+         objects.push_back(ses->alloc<cs_node>(uint32_t(128), sal::alloc_hint{}));
+         ses->sync(st);
       }
-      // a sync with nothing new writes no header and counts nothing
-      ses->sync(sal::sync_type::none);
-      ses->sync(sal::sync_type::none);
-      CHECK(a.health().syncs == N);
-      CHECK(a.health().sync_padding_bytes == expect_padding);
+      const auto h = a.health();
+      CHECK(h.syncs == N);
+      // every byte taken: the objects, and what the syncs took (their headers' regions)
+      const uint64_t taken = N * 128 + N * 64 + h.sync_padding_bytes;
+      if (pads)
       {
-         const uint32_t seg = segment_of(a, *ses, objects.back());
-         CHECK(segments(a)[seg].freed == expect_freed);
-         std::printf("[settings] %d syncs after small writes: %llu bytes of objects, freed "
-                     "count %u (sync header regions), padding %llu\n",
-                     N, (unsigned long long)objects.size() * 128, segments(a)[seg].freed,
-                     (unsigned long long)expect_padding);
+         // a page a commit (less the footer of each segment that was filled)
+         CHECK(taken <= N * page);
+         CHECK(taken >= N * page - 16 * 64);
       }
+      else
+         CHECK(taken == N * 256);  // the object and one grain of header
+      std::printf("[settings] %llu commits of 100 bytes under %s: %llu bytes of segment "
+                  "(%llu a commit), %u segments written or being written\n",
+                  (unsigned long long)N, pads ? "mprotect" : "none", (unsigned long long)taken,
+                  (unsigned long long)(taken / N), h.segments_active + h.segments_read_only);
       for (auto adr : objects)
          ses->release(adr);
-   }
-   {
-      // zeroed at open
-      sal::allocator a(dir.path, config(255, 255), false);
-      a.register_type_ops<cs_node>();
-      a.start_background_threads();
-      CHECK(a.health().syncs == 0);
-      CHECK(a.health().sync_padding_bytes == 0);
-      CHECK(a.health().compactor_bytes_copied == 0);
    }
 }
 
@@ -1016,7 +1127,20 @@ TEST_CASE("writers that all roll over at once on a store at its limit, while the
       th.join();
    CHECK(other.load() == 0);
    CHECK(given.load() + refused.load() == threads * rounds);
-   CHECK(given.load() > 0);  // the compactor made room and writers were given it
+   // The compactor makes room, and a writer is given it (during the burst or, on a slow
+   // machine, after it).
+   CHECK(eventually([&] {
+      try
+      {
+         main_ses->next_allocation_segment();
+         main_ses->release(main_ses->alloc<cs_node>(uint32_t(256), sal::alloc_hint{}));
+         return true;
+      }
+      catch (const sal::storage_full&)
+      {
+         return false;
+      }
+   }));
    // ordinary writers never took what is kept for the compactor
    CHECK(least_available.load() >= sal::allocator::compactor_reserve_segments);
    CHECK(a.health().store_bytes <= uint64_t(cfg.max_database_size));

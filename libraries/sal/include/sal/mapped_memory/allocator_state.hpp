@@ -153,7 +153,11 @@ namespace sal
       // headers every object and every sync marker in it begins with.
       SAL_PIN_LAYOUT(sizeof(segment), 32u << 20);
       SAL_PIN_LAYOUT(segment_footer_size, 64);
-      SAL_PIN_LAYOUT(offsetof(segment, _first_writable_page), sizeof(segment) - 60);
+      // (the modify boundary was a page number at -60; it is a byte position at -24, in
+      // what was unused. The layout version is not raised: no store exists that was
+      // written with the page number and is to be read again.)
+      SAL_PIN_LAYOUT(offsetof(segment, _unused_page), sizeof(segment) - 60);
+      SAL_PIN_LAYOUT(offsetof(segment, _first_write_pos), sizeof(segment) - 24);
       SAL_PIN_LAYOUT(offsetof(segment, _session_id), sizeof(segment) - 58);
       SAL_PIN_LAYOUT(offsetof(segment, _provider_sequence), sizeof(segment) - 32);
       SAL_PIN_LAYOUT(offsetof(segment, _last_aheader_pos), sizeof(segment) - 28);

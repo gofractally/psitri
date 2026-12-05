@@ -34,7 +34,7 @@ use crate::control_block::ControlBlockData;
 use crate::error::{Error, Result};
 use crate::location::Location;
 use crate::mapped_memory::allocator_state as state;
-use crate::mapped_memory::segment::{os_page_size, SEGMENT_END_POS};
+use crate::mapped_memory::segment::SEGMENT_END_POS;
 use crate::numbers::{PtrAddress, TreeId, NULL_PTR_ADDRESS};
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -532,7 +532,6 @@ impl Allocator {
         q.reset_all_session_locks();
 
         let segs = self.segs_region();
-        let pages_per_segment = (SEGMENT_SIZE as usize / os_page_size()) as u16;
         for seg in 0..self.segment_count() as u32 {
             let s = self.segment(seg);
             let base = s.base();
@@ -565,8 +564,8 @@ impl Allocator {
                 if s.alloc_pos() != 0 {
                     s.set_alloc_pos(0);
                 }
-                if s.first_writable_page() != 0 {
-                    s.set_first_writable_page(0);
+                if s.first_write_pos() != 0 {
+                    s.set_first_write_pos(0);
                 }
                 if s.provider_sequence() != 0 {
                     s.set_provider_sequence(0);
@@ -586,8 +585,8 @@ impl Allocator {
             if !s.is_finalized() {
                 s.set_close_time(crate::allocator::now_msec().max(1));
             }
-            if s.first_writable_page() != pages_per_segment {
-                s.set_first_writable_page(pages_per_segment);
+            if s.first_write_pos() != SEGMENT_SIZE {
+                s.set_first_write_pos(SEGMENT_SIZE as u32);
             }
             self.meta_vage(seg).store(s.age_average(), Relaxed);
             self.meta_freed(seg).store(

@@ -17,7 +17,9 @@ pub const SEGMENT_END_POS: u64 = SEGMENT_SIZE - SEGMENT_FOOTER_SIZE;
 pub struct SegmentFooter {
     /// `_alloc_pos_LOCKED`: bytes allocated from `data`.
     pub alloc_pos: u32,
-    pub first_writable_page: u16,
+    /// Was `_first_writable_page` (the modify boundary as an OS page number).
+    /// Unused: the boundary is `first_write_pos`, a byte position.
+    pub unused_page: u16,
     pub session_id: u32,
     pub _pad0: u16,
     pub seg_sequence: u32,
@@ -25,7 +27,13 @@ pub struct SegmentFooter {
     pub close_time_usec: u64,
     pub provider_sequence: u32,
     pub last_aheader_pos: u32,
-    pub unused: u64,
+    /// `_first_write_pos`: the first byte of `data` that may still be modified
+    /// in place. Everything below it has been closed by a sync and is
+    /// read-only; the segment size when the whole segment is. A byte position,
+    /// not a page number: a sync that protects no pages (`SyncType::None`)
+    /// ends right behind its header, mid-page.
+    pub first_write_pos: u32,
+    pub unused: u32,
     /// `ucc::weighted_average age_accumulator`: two 64-bit sums.
     pub age_accumulator: [u64; 2],
 }
@@ -36,7 +44,8 @@ const SEG: usize = SEGMENT_SIZE as usize;
 const FOOT: usize = SEG - SEGMENT_FOOTER_SIZE as usize;
 const _: () = assert!(SEGMENT_SIZE == 32 << 20); // SAL_PIN_LAYOUT(sizeof(segment), 32u << 20)
 const _: () = assert!(size_of::<SegmentFooter>() == 64); // SAL_PIN_LAYOUT(segment_footer_size, 64)
-const _: () = assert!(FOOT + offset_of!(SegmentFooter, first_writable_page) == SEG - 60);
+const _: () = assert!(FOOT + offset_of!(SegmentFooter, unused_page) == SEG - 60);
+const _: () = assert!(FOOT + offset_of!(SegmentFooter, first_write_pos) == SEG - 24);
 const _: () = assert!(FOOT + offset_of!(SegmentFooter, session_id) == SEG - 58);
 const _: () = assert!(FOOT + offset_of!(SegmentFooter, provider_sequence) == SEG - 32);
 const _: () = assert!(FOOT + offset_of!(SegmentFooter, last_aheader_pos) == SEG - 28);
@@ -67,7 +76,7 @@ pub(crate) struct Segment {
     base: usize,
 }
 const O_ALLOC_POS: usize = FOOT + offset_of!(SegmentFooter, alloc_pos);
-const O_FIRST_WRITABLE_PAGE: usize = FOOT + offset_of!(SegmentFooter, first_writable_page);
+const O_FIRST_WRITE_POS: usize = FOOT + offset_of!(SegmentFooter, first_write_pos);
 const O_SESSION_ID: usize = FOOT + offset_of!(SegmentFooter, session_id);
 const O_SEG_SEQUENCE: usize = FOOT + offset_of!(SegmentFooter, seg_sequence);
 const O_OPEN_TIME: usize = FOOT + offset_of!(SegmentFooter, open_time_usec);
@@ -104,19 +113,17 @@ impl Segment {
             .atomic_u32(self.base + O_ALLOC_POS)
             .store(pos, Release);
     }
-    pub(crate) fn first_writable_page(&self) -> u16 {
-        self.segs
-            .atomic_u16(self.base + O_FIRST_WRITABLE_PAGE)
-            .load(Relaxed)
-    }
-    pub(crate) fn set_first_writable_page(&self, page: u16) {
-        self.segs
-            .atomic_u16(self.base + O_FIRST_WRITABLE_PAGE)
-            .store(page, Relaxed);
-    }
-    /// `get_first_write_pos()`.
+    /// `get_first_write_pos()`: the modify boundary, a byte position (the
+    /// segment size for a wholly read-only segment).
     pub(crate) fn first_write_pos(&self) -> u64 {
-        self.first_writable_page() as u64 * os_page_size() as u64
+        self.segs
+            .atomic_u32(self.base + O_FIRST_WRITE_POS)
+            .load(Relaxed) as u64
+    }
+    pub(crate) fn set_first_write_pos(&self, pos: u32) {
+        self.segs
+            .atomic_u32(self.base + O_FIRST_WRITE_POS)
+            .store(pos, Relaxed);
     }
     pub(crate) fn session_id(&self) -> u32 {
         self.segs.read::<u32>(self.base + O_SESSION_ID)
@@ -142,7 +149,7 @@ impl Segment {
     }
     /// `is_read_only()`: the whole segment is.
     pub(crate) fn is_read_only(&self) -> bool {
-        self.first_writable_page() as usize == SEG / os_page_size()
+        self.first_write_pos() as usize == SEG
     }
     pub(crate) fn provider_sequence(&self) -> u32 {
         self.segs.read::<u32>(self.base + O_PROVIDER_SEQUENCE)
@@ -186,7 +193,7 @@ impl Segment {
     /// empty segment that no session has.
     pub(crate) fn reset_for_reuse(&self, now_ms: u64) {
         self.set_alloc_pos(0);
-        self.set_first_writable_page(0);
+        self.set_first_write_pos(0);
         self.set_session_id(u32::MAX);
         self.set_seg_sequence(u32::MAX);
         self.set_open_time(0);

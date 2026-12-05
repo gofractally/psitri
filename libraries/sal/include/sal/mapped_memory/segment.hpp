@@ -396,7 +396,7 @@ namespace sal
          segment()
          {
             _alloc_pos_LOCKED    = 0;
-            _first_writable_page = 0;
+            _first_write_pos = 0;
             _session_id          = allocator_session_number(-1);
             _seg_sequence        = -1;
          }
@@ -468,24 +468,25 @@ namespace sal
          }
 
          /**
-          * We can only modify data in the range [_first_writable_page*os_page_size, _alloc_pos)
+          * We can only modify data in the range [_first_write_pos, _alloc_pos): what a
+          * sync has not yet closed. The boundary is a byte position: under a sync type
+          * that protects pages it is a page boundary (the sync pads to one), under
+          * sync_type::none it is right behind the sync header, wherever in a page
+          * that is. An object lies wholly on one side of it: the boundary is always the
+          * end of a sync header, and objects do not span headers.
           */
          bool can_modify(uint32_t pos) const
          {
             if (pos >= get_alloc_pos())
                return false;
-            //const auto page = pos / system_config::os_page_size();
-            assert(pos / system_config::os_page_size() == pos >> system_config::os_page_size_log2);
-            const auto page = pos >> system_config::os_page_size_log2;
-            if (page < _first_writable_page.load(std::memory_order_relaxed))
+            if (pos < _first_write_pos.load(std::memory_order_relaxed))
                return false;
             return pos < (segment_size - segment_footer_size);
          }
 
          inline uint32_t get_first_write_pos() const
          {
-            return _first_writable_page.load(std::memory_order_relaxed) *
-                   system_config::os_page_size();
+            return _first_write_pos.load(std::memory_order_relaxed);
          }
 
          /**
@@ -493,7 +494,7 @@ namespace sal
           */
          bool is_read_only() const
          {
-            return _first_writable_page.load(std::memory_order_relaxed) == pages_per_segment;
+            return _first_write_pos.load(std::memory_order_relaxed) == segment_size;
          }
 
          /// @return the total bytes synced/written by this session
@@ -525,14 +526,9 @@ namespace sal
          static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
                        "std::atomic<uint32_t> must not add overhead");
         public:
-         /// The os_page number of the first page that can be written to
-         /// advanced by the sync() thread... sync thread waits until all
-         /// modifying threads are done before enforcing the write protection
-         std::atomic<uint16_t> _first_writable_page = 0;
-         static_assert(std::atomic<uint16_t>::is_always_lock_free,
-                       "std::atomic<uint16_t> must be lock free");
-         static_assert(sizeof(std::atomic<uint16_t>) == sizeof(uint16_t),
-                       "std::atomic<uint16_t> must not add overhead");
+         /// (Was _first_writable_page, the boundary as an OS page number. The boundary
+         /// is a byte position now: _first_write_pos, below.)
+         uint16_t _unused_page = 0;
          /// the session id that allocated this segment
          allocator_session_number _session_id{uint16_t(-1)};
          uint32_t       _seg_sequence = 0;  ///< the sequence number of this sessions segment alloc
@@ -543,7 +539,13 @@ namespace sal
          // prepared, -1 means the segment is in the free list and not used
          uint32_t _provider_sequence = 0;
          uint32_t _last_aheader_pos  = 0;
-         uint64_t _unused;
+         /// The first byte of `data` that may still be modified in place: everything
+         /// below it has been closed by a sync (committed) and is read-only to
+         /// everyone; segment_size when the whole segment is. Advanced by the owning
+         /// session's sync. A byte position, not a page number: a sync that protects
+         /// no pages (sync_type::none) ends right behind its header, mid-page.
+         std::atomic<uint32_t> _first_write_pos = 0;
+         uint32_t              _unused          = 0;
 
          const sync_header* get_last_aheader() const
          {

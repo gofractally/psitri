@@ -1150,6 +1150,20 @@ impl Database {
     pub fn health(&self) -> sal::StoreHealth {
         self.alloc.health()
     }
+    /// C++ `database::set_compact_thresholds`: changes the compaction thresholds
+    /// of an open store, in MiB of freed space (0..=32, the segment size; the
+    /// largest value: only a segment that is wholly freed). Out of range:
+    /// [`sal::Error::InvalidArgument`], nothing changed. Any thread, while the
+    /// compactor runs; in force from the compactor's next pass and in the
+    /// health figures at once. See [`sal::Allocator::set_compact_thresholds`].
+    pub fn set_compact_thresholds(&self, unpinned_mb: u32, pinned_mb: u32) -> sal::Result<()> {
+        self.alloc.set_compact_thresholds(unpinned_mb, pinned_mb)
+    }
+    /// C++ `database::compact_thresholds()`: the thresholds in force, MiB:
+    /// `(unpinned_mb, pinned_mb)`.
+    pub fn compact_thresholds(&self) -> (u32, u32) {
+        self.alloc.compact_thresholds()
+    }
     /// C++ `database::health_segments()`: the meta of the first `out.len()`
     /// segments, for a map of the segments. Returns how many were written.
     pub fn health_segments(&self, out: &mut [sal::SegmentHealth]) -> usize {

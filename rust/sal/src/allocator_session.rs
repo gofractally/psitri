@@ -133,6 +133,8 @@ pub struct AllocatorSession<'a> {
     rlock: &'a AtomicU64,
     /// This session's row of `session_ops.bin`.
     op_row: &'a [AtomicU64; crate::health::SESSION_OPERATION_COUNT],
+    /// `syncs` and `sync_padding_bytes` of the same row.
+    sync_row: &'a [AtomicU64; 2],
     /// Whether the read lock is held. Taken by the first read after it was given
     /// back (`&self`), given back only through `&mut self`: see the module
     /// documentation. The `Cell` also makes the session `!Sync`.
@@ -178,6 +180,7 @@ impl<'a> AllocatorSession<'a> {
             session_num,
             rlock,
             op_row: sega.session_op_row(session_num),
+            sync_row: sega.session_sync_row(session_num),
             locked: Cell::new(false),
             alloc_seg: None,
             dirty: Vec::new(),
@@ -212,6 +215,24 @@ impl<'a> AllocatorSession<'a> {
     pub fn count_operation(&self, op: crate::health::SessionOperation, count: u64) {
         let counter = &self.op_row[op as usize];
         counter.store(counter.load(Relaxed).wrapping_add(count), Relaxed);
+    }
+    /// C++ `allocator_session::count_sync`: a `segment_sync` of this session
+    /// has returned. It writes a sync header exactly when it moves the
+    /// allocation position (nothing else in it does), and the header's region
+    /// is what it moved it by: counted in the session's own row
+    /// (`StoreHealth::syncs`, `sync_padding_bytes`). Measurement only.
+    fn count_sync(&self, pos_before: u32, pos_after: u32) {
+        if pos_after != pos_before {
+            let region = (pos_after - pos_before) as u64;
+            let [syncs, padding] = self.sync_row;
+            syncs.store(syncs.load(Relaxed).wrapping_add(1), Relaxed);
+            padding.store(
+                padding
+                    .load(Relaxed)
+                    .wrapping_add(region.saturating_sub(crate::health::SYNC_HEADER_OWN_BYTES)),
+                Relaxed,
+            );
+        }
     }
     /// The millisecond clock, as fresh as an object's age needs it.
     #[inline(always)]
@@ -918,6 +939,7 @@ impl<'a> AllocatorSession<'a> {
             {
                 let pos_before = s.alloc_pos();
                 let written = self.segment_sync(seg, st, user_data)?;
+                self.count_sync(pos_before, s.alloc_pos());
                 self.sega.add_bytes_written(self.session_num, written);
                 // the sync header's padding is reclaimable
                 self.sega.add_freed_space(seg, s.alloc_pos() - pos_before);
@@ -940,6 +962,7 @@ impl<'a> AllocatorSession<'a> {
                     return Err(e);
                 }
             };
+            self.count_sync(pos_before, s.alloc_pos());
             self.sega.add_bytes_written(self.session_num, written);
             if written > 0 {
                 // the sync header this pass wrote

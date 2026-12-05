@@ -540,7 +540,6 @@ impl Allocator {
             MemRegion::EMPTY,
             ptrs_source,
             segs.len() as u64,
-            u64::MAX, // set below, from the stored configuration
         ));
         let this = Allocator {
             dir: dir.to_path_buf(),
@@ -563,9 +562,6 @@ impl Allocator {
         };
         let stored = this.config();
         this.set_reported_limits(&stored);
-        // what a writer's compactor would take, by the stored configuration
-        this.health
-            .set_compact_threshold(crate::compactor::compact_threshold_bytes(&stored));
         // the limit in force, for the health figures
         let _ = this.evaluate_limits();
         Ok(this)
@@ -674,7 +670,6 @@ impl Allocator {
             session_ops.region(),
             ptrs_source,
             segs.file_size() as u64,
-            crate::compactor::compact_threshold_bytes(&cfg),
         ));
         let mut this = Allocator {
             dir: dir.to_path_buf(),
@@ -708,6 +703,17 @@ impl Allocator {
         };
         this.store_config(&cfg);
         this.reset_process_state();
+        // (zeroed at open like the sessions' bytes written; and what this open
+        // asked for and was granted of address space, for the health figures)
+        {
+            let (asked, granted) = {
+                let segs = &this.rw().segs;
+                (segs.address_space_asked(), segs.address_space_granted())
+            };
+            h.atomic_u64(state::OFFSET_COMPACTOR_BYTES_COPIED).store(0, Relaxed);
+            h.atomic_u64(state::OFFSET_ADDRESS_SPACE_ASKED).store(asked, Relaxed);
+            h.atomic_u64(state::OFFSET_ADDRESS_SPACE_GRANTED).store(granted, Relaxed);
+        }
         this.repair_provider_state();
         if let Files::ReadWrite(rw) = &this.files {
             rw.segs.advise_random();
@@ -1117,6 +1123,59 @@ impl Allocator {
     pub fn set_prior_shutdown(&self, prior: crate::shutdown_record::PriorShutdown) {
         self.health.set_prior_shutdown(prior);
     }
+    /// C++ `allocator::set_compact_thresholds` (gofractally/psitri#52): changes
+    /// the compaction thresholds of an open store, in MiB of freed space. Each
+    /// is 0..=[`crate::config::MAX_COMPACT_THRESHOLD_MB`] (the segment size in
+    /// MiB: 32); 0: every segment the compactor may take qualifies; the largest
+    /// value: only a segment that is wholly freed. A value out of range is
+    /// [`Error::InvalidArgument`] and nothing is changed.
+    ///
+    /// Any thread, at any time after open, while the compactor runs: the values
+    /// are stored in the mapped configuration, one byte each, and the compactor
+    /// loads them at the start of each pass over the segments (it keeps no copy
+    /// between passes), as a health sample does. The two bytes are independent:
+    /// a pass may see the new value of one and the old of the other.
+    ///
+    /// This port's compactor applies ONE of the two to every segment (see
+    /// [`crate::compactor::effective_thresholds`]): the unpinned one unless a
+    /// pinned cache is configured.
+    pub fn set_compact_thresholds(&self, unpinned_mb: u32, pinned_mb: u32) -> Result<()> {
+        use crate::config::{RuntimeConfig as C, MAX_COMPACT_THRESHOLD_MB as MOST};
+        if self.read_only() {
+            return Err(Error::InvalidArgument(
+                "the store is open read-only: its configuration cannot be changed".into(),
+            ));
+        }
+        if unpinned_mb > MOST || pinned_mb > MOST {
+            return Err(Error::InvalidArgument(format!(
+                "a compaction threshold is 0 to {MOST} MiB (the segment size); given \
+                 {unpinned_mb} (unpinned) and {pinned_mb} (pinned)"
+            )));
+        }
+        let at = state::OFFSET_CONFIG;
+        self.header
+            .atomic_u8(at + offset_of!(C, compact_unpinned_unused_threshold_mb))
+            .store(unpinned_mb as u8, Relaxed);
+        self.header
+            .atomic_u8(at + offset_of!(C, compact_pinned_unused_threshold_mb))
+            .store(pinned_mb as u8, Relaxed);
+        Ok(())
+    }
+    /// C++ `allocator::get_compact_thresholds`: the thresholds in force, as
+    /// configured, MiB: `(unpinned_mb, pinned_mb)`.
+    pub fn compact_thresholds(&self) -> (u32, u32) {
+        crate::health::configured_thresholds_mb(self.header)
+    }
+    /// The thresholds this port's compactor goes by now, in bytes, as
+    /// [`crate::compactor::qualifies`] takes them.
+    pub fn compact_thresholds_now(&self) -> crate::compactor::CompactThresholds {
+        crate::health::thresholds_in_force(self.header)
+    }
+    /// One writer (the compactor): a load and a store, no locked add.
+    pub(crate) fn add_compactor_bytes_copied(&self, bytes: u64) {
+        let total = self.header.atomic_u64(state::OFFSET_COMPACTOR_BYTES_COPIED);
+        total.store(total.load(Relaxed).wrapping_add(bytes), Relaxed);
+    }
     /// The counters of session `session` in `session_ops.bin`
     /// (`session_operation_stats::sessions[session].counts`).
     pub(crate) fn session_op_row(&self, session: u32) -> &[AtomicU64; SESSION_OPERATION_COUNT as usize] {
@@ -1128,6 +1187,16 @@ impl Allocator {
         // aligned, `at` a multiple of the cache line); the bytes are counters
         // nothing references except as atomics, mapped for as long as `self`.
         unsafe { &*(r.ptr().add(at) as *const [AtomicU64; SESSION_OPERATION_COUNT as usize]) }
+    }
+    /// `session_operation_slot::syncs` and `sync_padding_bytes` of session
+    /// `session`: two words in the same row, behind the counters.
+    pub(crate) fn session_sync_row(&self, session: u32) -> &[AtomicU64; 2] {
+        use crate::health::session_ops as so;
+        let r = self.rw()._session_ops.region();
+        let at = so::ROWS + session as usize * so::ROW_BYTES + so::SYNCS;
+        assert!(session < 64 && at + 16 <= r.len());
+        // SAFETY: as in `session_op_row`.
+        unsafe { &*(r.ptr().add(at) as *const [AtomicU64; 2]) }
     }
     /// [testing] Where the segment file is mapped and how many bytes of it:
     /// for the test that makes it inaccessible and then samples the health

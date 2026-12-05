@@ -100,7 +100,45 @@ pub(crate) mod session_ops {
     pub const ROWS: usize = LINE;
     pub const BYTES: usize = ROWS + SESSIONS * ROW_BYTES;
     pub const MAGIC: u64 = 0x7073_6974_7269_6f70; // "psitriop"
+    /// `session_operation_slot::syncs`, then `sync_padding_bytes`: two words
+    /// behind the 25 counters, in what was padding of the row.
+    pub const SYNCS: usize = super::SESSION_OPERATION_COUNT * 8;
+    pub const SYNC_PADDING_BYTES: usize = SYNCS + 8;
+    const _: () = assert!(SYNCS == 200 && SYNC_PADDING_BYTES + 8 <= ROW_BYTES);
     const _: () = assert!(ROW_BYTES % LINE == 0 && ROW_BYTES >= super::SESSION_OPERATION_COUNT * 8);
+}
+
+/// `session_operation_slot::sync_header_own_bytes`: the bytes of a sync
+/// header's region that are the header's own.
+pub const SYNC_HEADER_OWN_BYTES: u64 = 64;
+
+/// The compaction thresholds as configured, MiB: `(unpinned, pinned)`. Two
+/// bytes of the mapped configuration, loaded as atomics
+/// ([`crate::Allocator::set_compact_thresholds`] stores them while this runs).
+pub(crate) fn configured_thresholds_mb(header: MemRegion) -> (u32, u32) {
+    use crate::config::RuntimeConfig as C;
+    use core::mem::offset_of;
+    let at = state::OFFSET_CONFIG;
+    (
+        header
+            .atomic_u8(at + offset_of!(C, compact_unpinned_unused_threshold_mb))
+            .load(Relaxed) as u32,
+        header
+            .atomic_u8(at + offset_of!(C, compact_pinned_unused_threshold_mb))
+            .load(Relaxed) as u32,
+    )
+}
+/// What this port's compactor goes by now
+/// ([`crate::compactor::effective_thresholds`] of the mapped configuration).
+pub(crate) fn thresholds_in_force(header: MemRegion) -> crate::compactor::CompactThresholds {
+    use crate::config::RuntimeConfig as C;
+    use core::mem::offset_of;
+    let (unpinned, pinned) = configured_thresholds_mb(header);
+    // (written at open only)
+    let pinned_cache = header
+        .atomic_u64(state::OFFSET_CONFIG + offset_of!(C, max_pinned_cache_size_mb))
+        .load(Relaxed);
+    crate::compactor::effective_thresholds(unpinned, pinned, pinned_cache != 0)
 }
 
 /// C++ `sal::health_limit_kind`: which bound the store's limit is.
@@ -151,14 +189,17 @@ pub struct StoreHealth {
     /// compactor, waiting in the recycle queue for readers.
     pub segments_pending: u32,
     /// Flag `queued`: prepared, waiting for a session. (This port prepares
-    /// nothing ahead: 0 unless a C++ owner left some.)
+    /// nothing ahead, whatever the number of write sessions: a session that
+    /// needs a segment takes a free one, or grows the file, under the
+    /// provider's lock. 0 unless a C++ owner left some. The C++ keeps one
+    /// per active write session, at least one: gofractally/psitri#52.)
     pub segments_queued: u32,
     /// Flag `pinned`. This port pins nothing: 0.
     pub segments_pinned: u32,
     /// Segments the compactor would take now: read-only and in no other state
     /// (`may_compact`), with freed space at or over the threshold the
-    /// compactor thread of this port goes by
-    /// ([`crate::compactor::compact_threshold_bytes`]).
+    /// compactor thread of this port goes by: [`crate::compactor::qualifies`]
+    /// with [`crate::Allocator::compact_thresholds_now`], as its pass does.
     pub segments_compactable: u32,
     /// Sum of freed space over segments that are not free.
     pub reclaimable_bytes: u64,
@@ -194,6 +235,48 @@ pub struct StoreHealth {
     /// `session_ops.bin`. Zeroed at open only. All 0 on a store opened
     /// read-only (it has no sessions).
     pub operations: [u64; SESSION_OPERATION_COUNT],
+
+    // ── added for gofractally/psitri#52 (appended, as in the C++) ─────────────
+    /// The size of a segment, bytes.
+    pub segment_bytes: u64,
+    /// The compaction thresholds as configured, in BYTES of freed space
+    /// ([`crate::Allocator::set_compact_thresholds`] changes them; C++
+    /// `compact_unpinned_threshold_bytes`, `compact_pinned_threshold_bytes`).
+    /// A configured value of N MiB is N * 2^20, except the largest (the
+    /// segment size), which is [`crate::compactor::WHOLLY_FREED_BYTES`]: only a
+    /// segment with nothing live in it. This port's compactor applies one of
+    /// the two to every segment (the unpinned one unless a pinned cache is
+    /// configured), and `segments_compactable` is counted by that one.
+    pub compact_unpinned_threshold_bytes: u64,
+    pub compact_pinned_threshold_bytes: u64,
+    /// The address space asked of the system for the segment file at this
+    /// open, bytes: not `max_database_size` itself but what the store asks for
+    /// to be able to reach it (the filesystem's capacity when no limit is
+    /// configured, four times the limit and at least 64 GiB when one is, at
+    /// most 32 TiB). On a store opened read-only (which reserves nothing): as
+    /// its last read-write owner left it; 0 when that owner did not record it.
+    pub address_space_asked_bytes: u64,
+    /// What the system granted: the same, or a half, a quarter, ... of it when
+    /// it refused. The segment file cannot grow past it in this open. Less
+    /// than `address_space_asked_bytes`: the request was refused and the store
+    /// is capped below what was configured.
+    pub address_space_granted_bytes: u64,
+    /// Bytes the compactor has copied since open (the copies of what was live
+    /// in the segments it compacted). Zeroed at open. `bytes_written` counts
+    /// these bytes too, once they are synced (the compactor writes through a
+    /// session of its own, one of the 64 slots summed there).
+    pub compactor_bytes_copied: u64,
+    /// Syncs of a segment that wrote a sync header (one that finds nothing new
+    /// writes none and is not counted), summed over the 64 session rows of
+    /// `session_ops.bin`, the compactor's included. Zeroed at open.
+    pub syncs: u64,
+    /// Over those syncs: the bytes the header's region took of its segment
+    /// less the 64 bytes of the header itself. A sync of a segment that is
+    /// being written ends at the next boundary of an OS page, so this is the
+    /// rest of that page; a marker or terminal header of one grain (128 bytes)
+    /// adds 64; the sync that closes a finalized segment has its region reach
+    /// the segment's end and adds that tail. Zeroed at open.
+    pub sync_padding_bytes: u64,
 }
 
 /// C++ `sal::segment_health`: one segment's meta as it lies in the header.
@@ -232,8 +315,6 @@ pub(crate) struct HealthShared {
     limit_kind: AtomicU8,
     pub(crate) cannot_grow: AtomicBool,
     prior_shutdown: AtomicU8,
-    /// The compactor's threshold, fixed at open.
-    compact_threshold: AtomicU64,
 }
 // SAFETY: the regions are used only between `enter` and `leave` (or by the
 // allocator itself, which keeps them mapped), and only through atomics.
@@ -246,7 +327,6 @@ impl HealthShared {
         session_ops: MemRegion,
         ptrs: (MemRegion, usize, u32),
         segs_len: u64,
-        compact_threshold: u64,
     ) -> HealthShared {
         HealthShared {
             header,
@@ -258,7 +338,6 @@ impl HealthShared {
             limit_kind: AtomicU8::new(HealthLimitKind::None as u8),
             cannot_grow: AtomicBool::new(false),
             prior_shutdown: AtomicU8::new(PRIOR_UNKNOWN),
-            compact_threshold: AtomicU64::new(compact_threshold),
         }
     }
     /// The limit as `evaluate_limits` just worked it out. Stored only when it
@@ -271,9 +350,6 @@ impl HealthShared {
         if self.limit_kind.load(Relaxed) != kind as u8 {
             self.limit_kind.store(kind as u8, Relaxed);
         }
-    }
-    pub(crate) fn set_compact_threshold(&self, bytes: u64) {
-        self.compact_threshold.store(bytes, Relaxed);
     }
     pub(crate) fn set_prior_shutdown(&self, prior: PriorShutdown) {
         let raw = match prior {
@@ -328,7 +404,20 @@ impl HealthShared {
             ..StoreHealth::default()
         };
         out.segment_count = self.segment_count();
-        let compact_threshold = self.compact_threshold.load(Relaxed);
+        // The compactor's thresholds and its decision (`compact_pass`): the same
+        // loads of the mapped configuration, the same function.
+        let thresholds = thresholds_in_force(h);
+        let now_ms = crate::allocator::now_msec();
+        let (unpinned_mb, pinned_mb) = configured_thresholds_mb(h);
+        out.segment_bytes = SEGMENT_SIZE;
+        out.compact_unpinned_threshold_bytes =
+            crate::compactor::compact_threshold_bytes(unpinned_mb);
+        out.compact_pinned_threshold_bytes = crate::compactor::compact_threshold_bytes(pinned_mb);
+        out.address_space_asked_bytes = h.atomic_u64(state::OFFSET_ADDRESS_SPACE_ASKED).load(Relaxed);
+        out.address_space_granted_bytes =
+            h.atomic_u64(state::OFFSET_ADDRESS_SPACE_GRANTED).load(Relaxed);
+        out.compactor_bytes_copied =
+            h.atomic_u64(state::OFFSET_COMPACTOR_BYTES_COPIED).load(Relaxed);
         for seg in 0..out.segment_count as usize {
             let at = state::OFFSET_SEGMENT_DATA + seg * m::SIZE;
             let flags = h.atomic_u32(at + m::FLAGS).load(Relaxed);
@@ -343,8 +432,7 @@ impl HealthShared {
             if flags & m::FREE == 0 {
                 out.reclaimable_bytes += freed as u64;
             }
-            // `may_compact`, on the word already loaded
-            if flags & !m::PINNED == m::READ_ONLY && freed as u64 >= compact_threshold {
+            if crate::compactor::qualifies(seg as u32, freed, flags, now_ms, &thresholds) {
                 out.segments_compactable += 1;
             }
         }
@@ -405,6 +493,16 @@ impl HealthShared {
                     *total =
                         total.wrapping_add(self.session_ops.atomic_u64(row + op * 8).load(Relaxed));
                 }
+                out.syncs = out.syncs.wrapping_add(
+                    self.session_ops
+                        .atomic_u64(row + session_ops::SYNCS)
+                        .load(Relaxed),
+                );
+                out.sync_padding_bytes = out.sync_padding_bytes.wrapping_add(
+                    self.session_ops
+                        .atomic_u64(row + session_ops::SYNC_PADDING_BYTES)
+                        .load(Relaxed),
+                );
             }
         }
         out

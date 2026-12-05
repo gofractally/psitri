@@ -20,6 +20,8 @@ pub(crate) struct BlockAllocator {
     path: PathBuf,
     base: *mut u8,
     reserved: usize,
+    /// What `open` first asked the system for (`reserved` is what it got).
+    asked: usize,
     block_size: usize,
     /// Bytes of the file that are mapped. Grows while other threads read (they load
     /// it to bound what they touch); shrinks only under `&mut self`.
@@ -45,6 +47,18 @@ pub(crate) fn is_full_errno(err: &std::io::Error) -> bool {
     )
 }
 
+thread_local! {
+    static TESTING_REFUSE_ABOVE: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+/// [testing] On the calling thread, a segment file opened from now on treats a
+/// request for more than `bytes` of address space as refused by the system (0:
+/// no such limit), so that the fallback to half is taken on a machine that
+/// would grant everything. C++ `block_allocator::testing_refuse_address_space_above`.
+#[doc(hidden)]
+pub fn testing_refuse_address_space_above(bytes: u64) {
+    TESTING_REFUSE_ABOVE.with(|v| v.set(bytes as usize));
+}
+
 impl BlockAllocator {
     /// Opens (creating it if absent) `path`, a file of blocks of `block_size`
     /// bytes that may grow to `max_blocks`, and maps what it holds. A partial last
@@ -67,18 +81,25 @@ impl BlockAllocator {
         }
         // reserve: the whole range if the system gives it, else half, and so on
         let mut want = (max_blocks as usize).max(1) * block_size;
+        let asked = want;
+        let refuse_above = TESTING_REFUSE_ABOVE.with(|v| v.get());
         let base = loop {
-            // SAFETY: an anonymous PROT_NONE reservation; nothing is at the address
-            // the kernel chooses.
-            let p = unsafe {
-                libc::mmap(
-                    core::ptr::null_mut(),
-                    want,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANON,
-                    -1,
-                    0,
-                )
+            let p = if refuse_above != 0 && want > refuse_above {
+                // [testing] as if the system had refused
+                libc::MAP_FAILED
+            } else {
+                // SAFETY: an anonymous PROT_NONE reservation; nothing is at the
+                // address the kernel chooses.
+                unsafe {
+                    libc::mmap(
+                        core::ptr::null_mut(),
+                        want,
+                        libc::PROT_NONE,
+                        libc::MAP_PRIVATE | libc::MAP_ANON,
+                        -1,
+                        0,
+                    )
+                }
             };
             if p != libc::MAP_FAILED {
                 break p as *mut u8;
@@ -93,6 +114,7 @@ impl BlockAllocator {
             path: path.to_path_buf(),
             base,
             reserved: want,
+            asked,
             block_size,
             file_size: AtomicUsize::new(0),
             reservation_unsupported: core::sync::atomic::AtomicBool::new(false),
@@ -134,6 +156,14 @@ impl BlockAllocator {
 
     pub(crate) fn num_blocks(&self) -> u32 {
         (self.file_size() / self.block_size) as u32
+    }
+    /// The address space `open` asked the system for, and what it was granted
+    /// (the same, or a half, a quarter, ... of it), bytes.
+    pub(crate) fn address_space_asked(&self) -> u64 {
+        self.asked as u64
+    }
+    pub(crate) fn address_space_granted(&self) -> u64 {
+        self.reserved as u64
     }
     pub(crate) fn max_blocks(&self) -> u32 {
         (self.reserved / self.block_size) as u32

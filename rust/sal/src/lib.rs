@@ -84,9 +84,14 @@ pub use allocator::{
     RootObjectRecord, StorageUsage,
 };
 pub use allocator_session::{AllocatorSession, RootWriter};
-pub use compactor::{BackgroundThreads, CompactStats};
+#[doc(hidden)]
+pub use block_allocator::testing_refuse_address_space_above;
+pub use compactor::{
+    compact_threshold_bytes, effective_thresholds, qualifies, BackgroundThreads, CompactStats,
+    CompactThresholds, WHOLLY_FREED_BYTES,
+};
 pub use config::{RuntimeConfig, SyncType};
-pub use config::{CACHELINE_SIZE, SEGMENT_SIZE};
+pub use config::{CACHELINE_SIZE, MAX_COMPACT_THRESHOLD_MB, SEGMENT_SIZE};
 pub use control_block::{ControlBlock, ControlBlockData};
 pub use error::{Error, Result, StorageBound, StorageFull};
 pub use health::{

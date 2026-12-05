@@ -70,6 +70,16 @@ macro_rules! allocator_state {
             pub read_bit_decay_thread_state: SegmentThreadState,
             pub next_clear_read_bit_position: u32,
             pub segment_provider_thread_state: SegmentThreadState,
+            /// gofractally/psitri#52: three words in what was padding before the
+            /// provider's 64-byte aligned queues (zero in every header written
+            /// before; size, offsets and stamp unchanged). The address space
+            /// asked of the system for the segment file at this open, bytes.
+            pub address_space_asked: u64,
+            /// What was granted (the request, or a half, a quarter, ... of it).
+            pub address_space_granted: u64,
+            /// Bytes the compactor has copied since open. One writer.
+            pub compactor_bytes_copied: u64,
+            pub unused_before_provider: [u64; 3],
             pub segment_provider: SegmentProvider,
             pub release_thread_state: SegmentThreadState,
             pub compact_thread_state: SegmentThreadState,
@@ -89,6 +99,10 @@ macro_rules! allocator_state {
         const _: () = assert!(offset_of!($state, clean_exit_flag) == 16);
         const _: () = assert!(offset_of!($state, config) == 24);
         const _: () = assert!(offset_of!($state, read_bit_decay_thread_state) == 88);
+        const _: () = assert!(offset_of!($state, segment_provider_thread_state) == 120);
+        const _: () = assert!(offset_of!($state, address_space_asked) == 144);
+        const _: () = assert!(offset_of!($state, address_space_granted) == 152);
+        const _: () = assert!(offset_of!($state, compactor_bytes_copied) == 160);
         const _: () = assert!(offset_of!($state, segment_provider) == 192);
         const _: () = assert!(offset_of!($state, cache_difficulty_state) == 267_376);
         const _: () = assert!(offset_of!($state, read_lock_queue) == $off_rlq);
@@ -184,6 +198,11 @@ pub const NATIVE_STATE_SIZE: usize = if LINE == 128 {
     size_of::<AllocatorState64>()
 };
 pub const OFFSET_SEGMENT_PROVIDER: usize = native!(segment_provider);
+/// `address_space_asked`, `address_space_granted`, `compactor_bytes_copied`
+/// (`std::atomic<uint64_t>` each; the same in both layouts).
+pub const OFFSET_ADDRESS_SPACE_ASKED: usize = native!(address_space_asked);
+pub const OFFSET_ADDRESS_SPACE_GRANTED: usize = native!(address_space_granted);
+pub const OFFSET_COMPACTOR_BYTES_COPIED: usize = native!(compactor_bytes_copied);
 /// `_compact_thread_state` (a `segment_thread_state`: running, pid, start, last alive).
 pub const OFFSET_COMPACT_THREAD_STATE: usize = native!(compact_thread_state);
 pub const OFFSET_CACHE_DIFFICULTY: usize = native!(cache_difficulty_state);

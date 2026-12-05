@@ -1395,6 +1395,18 @@ namespace
       std::printf("bytes_written=%llu\n", (unsigned long long)h.bytes_written);
       std::printf("mlock_failures=%llu\n", (unsigned long long)h.mlock_failures);
       std::printf("cache_difficulty=%llu\n", (unsigned long long)h.cache_difficulty);
+      std::printf("segment_bytes=%llu\n", (unsigned long long)h.segment_bytes);
+      std::printf("compact_unpinned_threshold_bytes=%llu\n",
+                  (unsigned long long)h.compact_unpinned_threshold_bytes);
+      std::printf("compact_pinned_threshold_bytes=%llu\n",
+                  (unsigned long long)h.compact_pinned_threshold_bytes);
+      std::printf("address_space_asked_bytes=%llu\n",
+                  (unsigned long long)h.address_space_asked_bytes);
+      std::printf("address_space_granted_bytes=%llu\n",
+                  (unsigned long long)h.address_space_granted_bytes);
+      std::printf("compactor_bytes_copied=%llu\n", (unsigned long long)h.compactor_bytes_copied);
+      std::printf("syncs=%llu\n", (unsigned long long)h.syncs);
+      std::printf("sync_padding_bytes=%llu\n", (unsigned long long)h.sync_padding_bytes);
       for (size_t i = 0; i < h.operations.size(); ++i)
          std::printf("op.%s=%llu\n", std::string(sal::mapped_memory::session_operation_names[i]).c_str(),
                      (unsigned long long)h.operations[i]);

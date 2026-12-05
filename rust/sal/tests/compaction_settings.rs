@@ -1,0 +1,683 @@
+//! gofractally/psitri#52: the compaction thresholds as a run-time setting, the
+//! one function that decides whether a segment qualifies (`sal::qualifies`),
+//! what this port prepares ahead for its write sessions (nothing), and the
+//! health figures added with them (segment size, thresholds, address space
+//! asked and granted, bytes the compactor copied, syncs and their padding).
+//!
+//! The C++ has the same cases: `libraries/sal/test/compaction_settings_tests.cpp`.
+use sal::{
+    compact_threshold_bytes, qualifies, Allocator, AllocatorSession, CompactThresholds,
+    DestroyContext, HeaderType, Object, ObjectTypeOps, OpenMode, PtrAddress, RecoveryContext,
+    Result, RuntimeConfig, SegmentHealth, StoreHealth, SyncType, MAX_COMPACT_THRESHOLD_MB,
+    SEGMENT_SIZE, WHOLLY_FREED_BYTES,
+};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MIB: u64 = 1024 * 1024;
+const READ_ONLY: u32 = 1;
+const PINNED: u32 = 2;
+const ACTIVE: u32 = 4;
+const PENDING: u32 = 8;
+const FREE: u32 = 16;
+const QUEUED: u32 = 32;
+
+struct Plain;
+impl ObjectTypeOps for Plain {
+    fn destroy(&self, _: Object<'_>, _: &mut DestroyContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn registered_types(&self) -> u128 {
+        1 << 5
+    }
+    fn recovery_walk(&self, _: Object<'_>, _: &mut RecoveryContext<'_>) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!(
+            "sal-compaction-settings-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Scratch(dir)
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Nothing is pinned by this port; with no pinned cache configured the
+/// unpinned threshold is the one its compactor goes by.
+fn config(unpinned_mb: u8, pinned_mb: u8) -> RuntimeConfig {
+    RuntimeConfig {
+        max_pinned_cache_size_mb: 0,
+        enable_read_cache: 0,
+        compact_unpinned_unused_threshold_mb: unpinned_mb,
+        compact_pinned_unused_threshold_mb: pinned_mb,
+        ..RuntimeConfig::default()
+    }
+}
+fn open(dir: &Scratch, cfg: RuntimeConfig, mode: OpenMode) -> Arc<Allocator> {
+    Arc::new(Allocator::open_read_write(&dir.0, cfg, mode, Box::new(Plain)).unwrap())
+}
+fn close(alloc: Arc<Allocator>) {
+    Arc::try_unwrap(alloc)
+        .ok()
+        .expect("the only owner")
+        .close()
+        .unwrap();
+}
+fn eventually(mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+fn segments(a: &Allocator) -> Vec<SegmentHealth> {
+    let mut out = vec![SegmentHealth::default(); a.health().segment_count as usize];
+    let n = a.health_segments(&mut out);
+    out.truncate(n);
+    out
+}
+/// The figures through the passive reader are the figures (what moves between
+/// two samples left out: the heartbeat).
+fn through_reader(a: &Allocator) -> StoreHealth {
+    let mut direct = a.health();
+    let mut passive = a.health_reader().sample().expect("the store is open");
+    for h in [&mut direct, &mut passive] {
+        h.compactor_last_alive_ms = 0;
+        h.compactor_heartbeat_age_ms = 0;
+    }
+    assert_eq!(
+        (
+            direct.segment_bytes,
+            direct.compact_unpinned_threshold_bytes,
+            direct.compact_pinned_threshold_bytes,
+            direct.address_space_asked_bytes,
+            direct.address_space_granted_bytes,
+        ),
+        (
+            passive.segment_bytes,
+            passive.compact_unpinned_threshold_bytes,
+            passive.compact_pinned_threshold_bytes,
+            passive.address_space_asked_bytes,
+            passive.address_space_granted_bytes,
+        )
+    );
+    passive
+}
+fn segment_of(a: &Allocator, ses: &AllocatorSession<'_>, address: PtrAddress) -> u32 {
+    let at = ses.resolve(address).unwrap().bytes().as_ptr() as usize;
+    ((at - a.testing_segment_mapping().0 as usize) / SEGMENT_SIZE as usize) as u32
+}
+/// Where the object ends in its segment: the allocation position after it.
+fn end_in_segment(a: &Allocator, ses: &AllocatorSession<'_>, address: PtrAddress) -> u32 {
+    let bytes = ses.resolve(address).unwrap().bytes();
+    ((bytes.as_ptr() as usize - a.testing_segment_mapping().0 as usize) % SEGMENT_SIZE as usize
+        + bytes.len()) as u32
+}
+
+const OBJECT_BYTES: u32 = 64 * 1024;
+const TYPE: HeaderType = HeaderType(5);
+struct Filled {
+    by_segment: BTreeMap<u32, Vec<PtrAddress>>,
+    active: u32,
+}
+/// Fills `whole` segments with objects of 64 KiB and starts one more (which
+/// stays the session's active one).
+fn fill(a: &Allocator, ses: &mut AllocatorSession<'_>, whole: usize) -> Filled {
+    let mut by_segment: BTreeMap<u32, Vec<PtrAddress>> = BTreeMap::new();
+    let mut last = u32::MAX;
+    let active = loop {
+        let address = ses.alloc(TYPE, OBJECT_BYTES as usize, &[], |_, _| {}).unwrap();
+        let seg = segment_of(a, ses, address);
+        by_segment.entry(seg).or_default().push(address);
+        if seg != last && by_segment.len() == whole + 1 {
+            break seg;
+        }
+        last = seg;
+    };
+    ses.sync(SyncType::None, &[]).unwrap();
+    Filled { by_segment, active }
+}
+/// Releases objects of `seg` until its freed count is the largest it can be
+/// below `below` bytes; with `one_more`, one object further (at or over it).
+fn free_to_just_under(
+    a: &Allocator,
+    ses: &mut AllocatorSession<'_>,
+    f: &mut Filled,
+    seg: u32,
+    below: u64,
+    one_more: bool,
+) -> u32 {
+    let base = segments(a)[seg as usize].freed as u64;
+    assert!(base < below);
+    let count = (below - 1 - base) / OBJECT_BYTES as u64 + one_more as u64;
+    let objects = f.by_segment.get_mut(&seg).unwrap();
+    assert!((count as usize) < objects.len());
+    for _ in 0..count {
+        ses.release(objects.pop().unwrap()).unwrap();
+    }
+    let want = (base + count * OBJECT_BYTES as u64) as u32;
+    assert_eq!(segments(a)[seg as usize].freed, want);
+    want
+}
+fn none_moved(a: &Allocator, ses: &AllocatorSession<'_>, f: &Filled, seg: u32) -> bool {
+    f.by_segment[&seg].iter().all(|&o| segment_of(a, ses, o) == seg)
+}
+fn all_moved(a: &Allocator, ses: &AllocatorSession<'_>, f: &Filled, seg: u32) -> bool {
+    f.by_segment[&seg].iter().all(|&o| segment_of(a, ses, o) != seg)
+}
+fn count_qualifying(a: &Allocator) -> u32 {
+    let t = a.compact_thresholds_now();
+    segments(a)
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| qualifies(*i as u32, s.freed, s.flags, 0, &t))
+        .count() as u32
+}
+
+/// The same table as `libraries/sal/test/compaction_settings_tests.cpp`
+/// ("qualifies: the cases").
+#[test]
+fn qualifies_cases() {
+    let t = CompactThresholds {
+        unpinned_bytes: 16 * MIB,
+        pinned_bytes: 4 * MIB,
+    };
+    let seg_bytes = SEGMENT_SIZE as u32;
+    let m16 = (16 * MIB) as u32;
+    let m4 = (4 * MIB) as u32;
+    let table: &[(u32, u32, bool)] = &[
+        // read-only, not pinned: the unpinned threshold
+        (m16, READ_ONLY, true), // exactly at the threshold
+        (m16 - 1, READ_ONLY, false), // one byte under
+        (m16 + 1, READ_ONLY, true),
+        (m4, READ_ONLY, false), // the pinned threshold is not its
+        (0, READ_ONLY, false),
+        (seg_bytes, READ_ONLY, true),
+        // read-only and pinned: the pinned threshold
+        (m4, READ_ONLY | PINNED, true),
+        (m4 - 1, READ_ONLY | PINNED, false),
+        (m16, READ_ONLY | PINNED, true),
+        // states that are not the compactor's, however much is freed
+        (seg_bytes, ACTIVE, false),
+        (seg_bytes, ACTIVE | PINNED, false),
+        (seg_bytes, READ_ONLY | PENDING, false), // compacted, waiting for readers
+        (seg_bytes, READ_ONLY | PENDING | PINNED, false),
+        (seg_bytes, FREE, false),
+        (seg_bytes, QUEUED, false),
+        (seg_bytes, QUEUED | PINNED, false),
+        (seg_bytes, READ_ONLY | ACTIVE, false),
+        (seg_bytes, 0, false), // never used
+        (seg_bytes, PINNED, false),
+    ];
+    for &(freed, flags, expect) in table {
+        assert_eq!(qualifies(7, freed, flags, 1234, &t), expect, "freed {freed} flags {flags}");
+        // neither the segment's number nor the time decides today
+        assert_eq!(qualifies(0, freed, flags, 0, &t), expect, "freed {freed} flags {flags}");
+    }
+    // a threshold of 0: everything the compactor may take
+    let zero = CompactThresholds::default();
+    assert!(qualifies(1, 0, READ_ONLY, 0, &zero));
+    assert!(qualifies(1, 0, READ_ONLY | PINNED, 0, &zero));
+    assert!(!qualifies(1, 0, ACTIVE, 0, &zero));
+    // the largest threshold: only a segment with nothing live
+    let whole = compact_threshold_bytes(MAX_COMPACT_THRESHOLD_MB);
+    let most = CompactThresholds {
+        unpinned_bytes: whole,
+        pinned_bytes: whole,
+    };
+    assert_eq!(whole, SEGMENT_SIZE - 64);
+    assert_eq!(whole, WHOLLY_FREED_BYTES);
+    assert!(qualifies(1, whole as u32, READ_ONLY, 0, &most));
+    assert!(!qualifies(1, whole as u32 - 128, READ_ONLY, 0, &most));
+    assert!(qualifies(1, whole as u32, READ_ONLY | PINNED, 0, &most));
+    // MiB to bytes
+    assert_eq!(compact_threshold_bytes(0), 0);
+    assert_eq!(compact_threshold_bytes(16), 16 * MIB);
+    assert_eq!(compact_threshold_bytes(31), 31 * MIB);
+    assert_eq!(MAX_COMPACT_THRESHOLD_MB as u64, SEGMENT_SIZE / MIB);
+    // above the range (only a configuration given at open can hold it): never reached
+    assert_eq!(compact_threshold_bytes(255), 255 * MIB);
+    // this port: one of the two for every segment, by whether a pinned cache is configured
+    assert_eq!(
+        sal::effective_thresholds(16, 4, false),
+        CompactThresholds { unpinned_bytes: 16 * MIB, pinned_bytes: 16 * MIB }
+    );
+    assert_eq!(
+        sal::effective_thresholds(16, 4, true),
+        CompactThresholds { unpinned_bytes: 4 * MIB, pinned_bytes: 4 * MIB }
+    );
+}
+
+#[test]
+fn thresholds_defaults_range_and_what_health_reports() {
+    let dir = Scratch::new("range");
+    {
+        let a = open(&dir, RuntimeConfig::default(), OpenMode::CreateNew);
+        // the defaults are what they were
+        assert_eq!(a.compact_thresholds(), (16, 4));
+        let h = through_reader(&a);
+        assert_eq!(h.segment_bytes, SEGMENT_SIZE);
+        assert_eq!(h.compact_unpinned_threshold_bytes, 16 * MIB);
+        assert_eq!(h.compact_pinned_threshold_bytes, 4 * MIB);
+
+        // out of range: refused, nothing changed (neither value)
+        assert!(a.set_compact_thresholds(MAX_COMPACT_THRESHOLD_MB + 1, 2).is_err());
+        assert!(a.set_compact_thresholds(2, MAX_COMPACT_THRESHOLD_MB + 1).is_err());
+        assert!(a.set_compact_thresholds(u32::MAX, u32::MAX).is_err());
+        assert!(a.set_compact_thresholds(256, 0).is_err()); // (not 0 mod 256)
+        assert_eq!(a.compact_thresholds(), (16, 4));
+
+        // the ends of the range
+        a.set_compact_thresholds(0, MAX_COMPACT_THRESHOLD_MB).unwrap();
+        assert_eq!(a.compact_thresholds(), (0, 32));
+        let h = through_reader(&a);
+        assert_eq!(h.compact_unpinned_threshold_bytes, 0);
+        assert_eq!(h.compact_pinned_threshold_bytes, SEGMENT_SIZE - 64);
+        assert_eq!(a.config().compact_unpinned_unused_threshold_mb, 0);
+        assert_eq!(a.config().compact_pinned_unused_threshold_mb, 32);
+
+        a.set_compact_thresholds(9, 3).unwrap();
+        let h = through_reader(&a);
+        assert_eq!(h.compact_unpinned_threshold_bytes, 9 * MIB);
+        assert_eq!(h.compact_pinned_threshold_bytes, 3 * MIB);
+        close(a);
+    }
+    {
+        // the setting is the opener's: a reopen has what its configuration says
+        let a = open(&dir, RuntimeConfig::default(), OpenMode::OpenExisting);
+        assert_eq!(a.compact_thresholds(), (16, 4));
+        close(a);
+    }
+}
+
+#[test]
+fn thresholds_set_at_run_time_decide_what_the_compactor_takes() {
+    let dir = Scratch::new("thresholds");
+    // Opened at the largest threshold: nothing is taken unless it is wholly freed.
+    let a = open(&dir, config(32, 32), OpenMode::CreateNew);
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    let mut ses = AllocatorSession::new(&a).unwrap();
+
+    const UNDER: usize = 5;
+    const OVER: usize = 5;
+    let mut f = fill(&a, &mut ses, UNDER + OVER);
+    let whole: Vec<u32> = f.by_segment.keys().copied().filter(|&s| s != f.active).collect();
+    let (under, over) = whole.split_at(UNDER);
+    assert_eq!(over.len(), OVER);
+    for &seg in &whole {
+        assert_eq!(segments(&a)[seg as usize].flags & !PINNED, READ_ONLY);
+    }
+
+    // Freed to just under 8 MiB (under) and to just over it (over): one object apart.
+    let t = 8 * MIB;
+    let mut freed = BTreeMap::new();
+    for &seg in under {
+        let now = free_to_just_under(&a, &mut ses, &mut f, seg, t, false) as u64;
+        assert!(now < t && now + OBJECT_BYTES as u64 >= t);
+        freed.insert(seg, now as u32);
+    }
+    for &seg in over {
+        let now = free_to_just_under(&a, &mut ses, &mut f, seg, t, true) as u64;
+        assert!(now >= t && now < t + OBJECT_BYTES as u64);
+        freed.insert(seg, now as u32);
+    }
+    ses.sync(SyncType::None, &[]).unwrap();
+
+    // At 32 the running compactor takes none of them, pass after pass.
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(through_reader(&a).segments_compactable, 0);
+    assert_eq!(through_reader(&a).compactor_bytes_copied, 0);
+    for &seg in f.by_segment.keys() {
+        assert!(none_moved(&a, &ses, &f, seg));
+    }
+
+    // What health counts as compactable is what the pass takes: with the
+    // compactor stopped, at each threshold, the count is the one
+    // `sal::qualifies` gives for the segments as they are, and at 8 MiB it is
+    // the segments freed to just over it.
+    assert!(bg.stop());
+    for mb in [0u32, 1, 7, 8, 9, 16, 31, 32] {
+        a.set_compact_thresholds(mb, mb).unwrap();
+        let h = through_reader(&a);
+        assert_eq!(h.segments_compactable, count_qualifying(&a), "{mb} MiB");
+        match mb {
+            0 => assert_eq!(h.segments_compactable, h.segments_read_only),
+            7 => assert_eq!(h.segments_compactable as usize, UNDER + OVER),
+            8 => assert_eq!(h.segments_compactable as usize, OVER),
+            _ if mb >= 9 => assert_eq!(h.segments_compactable, 0, "{mb} MiB"),
+            _ => {}
+        }
+    }
+    a.set_compact_thresholds(8, 8).unwrap();
+    let written_before = a.health().bytes_written;
+    let live_in = |f: &Filled, segs: &[u32]| -> u64 {
+        segs.iter()
+            .map(|s| f.by_segment[s].len() as u64 * OBJECT_BYTES as u64)
+            .sum()
+    };
+    let live_in_over = live_in(&f, over);
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+
+    // 8 MiB: the segments just over it are compacted, those just under are not.
+    assert!(eventually(|| over.iter().all(|&s| all_moved(&a, &ses, &f, s))));
+    std::thread::sleep(Duration::from_millis(100));
+    for &seg in under {
+        assert!(none_moved(&a, &ses, &f, seg), "segment {seg}");
+        assert_eq!(segments(&a)[seg as usize].freed, freed[&seg]);
+        assert_eq!(segments(&a)[seg as usize].flags & !PINNED, READ_ONLY);
+    }
+    assert!(none_moved(&a, &ses, &f, f.active));
+    // what the compactor copied is what was live in the segments it took
+    let h = through_reader(&a);
+    assert_eq!(h.compactor_bytes_copied, live_in_over);
+    // ... and the store's bytes written count the compactor's writes too (its
+    // session is one of the 64 summed; the writer wrote nothing meanwhile)
+    assert!(eventually(|| a.health().bytes_written - written_before >= live_in_over));
+    println!(
+        "[settings] compactor copied {} bytes; bytes_written rose by {}",
+        h.compactor_bytes_copied,
+        a.health().bytes_written - written_before
+    );
+
+    // Lowered while the compactor runs: in force at its next pass.
+    a.set_compact_thresholds(7, 7).unwrap();
+    assert!(eventually(|| under.iter().all(|&s| all_moved(&a, &ses, &f, s))));
+    assert!(none_moved(&a, &ses, &f, f.active));
+    assert_eq!(
+        through_reader(&a).compactor_bytes_copied,
+        live_in_over + live_in(&f, under)
+    );
+    // this port prepares no segment ahead
+    assert_eq!(a.health().segments_queued, 0);
+
+    assert!(bg.stop());
+    ses.finish().unwrap();
+    close(a);
+}
+
+#[test]
+fn the_largest_threshold_takes_only_a_segment_that_is_wholly_freed() {
+    let dir = Scratch::new("whole");
+    let a = open(&dir, config(32, 32), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    let mut f = fill(&a, &mut ses, 4);
+    let segs: Vec<u32> = f.by_segment.keys().copied().filter(|&s| s != f.active).collect();
+    assert_eq!(segs.len(), 4);
+    // two wholly freed, one with a single object left, one untouched
+    for (i, seg) in segs.iter().take(3).enumerate() {
+        let objects = f.by_segment.get_mut(seg).unwrap();
+        while objects.len() > (i == 2) as usize {
+            ses.release(objects.pop().unwrap()).unwrap();
+        }
+    }
+    let whole = (SEGMENT_SIZE - 64) as u32;
+    let s = segments(&a);
+    assert_eq!(s[segs[0] as usize].freed, whole);
+    assert_eq!(s[segs[1] as usize].freed, whole);
+    assert_eq!(s[segs[2] as usize].freed, whole - OBJECT_BYTES);
+    let h = through_reader(&a);
+    assert_eq!(h.compact_unpinned_threshold_bytes, whole as u64);
+    assert_eq!(h.segments_compactable, 2);
+    assert_eq!(count_qualifying(&a), 2);
+
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    // the two with nothing live come back (their state is no longer read-only alone)
+    assert!(eventually(|| {
+        let s = segments(&a);
+        s[segs[0] as usize].flags & !PINNED != READ_ONLY
+            && s[segs[1] as usize].flags & !PINNED != READ_ONLY
+    }));
+    std::thread::sleep(Duration::from_millis(100));
+    // one object alive keeps a segment, at the largest threshold
+    assert!(none_moved(&a, &ses, &f, segs[2]));
+    assert!(none_moved(&a, &ses, &f, segs[3]));
+    assert_eq!(segments(&a)[segs[2] as usize].flags & !PINNED, READ_ONLY);
+    assert_eq!(a.health().compactor_bytes_copied, 0); // nothing was live in what it took
+
+    // 0: every segment the compactor may take qualifies
+    assert!(bg.stop());
+    a.set_compact_thresholds(0, 0).unwrap();
+    let h = through_reader(&a);
+    assert_eq!(h.segments_compactable, h.segments_read_only);
+    assert!(h.segments_compactable >= 2);
+
+    ses.finish().unwrap();
+    close(a);
+}
+
+/// The C++ keeps one prepared segment per active write session. This port
+/// prepares none, with any number of writers: a session that needs a segment
+/// takes a free one or grows the file under the provider's lock. A burst in
+/// which every session needs a segment at the same moment makes progress.
+#[test]
+fn no_segment_is_prepared_ahead_and_a_burst_of_writers_makes_progress() {
+    let dir = Scratch::new("burst");
+    let a = open(&dir, config(255, 255), OpenMode::CreateNew);
+    const THREADS: u32 = 16;
+    const ROUNDS: u32 = 2;
+    let ready = AtomicU32::new(0);
+    let taken = AtomicU32::new(0);
+    let go = AtomicBool::new(false);
+    let hold = AtomicBool::new(true);
+    assert_eq!(a.health().segments_queued, 0);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                let mut ses = AllocatorSession::new(&a).unwrap();
+                let first = ses.alloc(TYPE, 256, &[], |_, _| {}).unwrap(); // its first segment
+                ses.release(first).unwrap();
+                ready.fetch_add(1, SeqCst);
+                while !go.load(SeqCst) {
+                    std::thread::yield_now();
+                }
+                // every session's segment is "full" at the same moment
+                for _ in 0..ROUNDS {
+                    ses.next_allocation_segment();
+                    let o = ses.alloc(TYPE, 256, &[], |_, _| {}).unwrap();
+                    ses.release(o).unwrap();
+                    taken.fetch_add(1, SeqCst);
+                }
+                ses.sync(SyncType::None, &[]).unwrap();
+                while hold.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                ses.finish().unwrap();
+            });
+        }
+        assert!(eventually(|| ready.load(SeqCst) == THREADS));
+        let h = a.health();
+        assert_eq!(h.sessions, THREADS);
+        assert_eq!(h.segments_active, THREADS);
+        assert_eq!(h.segments_queued, 0);
+        let t0 = Instant::now();
+        go.store(true, SeqCst);
+        assert!(eventually(|| taken.load(SeqCst) == THREADS * ROUNDS));
+        println!(
+            "[settings] burst: {THREADS} sessions took {} segments in {} ms; prepared ahead: {}",
+            THREADS * ROUNDS,
+            t0.elapsed().as_millis(),
+            a.health().segments_queued
+        );
+        assert_eq!(a.health().segments_queued, 0);
+        hold.store(false, SeqCst);
+    });
+    assert_eq!(a.health().segments_queued, 0);
+    close(a);
+}
+
+#[test]
+fn health_reports_the_address_space_asked_for_and_granted() {
+    const GIB: u64 = 1024 * MIB;
+    let dir = Scratch::new("address-space");
+    let cfg = RuntimeConfig {
+        max_database_size: GIB as i64, // a limit: the store asks for 64 GiB
+        ..config(16, 4)
+    };
+    {
+        let a = open(&dir, cfg, OpenMode::CreateNew);
+        let h = through_reader(&a);
+        assert_eq!(h.address_space_asked_bytes, 64 * GIB);
+        assert_eq!(h.address_space_granted_bytes, 64 * GIB);
+        assert_eq!(a.storage().address_space_bytes, 64 * GIB);
+        close(a);
+    }
+    {
+        // The system refuses anything above 20 GiB (the test's seam: on this
+        // thread a request above it is answered as mmap answers one it cannot
+        // grant). The store halves what it asks until it is granted, opens all
+        // the same, and says so.
+        sal::testing_refuse_address_space_above(20 * GIB);
+        let a = open(&dir, cfg, OpenMode::OpenExisting);
+        sal::testing_refuse_address_space_above(0);
+        let h = through_reader(&a);
+        assert_eq!(h.address_space_asked_bytes, 64 * GIB);
+        assert_eq!(h.address_space_granted_bytes, 16 * GIB);
+        assert!(h.address_space_granted_bytes < h.address_space_asked_bytes);
+        // the usable size is capped by what was granted
+        assert_eq!(a.storage().address_space_bytes, 16 * GIB);
+        // and the store works
+        let mut ses = AllocatorSession::new(&a).unwrap();
+        let o = ses.alloc(TYPE, 256, &[], |_, _| {}).unwrap();
+        ses.release(o).unwrap();
+        ses.finish().unwrap();
+        close(a);
+    }
+    {
+        // the record is of this open, not of the last one
+        let a = open(&dir, cfg, OpenMode::OpenExisting);
+        assert_eq!(through_reader(&a).address_space_granted_bytes, 64 * GIB);
+        close(a);
+    }
+    {
+        // a read-only open reserves nothing: it reports what the last
+        // read-write owner recorded
+        // (the shutdown record is the engine's to write; a read-only open asks for it)
+        sal::shutdown_record::mark_clean(&dir.0, SyncType::None).unwrap();
+        let a = Allocator::open_read_only(&dir.0).unwrap();
+        let h = a.health();
+        assert_eq!(h.address_space_asked_bytes, 64 * GIB);
+        assert_eq!(h.address_space_granted_bytes, 64 * GIB);
+        assert_eq!(h.segment_bytes, SEGMENT_SIZE);
+        assert_eq!(h.compact_unpinned_threshold_bytes, 16 * MIB);
+    }
+}
+
+#[test]
+fn health_counts_syncs_and_the_padding_their_headers_take() {
+    let dir = Scratch::new("syncs");
+    let page = sal::mapped_memory::segment::os_page_size() as u32;
+    {
+        let a = open(&dir, config(255, 255), OpenMode::CreateNew);
+        assert_eq!((a.health().syncs, a.health().sync_padding_bytes), (0, 0));
+        let mut ses = AllocatorSession::new(&a).unwrap();
+        const N: u64 = 12;
+        let (mut expect_padding, mut expect_freed) = (0u64, 0u64);
+        let mut objects = Vec::new();
+        let mut seg = 0;
+        for i in 0..N {
+            // a small write (100 bytes; more of them each round), then a sync
+            let mut pos = 0;
+            for _ in 0..=i % 3 {
+                let o = ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
+                pos = end_in_segment(&a, &ses, o); // the allocation position
+                seg = segment_of(&a, &ses, o);
+                objects.push(o);
+            }
+            // the header's region runs from the position to the next page
+            // boundary that leaves the header 64 bytes
+            let region = (pos + 64).next_multiple_of(page) - pos;
+            expect_padding += region as u64 - 64;
+            let freed_before = segments(&a)[seg as usize].freed;
+            ses.sync(SyncType::None, &[]).unwrap();
+            let h = through_reader(&a);
+            assert_eq!(h.syncs, i + 1);
+            assert_eq!(h.sync_padding_bytes, expect_padding);
+            // The header's whole region (its own 64 bytes and the padding) is
+            // counted as freed in the segment, as a released object's bytes
+            // are: nothing copies it when the segment is compacted.
+            assert_eq!(segments(&a)[seg as usize].freed, freed_before + region);
+            expect_freed += region as u64;
+            if i == 0 {
+                println!(
+                    "[settings] a 100-byte write then a sync: the object took {} bytes, the \
+                     sync header's region {region}, padding {} (OS page {page})",
+                    ses.resolve(objects[0]).unwrap().bytes().len(),
+                    region - 64
+                );
+            }
+        }
+        // a sync with nothing new writes no header and counts nothing
+        ses.sync(SyncType::None, &[]).unwrap();
+        ses.sync(SyncType::None, &[]).unwrap();
+        let h = through_reader(&a);
+        assert_eq!((h.syncs, h.sync_padding_bytes), (N, expect_padding));
+        assert_eq!(segments(&a)[seg as usize].freed as u64, expect_freed);
+        println!(
+            "[settings] {N} syncs after small writes: {} bytes of objects, freed count {} \
+             (sync header regions), padding {expect_padding}",
+            objects.len() * 128,
+            segments(&a)[seg as usize].freed
+        );
+        for o in objects {
+            ses.release(o).unwrap();
+        }
+        ses.finish().unwrap();
+        close(a);
+    }
+    {
+        // zeroed at open
+        let a = open(&dir, config(255, 255), OpenMode::OpenExisting);
+        let h = through_reader(&a);
+        assert_eq!((h.syncs, h.sync_padding_bytes, h.compactor_bytes_copied), (0, 0, 0));
+        close(a);
+    }
+}
+
+#[test]
+fn the_compactors_copied_bytes_are_what_it_moved_and_zero_after_a_reopen() {
+    let dir = Scratch::new("copied");
+    {
+        let a = open(&dir, config(1, 1), OpenMode::CreateNew);
+        let mut ses = AllocatorSession::new(&a).unwrap();
+        let mut f = fill(&a, &mut ses, 3);
+        // half of every whole segment dies
+        let mut kept = 0u64;
+        for (seg, objects) in f.by_segment.iter_mut() {
+            if *seg == f.active {
+                continue;
+            }
+            for o in objects.split_off(objects.len() / 2) {
+                ses.release(o).unwrap();
+            }
+            kept += objects.len() as u64 * OBJECT_BYTES as u64;
+        }
+        ses.sync(SyncType::None, &[]).unwrap();
+        // on the calling thread, every segment with a megabyte freed
+        let stats = a.compact_now(MIB as u32).unwrap();
+        assert_eq!(stats.bytes_moved, kept);
+        assert_eq!(through_reader(&a).compactor_bytes_copied, kept);
+        ses.finish().unwrap();
+        close(a);
+    }
+    {
+        let a = open(&dir, config(255, 255), OpenMode::OpenExisting);
+        assert_eq!(through_reader(&a).compactor_bytes_copied, 0);
+        close(a);
+    }
+}

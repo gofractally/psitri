@@ -18,6 +18,10 @@ pub const MAX_DATABASE_SIZE: u64 = 32 * TB;
 pub const SEGMENT_SIZE: u64 = 32 * MB;
 /// `sal::max_segment_count`.
 pub const MAX_SEGMENT_COUNT: u64 = MAX_DATABASE_SIZE / SEGMENT_SIZE;
+/// `sal::max_compact_threshold_mb`: the largest compaction threshold, a whole
+/// segment in MiB (32). At it only a segment that is wholly freed qualifies
+/// ([`crate::compactor::qualifies`]).
+pub const MAX_COMPACT_THRESHOLD_MB: u32 = (SEGMENT_SIZE / MB) as u32;
 /// `sal::max_threads`.
 pub const MAX_THREADS: u32 = 64;
 /// `sal::max_object_size`: the largest allocation, a segment less its 64-byte

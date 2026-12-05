@@ -50,7 +50,7 @@
 use crate::alloc_header::{self, AllocHeader, HeaderType};
 use crate::allocator::Allocator;
 use crate::allocator_session::{AllocatorSession, FRESH_ALLOCATION_CAPACITY};
-use crate::config::{SyncType, CACHELINE_SIZE, MB, SEGMENT_SIZE};
+use crate::config::{SyncType, CACHELINE_SIZE, MAX_COMPACT_THRESHOLD_MB, MB, SEGMENT_SIZE};
 use crate::error::{Error, Result};
 use crate::location::Location;
 use crate::mapped_memory::allocator_state as state;
@@ -157,22 +157,96 @@ fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
     let _ = ses.finish();
 }
 
-/// The freed space from which the compactor thread takes a segment (also what
-/// the health figures count as compactable).
+/// C++ `sal::compact_thresholds`: the freed space from which a segment is worth
+/// compacting, in bytes, by kind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CompactThresholds {
+    pub unpinned_bytes: u64,
+    pub pinned_bytes: u64,
+}
+
+/// C++ `sal::wholly_freed_bytes`: the freed-space count of a segment in which
+/// nothing is live: everything but its footer. (The count never reaches
+/// `SEGMENT_SIZE`: the footer is never freed.)
+pub const WHOLLY_FREED_BYTES: u64 = SEGMENT_SIZE - SEGMENT_FOOTER_SIZE;
+
+/// C++ `sal::compact_threshold_bytes`: a configured threshold (MiB,
+/// 0..=[`MAX_COMPACT_THRESHOLD_MB`]) in bytes of freed space. The largest value
+/// means "only a segment that is wholly freed": it is the freed count of such
+/// a segment, not the segment size, which no count reaches. (A value above the
+/// range, which only a configuration given at open can hold, stays what it
+/// always was: more than any segment frees, so nothing qualifies.)
+pub const fn compact_threshold_bytes(mb: u32) -> u64 {
+    if mb == MAX_COMPACT_THRESHOLD_MB {
+        WHOLLY_FREED_BYTES
+    } else {
+        mb as u64 * MB
+    }
+}
+
+/// C++ `sal::qualifies`: does segment `seg` qualify for compaction now?
+/// (gofractally/psitri#52)
+///
+/// THE one decision: the compactor's pass ([`compact_pass`]) and the health
+/// figures' count of compactable segments (`HealthShared::sample`) both call
+/// it, so the two cannot disagree, and a change of policy is a change of this
+/// function's body. The C++ has the same function with the same cases.
+///
+/// * `seg`: the segment (not looked at today: for a policy that keeps state
+///   per segment)
+/// * `freed`: its freed-space count, bytes
+/// * `flags`: its state word (`segment_meta::segment_flags`)
+/// * `now_ms`: the store's clock, milliseconds (the base of a segment's
+///   virtual age); not looked at today
+/// * `thresholds`: the thresholds in force
+///   ([`Allocator::compact_thresholds_now`])
+///
+/// Today: the state word gives the segment to the compactor (read-only and in
+/// no other state; `pinned` is beside the state) and its freed space is at or
+/// over the threshold of its kind.
+#[inline]
+pub const fn qualifies(
+    seg: u32,
+    freed: u32,
+    flags: u32,
+    now_ms: u64,
+    thresholds: &CompactThresholds,
+) -> bool {
+    use state::segment_meta as m;
+    let _ = (seg, now_ms);
+    flags & !m::PINNED == m::READ_ONLY
+        && freed as u64
+            >= if flags & m::PINNED != 0 {
+                thresholds.pinned_bytes
+            } else {
+                thresholds.unpinned_bytes
+            }
+}
+
+/// The thresholds this port's compactor goes by, from the configured ones
+/// (`unpinned_mb`, `pinned_mb`) and whether a pinned cache is configured.
 ///
 /// The C++ applies the pinned threshold to segments it has `mlock`ed and the
 /// unpinned one to the rest, and pins nothing when the pinned cache is
 /// configured to 0 MiB (what the psibase node does). Nothing is pinned here,
-/// so the configuration decides for all segments: the pinned threshold when
-/// a pinned cache is configured (the C++ writers then allocate into pinned
-/// segments), the unpinned one when it is not.
-pub(crate) fn compact_threshold_bytes(cfg: &crate::config::RuntimeConfig) -> u64 {
-    (if cfg.max_pinned_cache_size_mb != 0 {
-        cfg.compact_pinned_unused_threshold_mb
+/// so the configuration decides for all segments, whatever their flag says:
+/// the pinned threshold when a pinned cache is configured (the C++ writers
+/// then allocate into pinned segments), the unpinned one when it is not. Both
+/// members of the result are that one value.
+pub const fn effective_thresholds(
+    unpinned_mb: u32,
+    pinned_mb: u32,
+    pinned_cache_configured: bool,
+) -> CompactThresholds {
+    let bytes = compact_threshold_bytes(if pinned_cache_configured {
+        pinned_mb
     } else {
-        cfg.compact_unpinned_unused_threshold_mb
-    }) as u64
-        * MB
+        unpinned_mb
+    });
+    CompactThresholds {
+        unpinned_bytes: bytes,
+        pinned_bytes: bytes,
+    }
 }
 
 /// One pass: `compact_pinned_segment` (see the module documentation for why its
@@ -184,19 +258,22 @@ fn compact_pass(
     stats: &mut CompactStats,
 ) -> Result<bool> {
     const N: usize = 16;
-    let threshold = compact_threshold_bytes(&alloc.config_rw());
+    // The thresholds as they are now: loaded from the mapped configuration at
+    // each pass, never kept between passes (`Allocator::set_compact_thresholds`).
+    let thresholds = alloc.compact_thresholds_now();
+    let now_ms = crate::allocator::now_msec();
     let total = alloc.segment_count() as u32;
     // the N youngest (by virtual age) of the segments that qualify
     let mut qualifying: Vec<(u32, u64)> = Vec::with_capacity(N + 1);
     let mut potential_free_space = 0u64;
     for seg in 0..total {
-        if !alloc.may_compact(seg) {
+        // (acquire: the state word hands the segment over; see `may_compact`)
+        let flags = alloc.meta_flags(seg).load(core::sync::atomic::Ordering::Acquire);
+        let freed = alloc.segment_freed_space(seg);
+        if !qualifies(seg, freed, flags, now_ms, &thresholds) {
             continue;
         }
-        let freed = alloc.segment_freed_space(seg) as u64;
-        if freed < threshold {
-            continue;
-        }
+        let freed = freed as u64;
         // insert_sorted_pair: descending by age, at most N
         let vage = alloc.meta_vage(seg).load(Relaxed);
         if qualifying.len() < N || vage > qualifying[qualifying.len() - 1].1 {
@@ -461,6 +538,7 @@ fn copy_node(
         ses.record_freed_space(offset, size);
         stats.objects_moved += 1;
         stats.bytes_moved += compact_size as u64;
+        alloc.add_compactor_bytes_copied(compact_size as u64);
     } else if !ses.unalloc(dst_offset, compact_size) {
         // released, or moved by its owner, meanwhile: the copy is dead space
         ses.record_freed_space(dst_offset, compact_size);

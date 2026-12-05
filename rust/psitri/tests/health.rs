@@ -264,3 +264,66 @@ fn how_the_previous_owner_left_the_store() {
         db.close().unwrap();
     }
 }
+
+/// gofractally/psitri#52: the settings and figures a node reads and sets
+/// through the database. (What they do to the compactor is tested in
+/// `rust/sal/tests/compaction_settings.rs`.)
+#[test]
+fn compaction_thresholds_set_through_the_database_and_the_figures_beside_them() {
+    let scratch = Scratch::new("health-settings");
+    let dir = scratch.path().join("db");
+    {
+        let db = open(&dir);
+        let reader = db.health_reader().unwrap();
+        // the defaults, and the figures a node reports instead of mirroring constants
+        assert_eq!(db.compact_thresholds().unwrap(), (16, 4));
+        let h = reader.sample().unwrap();
+        assert_eq!(h.segment_bytes, sal::SEGMENT_SIZE);
+        assert_eq!(h.compact_unpinned_threshold_bytes, 16 << 20);
+        assert_eq!(h.compact_pinned_threshold_bytes, 4 << 20);
+        assert!(h.address_space_asked_bytes >= h.store_bytes);
+        assert_eq!(h.address_space_granted_bytes, h.address_space_asked_bytes); // nothing refused
+        assert_eq!(h.address_space_asked_bytes, db.usage().unwrap().address_space_bytes);
+        assert_eq!((h.compactor_bytes_copied, h.syncs, h.sync_padding_bytes), (0, 0, 0));
+        assert_eq!(h.segments_queued, 0); // this port prepares nothing ahead
+
+        // set from another thread while the compactor runs
+        std::thread::scope(|s| {
+            s.spawn(|| db.set_compact_thresholds(8, 2).unwrap());
+        });
+        assert_eq!(db.compact_thresholds().unwrap(), (8, 2));
+        let h = reader.sample().unwrap();
+        assert_eq!(h.compact_unpinned_threshold_bytes, 8 << 20);
+        assert_eq!(h.compact_pinned_threshold_bytes, 2 << 20);
+        assert_eq!(db.health().unwrap().compact_unpinned_threshold_bytes, 8 << 20);
+        assert!(db.set_compact_thresholds(33, 2).is_err());
+        assert_eq!(db.compact_thresholds().unwrap(), (8, 2));
+        db.set_compact_thresholds(32, 0).unwrap();
+        let h = reader.sample().unwrap();
+        assert_eq!(h.compact_unpinned_threshold_bytes, sal::SEGMENT_SIZE - 64);
+        assert_eq!(h.compact_pinned_threshold_bytes, 0);
+
+        // every commit that has something new syncs once
+        let ws = db.start_write_session().unwrap();
+        for i in 0..5 {
+            let mut tx = ws.start_transaction(0).unwrap();
+            tx.upsert(&key(i), b"v").unwrap();
+            tx.commit().unwrap();
+        }
+        let h = reader.sample().unwrap();
+        assert!(h.syncs >= 5, "{h:?}");
+        assert!(h.sync_padding_bytes > 0);
+        let page = sal::mapped_memory::segment::os_page_size() as u64;
+        assert!(h.sync_padding_bytes <= h.syncs * (page - 64));
+        drop(ws);
+        db.close().unwrap();
+    }
+    {
+        // a reopen: the thresholds are its configuration's, the totals start again
+        let db = open(&dir);
+        assert_eq!(db.compact_thresholds().unwrap(), (16, 4));
+        let h = db.health().unwrap();
+        assert_eq!((h.compactor_bytes_copied, h.syncs, h.sync_padding_bytes), (0, 0, 0));
+        db.close().unwrap();
+    }
+}

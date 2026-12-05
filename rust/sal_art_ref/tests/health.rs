@@ -36,13 +36,14 @@ fn key(i: u32) -> [u8; 12] {
 /// threshold (the pinned one when a pinned cache is configured, else the
 /// unpinned one; see `sal::compactor`).
 fn compactable(cfg: &sal::RuntimeConfig, map: &[SegmentHealth]) -> usize {
-    let mb = if cfg.max_pinned_cache_size_mb != 0 {
-        cfg.compact_pinned_unused_threshold_mb
-    } else {
-        cfg.compact_unpinned_unused_threshold_mb
-    } as u32;
+    let thresholds = sal::effective_thresholds(
+        cfg.compact_unpinned_unused_threshold_mb as u32,
+        cfg.compact_pinned_unused_threshold_mb as u32,
+        cfg.max_pinned_cache_size_mb != 0,
+    );
     map.iter()
-        .filter(|s| s.flags & !2 == 1 && s.freed >= mb << 20)
+        .enumerate()
+        .filter(|(seg, s)| sal::qualifies(*seg as u32, s.freed, s.flags, 0, &thresholds))
         .count()
 }
 fn states(h: &StoreHealth) -> u32 {
@@ -310,7 +311,7 @@ fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
             .unwrap_or_else(|| panic!("{what}: the C++ printed no {name}"))
             .1
     };
-    let exact: [(&str, u64); 12] = [
+    let exact: [(&str, u64); 20] = [
         ("store_bytes", rust.store_bytes),
         ("segment_count", rust.segment_count as u64),
         ("segments_free", rust.segments_free as u64),
@@ -323,6 +324,23 @@ fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
         ("recycled_queue_depth", rust.recycled_queue_depth as u64),
         ("control_block_zones", rust.control_block_zones as u64),
         ("cannot_grow", rust.cannot_grow as u64),
+        // gofractally/psitri#52. The segment size and the thresholds (both
+        // opened it with the default configuration); the address space each
+        // asked for and was granted for this store on this machine (the same
+        // rule, the same filesystem); and the totals that are zeroed at open,
+        // which neither has added to. The words themselves are read at the
+        // same offsets by both: the header's at 144, 152 and 160 and the
+        // session rows' at 200 and 208 are asserted at compile time on each
+        // side (allocator_state.hpp, session_op_stats.hpp; allocator_state.rs,
+        // health.rs).
+        ("segment_bytes", rust.segment_bytes),
+        ("compact_unpinned_threshold_bytes", rust.compact_unpinned_threshold_bytes),
+        ("compact_pinned_threshold_bytes", rust.compact_pinned_threshold_bytes),
+        ("address_space_asked_bytes", rust.address_space_asked_bytes),
+        ("address_space_granted_bytes", rust.address_space_granted_bytes),
+        ("compactor_bytes_copied", rust.compactor_bytes_copied),
+        ("syncs", rust.syncs),
+        ("sync_padding_bytes", rust.sync_padding_bytes),
     ];
     for (name, value) in exact {
         assert_eq!(value, cpp_of(name), "{what}: {name} (Rust, C++)\nRust: {rust:?}\nC++: {cpp:?}");
@@ -342,16 +360,17 @@ fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
     // segment's pinned flag, this port by whether a pinned cache is
     // configured): each count is that implementation's rule over its map.
     assert_eq!(rust.segments_compactable as usize, compactable(&cfg, &rust_map), "{what}");
+    // (the C++ rule is `sal::qualifies` with both configured thresholds)
+    let cpp_thresholds = sal::CompactThresholds {
+        unpinned_bytes: sal::compact_threshold_bytes(cfg.compact_unpinned_unused_threshold_mb as u32),
+        pinned_bytes: sal::compact_threshold_bytes(cfg.compact_pinned_unused_threshold_mb as u32),
+    };
+    assert_eq!(cpp_of("compact_unpinned_threshold_bytes"), cpp_thresholds.unpinned_bytes, "{what}");
+    assert_eq!(cpp_of("compact_pinned_threshold_bytes"), cpp_thresholds.pinned_bytes, "{what}");
     let cpp_rule = cpp_map
         .iter()
-        .filter(|s| {
-            let mb = if s.flags & 2 != 0 {
-                cfg.compact_pinned_unused_threshold_mb
-            } else {
-                cfg.compact_unpinned_unused_threshold_mb
-            } as u32;
-            s.flags & !2 == 1 && s.freed >= mb << 20
-        })
+        .enumerate()
+        .filter(|(seg, s)| sal::qualifies(*seg as u32, s.freed, s.flags, 0, &cpp_thresholds))
         .count();
     assert_eq!(cpp_of("segments_compactable") as usize, cpp_rule, "{what}");
     assert!(rust.segment_count > 0, "{what}");

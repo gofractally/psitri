@@ -977,6 +977,24 @@ impl Database {
     pub fn health_reader(&self) -> Result<HealthReader> {
         self.core.with_sa(|db| Ok(db.health_reader()))
     }
+    /// C++ `database::set_compact_thresholds`: changes the compaction thresholds
+    /// of the open store, in MiB of freed space: a segment is compacted from
+    /// `unpinned_mb` on (from `pinned_mb` on when a pinned cache is configured;
+    /// this port pins nothing and applies one of the two to every segment).
+    /// 0..=32 (the segment size; 32: only a segment that is wholly freed). Out
+    /// of range: [`Error::InvalidArgument`], nothing changed. Any thread, while
+    /// the compactor runs; in force from the compactor's next pass and in the
+    /// health figures at once. The values of the configuration given to
+    /// `open` are in force from the open (defaults 16 and 4).
+    pub fn set_compact_thresholds(&self, unpinned_mb: u32, pinned_mb: u32) -> Result<()> {
+        self.core
+            .with_sa(|db| db.set_compact_thresholds(unpinned_mb, pinned_mb))
+    }
+    /// C++ `database::compact_thresholds()`: the thresholds in force, MiB:
+    /// `(unpinned_mb, pinned_mb)`.
+    pub fn compact_thresholds(&self) -> Result<(u32, u32)> {
+        self.core.with_sa(|db| Ok(db.compact_thresholds()))
+    }
     /// C++ `underlying_allocator().get_runtime_config()`: the configuration as
     /// the store holds it.
     pub fn runtime_config(&self) -> Result<RuntimeConfig> {

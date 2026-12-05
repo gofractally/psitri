@@ -118,6 +118,48 @@ impl ControlBlock {
             }
         }
     }
+    /// `try_mark_read_cache_pending()`: what a sampled read does to the word.
+    /// The first sets `active`; a second, before the decay has cleared it,
+    /// sets `pending_cache` and returns true: the address is then to go onto
+    /// the session's read-cache queue. One attempt each, as in the C++: a word
+    /// another thread changed meanwhile is left for the next read.
+    pub fn try_mark_read_cache_pending(&self) -> bool {
+        let expected = self.data.load(Relaxed);
+        let cur = ControlBlockData(expected);
+        if cur.pending_cache() {
+            return false;
+        }
+        if cur.active() {
+            return self
+                .data
+                .compare_exchange_weak(expected, expected | (1u64 << 63), Relaxed, Relaxed)
+                .is_ok();
+        }
+        let _ = self
+            .data
+            .compare_exchange_weak(expected, expected | (1u64 << 62), Relaxed, Relaxed);
+        false
+    }
+    /// `try_end_pending_cache()`: clears `pending_cache` and leaves `active`.
+    /// False if it was not set (the object was freed, or the decay got there
+    /// first): the promoter then leaves the address alone.
+    pub fn try_end_pending_cache(&self) -> bool {
+        let mut expected = self.data.load(Relaxed);
+        loop {
+            if !ControlBlockData(expected).pending_cache() {
+                return false;
+            }
+            match self.data.compare_exchange_weak(
+                expected,
+                expected & !(1u64 << 63),
+                Relaxed,
+                Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(now) => expected = now,
+            }
+        }
+    }
     /// `cas_move(expected_loc, desired_loc)`: the compactor's redirect. Points the
     /// control block at `desired` if it still points at `expected` and the object
     /// is still referenced; other fields may change meanwhile (references taken
@@ -282,6 +324,45 @@ impl core::fmt::Debug for ControlBlockData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The read cache's two bits: the first sampled read sets `active`, the
+    /// second sets `pending_cache` and is the one that queues the address;
+    /// the promoter takes `pending_cache` off and leaves `active`; the decay
+    /// (and the last release) take both off; a custom control block's marker
+    /// is not touched by a read or by the decay.
+    #[test]
+    fn a_second_sampled_read_makes_an_object_pending() {
+        let word = |cb: &ControlBlock| ControlBlockData(cb.data.load(Relaxed));
+        let cb = ControlBlock {
+            data: AtomicU64::new(ControlBlockData::from_fields(2, 5, 1000, false, false).0),
+        };
+        assert!(!cb.try_end_pending_cache(), "nothing pending");
+        assert!(!cb.try_mark_read_cache_pending(), "the first read");
+        assert!(word(&cb).active() && !word(&cb).pending_cache());
+        assert!(cb.try_mark_read_cache_pending(), "the second read queues");
+        assert!(word(&cb).active() && word(&cb).pending_cache());
+        assert!(!cb.try_mark_read_cache_pending(), "once pending, not queued again");
+        // the promoter
+        assert!(cb.try_end_pending_cache());
+        assert!(word(&cb).active() && !word(&cb).pending_cache());
+        assert!(!cb.try_end_pending_cache());
+        // one more read and it is pending again
+        assert!(cb.try_mark_read_cache_pending());
+        // the decay
+        cb.clear_pending_cache();
+        assert!(!word(&cb).active() && !word(&cb).pending_cache());
+        // nothing else moved
+        assert_eq!((word(&cb).ref_count(), word(&cb).cacheline_offset()), (2, 1000));
+
+        // a custom control block: active clear, pending set
+        let custom = ControlBlock {
+            data: AtomicU64::new(ControlBlockData::from_fields(1, 0, 77, false, true).0),
+        };
+        assert!(word(&custom).is_custom());
+        assert!(!custom.try_mark_read_cache_pending());
+        custom.clear_pending_cache();
+        assert!(word(&custom).is_custom(), "the marker stays");
+    }
 
     /// References are taken and given back by several threads while another
     /// moves the object (the compactor's `cas_move`) and stamps its type: no

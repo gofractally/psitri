@@ -6,5 +6,7 @@
 //! `mapped_memory/allocator_state.hpp` is asserted here at compile time too.
 
 pub mod allocator_state;
+pub(crate) mod cache_difficulty;
+pub(crate) mod rcache_queue;
 pub(crate) mod read_lock_queue;
 pub mod segment;

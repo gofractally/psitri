@@ -240,9 +240,29 @@ pub mod provider {
 pub mod cache_difficulty {
     use super::OFFSET_CACHE_DIFFICULTY as BASE;
     pub const TOTAL_CACHE_SIZE: usize = BASE;
+    /// `_bytes_promoted_since_last_difficulty_update` (the compactor's alone).
+    pub const BYTES_SINCE_UPDATE: usize = BASE + 8;
     pub const LAST_UPDATE: usize = BASE + 16;
     pub const FREQUENCY_WINDOW_MS: usize = BASE + 24;
+    /// The fourteen totals, each an atomic `u64`, in the order the C++ declares
+    /// them (`cache_difficulty_state.hpp`).
+    pub const TOTAL_POLICY_SATISFIED_BYTES: usize = BASE + 32;
+    pub const TOTAL_PROMOTED_BYTES: usize = BASE + 40;
+    pub const TOTAL_HOT_TO_HOT_PROMOTIONS: usize = BASE + 48;
+    pub const TOTAL_HOT_TO_HOT_PROMOTED_BYTES: usize = BASE + 56;
+    pub const TOTAL_HOT_TO_HOT_DEMOTE_PRESSURE_PPM: usize = BASE + 64;
+    pub const TOTAL_HOT_TO_HOT_BYTE_DEMOTE_PRESSURE_PPM: usize = BASE + 72;
+    pub const TOTAL_YOUNG_HOT_SKIPS: usize = BASE + 80;
+    pub const TOTAL_YOUNG_HOT_SKIPPED_BYTES: usize = BASE + 88;
+    pub const TOTAL_YOUNG_HOT_SKIP_DEMOTE_PRESSURE_PPM: usize = BASE + 96;
+    pub const TOTAL_YOUNG_HOT_SKIP_BYTE_DEMOTE_PRESSURE_PPM: usize = BASE + 104;
+    pub const TOTAL_COLD_TO_HOT_PROMOTIONS: usize = BASE + 112;
+    pub const TOTAL_COLD_TO_HOT_PROMOTED_BYTES: usize = BASE + 120;
+    pub const TOTAL_PROMOTED_TO_COLD_PROMOTIONS: usize = BASE + 128;
+    pub const TOTAL_PROMOTED_TO_COLD_BYTES: usize = BASE + 136;
+    /// (`_last_difficulty_update` at +144: declared in the C++, never used.)
     pub const CACHE_DIFFICULTY: usize = BASE + 152;
+    pub const SIZE: usize = 160;
     /// `uint64_t(-1) - (uint64_t(-1) >> 10)`, the constructor's difficulty.
     pub const INITIAL_DIFFICULTY: u64 = 0xFFC0_0000_0000_0000;
 }

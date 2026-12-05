@@ -112,6 +112,46 @@ namespace sal
       /// Operations by kind (mapped_memory::session_operation), summed over the 64
       /// rows of session_ops.bin. Zeroed at open only: monotone while open.
       std::array<uint64_t, mapped_memory::session_operation_count> operations{};
+
+      // ── added for gofractally/psitri#52 (appended: the fields above keep their
+      //    places) ─────────────────────────────────────────────────────────────────
+      /// The size of a segment, bytes (sal::segment_size).
+      uint64_t segment_bytes = 0;
+      /// The compaction thresholds in force, in BYTES of freed space: what
+      /// segments_compactable was counted against and what the compactor's next pass
+      /// goes by (allocator::set_compact_thresholds changes them). A configured value
+      /// of N MiB is N * 2^20, except the largest (the segment size), which is
+      /// sal::wholly_freed_bytes: only a segment with nothing live in it.
+      uint64_t compact_unpinned_threshold_bytes = 0;
+      uint64_t compact_pinned_threshold_bytes   = 0;
+      /// The address space asked of the system for the segment file at this open,
+      /// bytes: not max_database_size itself but what the store asks for to be able to
+      /// reach it (and to have it raised while open): the filesystem's capacity when
+      /// no limit is configured, four times the limit and at least 64 GiB when one is,
+      /// at most 32 TiB.
+      uint64_t address_space_asked_bytes = 0;
+      /// What the system granted: the same, or a half, a quarter, ... of it when it
+      /// refused. The segment file cannot grow past it in this open. Less than
+      /// address_space_asked_bytes: the request was refused and the store is capped
+      /// below what was configured.
+      uint64_t address_space_granted_bytes = 0;
+      /// Bytes the compactor has copied since open (the copies of what was live in the
+      /// segments it compacted, and of what it promoted to the cache). Zeroed at open.
+      /// bytes_written counts these bytes too, once they are synced (the compactor
+      /// writes through a session of its own, one of the 64 slots summed there).
+      uint64_t compactor_bytes_copied = 0;
+      /// Syncs of a segment that wrote a sync header (segment::sync; one that finds
+      /// nothing new writes none and is not counted), summed over the 64 session rows
+      /// of session_ops.bin, the compactor's included. Zeroed at open.
+      uint64_t syncs = 0;
+      /// Over those syncs: the bytes the header's region took of its segment less the
+      /// 64 bytes of the header itself. A sync of a segment that is being written
+      /// ends at the next boundary of an OS page (round_up(position + 64, page size)),
+      /// so this is the rest of that page; a marker or terminal header of one grain
+      /// (128 bytes) adds 64; the sync that closes a finalized segment has its region
+      /// reach the segment's end and adds that tail. Measurement only: none of it is
+      /// in a segment's freed count because of this counter. Zeroed at open.
+      uint64_t sync_padding_bytes = 0;
    };
 
    /// One segment of the segment map: its meta as it lies in the header (16 bytes).

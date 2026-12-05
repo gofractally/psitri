@@ -1846,6 +1846,15 @@ TEST_CASE("large engine: death at every crash point", "[large-crash][points]")
        {"clone:saturated_shares_returned", "255 live versions: the [versions] case dies here"},
        {"clone:saturated_reborn", "255 live versions: the [versions] case dies here"},
        {"provider:growth_refused", "the store at its limit: the [full] case dies here"},
+       // gofractally/psitri#52: the queue of prepared segments that are not to be pinned
+       // is filled only for a session that takes from it, and none does
+       // (allocator_session::set_alloc_to_pinned is private and unused).
+       {"provider:spare_taken", "needs a session that does not allocate to pinned segments"},
+       {"provider:spare_prepared", "needs a session that does not allocate to pinned segments"},
+       {"provider:spare_marked_queued",
+        "needs a session that does not allocate to pinned segments"},
+       {"provider:spare_pushed", "needs a session that does not allocate to pinned segments"},
+       {"provider:spare_take_free", "needs a session that does not allocate to pinned segments"},
        {"segment:refused", "a writer refused at the limit: the [full] case dies here"},
        {"segment:none_left", "needs an allocation no operation announced, on a store that "
                              "cannot grow: every write announces what it needs"},

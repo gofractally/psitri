@@ -221,6 +221,17 @@ namespace sal
          return ::fstat(_fd, &st) == 0 ? uint64_t(st.st_blocks) * 512 : 0;
       }
       uint64_t max_blocks() const noexcept { return _max_blocks; }
+      /// The address space the constructor was asked to reserve (max_blocks as given
+      /// times the block size) and what the system granted: the same, or a half, a
+      /// quarter, ... of it (the constructor halves a refused request until one is
+      /// granted, and max_blocks() is then what fits in it).
+      uint64_t address_space_asked() const noexcept { return _reservation_asked; }
+      uint64_t address_space_granted() const noexcept { return _reservation_size; }
+      /// [testing] On the calling thread, every block_allocator constructed from now on
+      /// (a store's segment file and its other block files alike) treats a request for more than `bytes` of address space as refused by the
+      /// system (0: no such limit), so that its fallback to half is taken on a machine
+      /// that would grant everything.
+      static void testing_refuse_address_space_above(uint64_t bytes) noexcept;
 
       /// [testing] The next `count` block reservations (growth or back_blocks) fail
       /// with `error`, as if the filesystem had refused them.
@@ -365,6 +376,7 @@ namespace sal
       // Address space reservation
       void*    _reserved_base;     // Base address of the reserved virtual memory region
       uint64_t _reservation_size;  // Size of the reserved region
+      uint64_t _reservation_asked = 0;  // What the constructor first asked for
       void*    _mapped_base;       // Base address of the mapped file region
 
       // Cached RLIMIT_MEMLOCK value (bytes). Set once in constructor.

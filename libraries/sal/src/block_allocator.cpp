@@ -103,6 +103,13 @@ namespace sal
       return block_size;  // At least one block
    }
 
+   // [testing] see block_allocator::testing_refuse_address_space_above
+   static thread_local uint64_t testing_refuse_above = 0;
+   void block_allocator::testing_refuse_address_space_above(uint64_t bytes) noexcept
+   {
+      testing_refuse_above = bytes;
+   }
+
    block_allocator::block_allocator(std::filesystem::path file,
                                     uint64_t              block_size,
                                     uint32_t              max_blocks,
@@ -142,18 +149,28 @@ namespace sal
 
       // Reserve the maximum virtual address space early to ensure contiguity
       uint64_t max_potential_size = static_cast<uint64_t>(max_blocks) * block_size;
+      _reservation_asked          = max_potential_size;
+      const uint64_t refuse_above = testing_refuse_above;
 
       while (max_potential_size > 0)
       {
          // Try to reserve the entire potential address space without mapping files
-         _reserved_base =
-             ::mmap(nullptr,                      // Let the system choose the address
-                    max_potential_size,           // Reserve enough space for all potential blocks
-                    PROT_NONE,                    // No access permissions initially
-                    MAP_PRIVATE | MAP_ANONYMOUS,  // Private anonymous mapping (not backed by file)
-                    -1,                           // No file descriptor for anonymous mapping
-                    0                             // No offset
-             );
+         if (refuse_above && max_potential_size > refuse_above)
+         {
+            // [testing] as if the system had refused: block_allocator::
+            // testing_refuse_address_space_above
+            _reserved_base = MAP_FAILED;
+            errno          = ENOMEM;
+         }
+         else
+            _reserved_base = ::mmap(
+                nullptr,                      // Let the system choose the address
+                max_potential_size,           // Reserve enough space for all potential blocks
+                PROT_NONE,                    // No access permissions initially
+                MAP_PRIVATE | MAP_ANONYMOUS,  // Private anonymous mapping (not backed by file)
+                -1,                           // No file descriptor for anonymous mapping
+                0                             // No offset
+            );
 
          if (_reserved_base != MAP_FAILED)
          {

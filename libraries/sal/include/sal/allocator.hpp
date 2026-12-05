@@ -14,6 +14,7 @@
 #include <sal/implicit_ref_pool.hpp>
 #include <sal/debug/free_range_tracker.hpp>
 #include <sal/mapped_memory/allocator_state.hpp>
+#include <sal/compaction_policy.hpp>
 #include <sal/health.hpp>
 #include <sal/mapped_memory/session_op_stats.hpp>
 #include <sal/seg_alloc_dump.hpp>
@@ -908,6 +909,9 @@ namespace sal
       void                          provider_process_recycled_segments();
       void                          provider_populate_pinned_segments();
       void                          provider_populate_unpinned_segments();
+      bool                          provider_populate_one(bool pinned_queue);
+      void                          provider_return_surplus_segments();
+      void                          provider_keep_spare_segments();
       std::optional<segment_number> find_first_free_and_pinned_segment();
       std::optional<segment_number> provider_take_segment(bool for_pinned);
       std::optional<segment_number> provider_obtain_storage(bool for_demand);
@@ -996,6 +1000,88 @@ namespace sal
          return _block_alloc.max_blocks() * segment_size;
       }
 
+      /// The compaction thresholds, in MiB of freed space
+      /// (runtime_config::compact_unpinned_unused_threshold_mb and
+      /// compact_pinned_unused_threshold_mb).
+      struct compact_thresholds_mb
+      {
+         uint32_t unpinned_mb = 0;
+         uint32_t pinned_mb   = 0;
+      };
+      /**
+       * Change the compaction thresholds of an open store (gofractally/psitri#52).
+       * Each is 0..sal::max_compact_threshold_mb (the segment size in MiB: 32); 0:
+       * every segment the compactor may take qualifies; the largest value: only a
+       * segment that is wholly freed. A value out of range throws
+       * std::invalid_argument and nothing is changed.
+       *
+       * Any thread, at any time after open, while the compactor runs: the values are
+       * written to the mapped configuration, one byte each, and the compactor loads
+       * them at the start of each pass over the segments (it keeps no copy between
+       * passes), as health() does at each call. The two bytes are independent: a pass
+       * may see the new value of one and the old of the other.
+       */
+      void set_compact_thresholds(uint32_t unpinned_mb, uint32_t pinned_mb);
+      /// The thresholds in force, as configured (MiB).
+      compact_thresholds_mb get_compact_thresholds() const noexcept;
+      /// The same in bytes of freed space, as sal::qualifies takes them
+      /// (sal::compact_threshold_bytes of each).
+      compact_thresholds compact_thresholds_now() const noexcept
+      {
+         const auto mb = get_compact_thresholds();
+         return {compact_threshold_bytes(mb.unpinned_mb), compact_threshold_bytes(mb.pinned_mb)};
+      }
+
+      /**
+       * ACTIVE WRITE SESSIONS (gofractally/psitri#52): sessions that hold a segment
+       * open for writing now. A session becomes one when it takes a segment from the
+       * provider (its first allocation, or the first after it gave its segment up) and
+       * stops being one when it gives the segment up without taking another
+       * (allocator_session::next_allocation_segment, or its destruction). A session
+       * that rolls over from a full segment to the next stays one; a commit or sync
+       * does not give the segment up, so a session that has written once is active
+       * until it is destroyed. A session that only reads never takes a segment and is
+       * never one.
+       *
+       * The store's own background sessions (the compactor's, the release thread's) are
+       * NOT counted, though the compactor holds a segment it copies into: a prepared
+       * segment is kept so that a writer does not wait for one, the compactor loses
+       * nothing by waiting a pass of the provider (a millisecond) for its next, and
+       * counting it would keep one more empty segment (32 MiB) in every store for
+       * good. It takes from the same queue: a writer that fills its segment in the
+       * moment after the compactor took the prepared one waits that pass.
+       *
+       * The count is two atomics of this object (by the queue the session takes from),
+       * changed when a segment is taken or given up (once per 32 MiB written), read by
+       * the provider thread at each pass. Nothing is added to an allocation.
+       */
+      uint32_t active_write_sessions() const noexcept
+      {
+         return uint32_t(std::max(0, _segment_holders[0].load(std::memory_order_relaxed)) +
+                         std::max(0, _segment_holders[1].load(std::memory_order_relaxed)));
+      }
+      /**
+       * How many prepared segments the provider keeps in the pinned queue (the one
+       * sessions take from by default) or the other: one per active write session that
+       * takes from that queue, or one per session waiting for that queue when those
+       * are more; at least one between the two queues (in the pinned queue) when both
+       * would be none. At most 64 (the session numbers, and the queue's capacity).
+       * A surplus (sessions closed) is given back to the free segments, one a pass.
+       */
+      uint32_t prepared_segment_target(bool pinned_queue) const noexcept;
+      /**
+       * How many segments the provider keeps existing with their storage, in nobody's
+       * hands and promised to no session (storage_usage::available_segments), prepared
+       * or free: reserve_segments + 1 (five), or the prepared
+       * segments of the write sessions when those are more. The prepared segments are
+       * part of it; the rest are free segments that keep their storage. They are what
+       * removes and the compactor draw on when the store can no longer grow (a disk
+       * that something else has filled gives nothing): the reserve has to exist
+       * before it is needed. (Until #52 the two queues were kept at eight between
+       * them, which held the reserve without saying so.)
+       */
+      uint32_t spare_segment_level() const noexcept;
+
      private:
       // Segments that exist with their storage and are nobody's (free with blocks, being
       // prepared, or ready), less those promised to sessions. Negative while the
@@ -1017,6 +1103,11 @@ namespace sal
       std::atomic<uint32_t> _provider_events{0};
       std::atomic<uint64_t> _provider_passes{0};
       std::atomic<uint32_t> _space_waiters{0};
+      // See active_write_sessions() and prepared_segment_target(). [0]: the unpinned
+      // queue, [1]: the pinned queue. Holders: sessions with a segment open for writing
+      // (background sessions excluded). Waiters: sessions inside acquire_segment's wait.
+      std::atomic<int32_t> _segment_holders[2] = {};
+      std::atomic<int32_t> _queue_waiters[2]   = {};
       // Ordinary growth was refused when last tried (cleared when it succeeds or the
       // limits allow it again). While set, ordinary writes leave the reserve alone.
       std::atomic<bool>     _grow_refused{false};
@@ -1100,6 +1191,13 @@ namespace sal
          _mapped_state->_segment_data.add_freed_space(get_segment_for_object(obj), obj);
       }  
       */
+
+      // One writer (the compactor thread): a load and a store, no locked add.
+      inline void add_compactor_bytes_copied(uint64_t bytes) noexcept
+      {
+         auto& total = _mapped_state->compactor_bytes_copied;
+         total.store(total.load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
+      }
 
       inline void record_session_write(allocator_session_number session_num,
                                        uint64_t                 bytes) noexcept

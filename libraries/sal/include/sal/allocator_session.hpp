@@ -400,6 +400,19 @@ namespace sal
          _op_slot->add_by_owner(op, count);
       }
 
+     private:
+      /// A segment::sync of this session has returned. It writes a sync header exactly
+      /// when it moves the allocation position (nothing else in it does), and the
+      /// header's region is what it moved it by: counted in the session's own row
+      /// (store_health::syncs, sync_padding_bytes). Measurement only.
+      void count_sync(uint32_t pos_before, uint32_t pos_after) noexcept
+      {
+         if (pos_after != pos_before)
+            _op_slot->add_sync_by_owner(pos_after - pos_before);
+      }
+
+     public:
+
 
      private:
       friend class transaction;
@@ -587,6 +600,18 @@ namespace sal
       void prepare_alloc(uint32_t size, msec_timestamp vage);
       void reserve_data_space(uint32_t size);
       void replace_active_segment();
+
+     public:
+      /// The store's own background sessions (compactor, release thread) are not
+      /// active write sessions: see allocator::active_write_sessions. Called before the
+      /// session takes a segment.
+      void exclude_from_write_sessions() noexcept
+      {
+         count_as_segment_holder(-1);
+         _counts_as_writer = false;
+      }
+
+     private:
       void claim_write_space(uint64_t bytes);
       uint32_t segments_for(uint64_t bytes) const noexcept
       {
@@ -597,6 +622,13 @@ namespace sal
       uint32_t _meta_grant           = 0;  // the size of the grant _meta_writes is left of
       uint32_t _reserve_ok         = 0;       // live reserve_use guards
       bool     _background         = false;   // the compactor's session
+      // allocator::active_write_sessions: whether this session is counted there while
+      // it holds a segment (false for the store's own background sessions), and the
+      // queue it is counted under now (1 pinned, 0 unpinned, -1 not counted).
+      bool     _counts_as_writer   = true;
+      int8_t   _counted_queue      = -1;
+      void     count_as_segment_holder(int queue) noexcept;
+      void     retire_active_segment();
 
 
       friend class allocator_session_ptr;

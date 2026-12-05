@@ -106,12 +106,14 @@ namespace sal
          /// A segment the provider has just obtained storage for (a new one at the end
          /// of the file, or a free one whose blocks had been given back) comes to the
          /// free map without having held anything in this life: it is not read-only, it
-         /// is in no queue and no session has it. Its state word is 0 (never used) or
-         /// `free` (it was free before).
+         /// is in no queue and no session has it. Its state word is 0 (never used),
+         /// `free` (it was free before), or `queued`: the word of a block the file has
+         /// just grown by can be the one a prepared segment at that place left when an
+         /// earlier owner closed (truncate_free_tail_stopped returns the queues to the
+         /// free map and cuts the free tail off the file without rewriting the words).
          void added_to_free_list_unused()
          {
-            assert(not(flags.load(std::memory_order_relaxed) &
-                       (active | queued | read_only | pending)));
+            assert(not(flags.load(std::memory_order_relaxed) & (active | read_only | pending)));
             enter(free);
          }
          /// transition to active from queued
@@ -202,10 +204,15 @@ namespace sal
          }
          // compactor may only consider segments that are read only and not in one of the other states
          // (acquire: pairs with the release in enter(), see there)
-         bool may_compact() const
+         bool may_compact() const { return may_compact(get_flags_acquire()); }
+         /// The same on a state word already loaded (sal::qualifies).
+         static constexpr bool may_compact(uint32_t state_word) noexcept
          {
-            return (flags.load(std::memory_order_acquire) & ~pinned) == read_only;
+            return (state_word & ~uint32_t(pinned)) == read_only;
          }
+         /// The state word, with the acquire load that takes the segment over from the
+         /// thread that published the state (see enter()).
+         uint32_t get_flags_acquire() const { return flags.load(std::memory_order_acquire); }
          bool     is_read_only() const { return flags.load(std::memory_order_relaxed) & read_only; }
          bool     is_pinned() const { return flags.load(std::memory_order_relaxed) & pinned; }
          uint32_t get_freed_space() const { return _freed_space_LOCKED.load(std::memory_order_relaxed); }
@@ -296,6 +303,10 @@ namespace sal
          bool is_pinned(segment_number segment) const { return meta[*segment].is_pinned(); }
          void set_pinned(segment_number segment, bool pinned) { meta[*segment].set_pinned(pinned); }
          uint32_t get_flags(segment_number segment) const { return meta[*segment].get_flags(); }
+         uint32_t get_flags_acquire(segment_number segment) const
+         {
+            return meta[*segment].get_flags_acquire();
+         }
 
         private:
          segment_meta meta[max_segment_count];

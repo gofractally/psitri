@@ -351,6 +351,11 @@ namespace sal
        * - Too low: excessive compaction of pinned data, consuming memory
        *   bandwidth. If sync_mode > none, also causes SSD wear.
        *
+       * 0 to sal::max_compact_threshold_mb (the segment size in MiB, 32); at the
+       * largest value only a segment that is wholly freed is taken. Read by the
+       * compactor at each pass: allocator::set_compact_thresholds changes it on an
+       * open store.
+       *
        * Default: 4 MB (~12.5% of a 32 MB segment).
        */
       uint8_t compact_pinned_unused_threshold_mb = 4;
@@ -364,6 +369,8 @@ namespace sal
        *
        * When an unpinned segment has at least this much free space, it
        * becomes eligible for compaction.
+       *
+       * Range and run-time change as for the pinned threshold.
        *
        * Default: 16 MB (50% of a 32 MB segment — only compact when you can
        * combine 2 segments into 1).
@@ -456,6 +463,11 @@ namespace sal
    /// 128 TB limit on database size with 47 bits, this saves us
    /// 8MB of memory relative to 48 bits in cases with less than 128 TB
    static constexpr const uint64_t max_segment_count = max_database_size / segment_size;
+
+   /// The largest value of runtime_config::compact_pinned_unused_threshold_mb and
+   /// compact_unpinned_unused_threshold_mb: a whole segment, in MiB (32). At this value
+   /// only a segment that is wholly freed qualifies (sal/compaction_policy.hpp).
+   static constexpr const uint32_t max_compact_threshold_mb = uint32_t(segment_size / MB);
 
    /**
     * This impacts the number of reference count bits that are reserved in case

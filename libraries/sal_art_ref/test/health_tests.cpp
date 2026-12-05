@@ -399,3 +399,66 @@ TEST_CASE("health: how the previous owner left the store", "[health]")
       CHECK(db->health().prior_shutdown == sal::health_prior_shutdown::clean);
    }
 }
+
+// gofractally/psitri#52: the settings and figures a node reads and sets through the
+// database. (What they do to the compactor and the provider is tested in
+// libraries/sal/test/compaction_settings_tests.cpp.)
+TEST_CASE("health: compaction thresholds set through the database, and the figures beside them",
+          "[health][settings]")
+{
+   temp_dir dir("settings");
+   {
+      auto db = engine::database::open(dir.path);
+      // the defaults, and the figures a node reports instead of mirroring constants
+      CHECK(db->compact_thresholds().unpinned_mb == 16);
+      CHECK(db->compact_thresholds().pinned_mb == 4);
+      auto h = db->health();
+      CHECK(h.segment_bytes == sal::segment_size);
+      CHECK(h.compact_unpinned_threshold_bytes == 16u << 20);
+      CHECK(h.compact_pinned_threshold_bytes == 4u << 20);
+      CHECK(h.address_space_asked_bytes >= h.store_bytes);
+      CHECK(h.address_space_granted_bytes == h.address_space_asked_bytes);  // nothing refused
+      CHECK(h.address_space_asked_bytes == db->usage().address_space_bytes);
+      CHECK(h.compactor_bytes_copied == 0);
+      CHECK(h.syncs == 0);
+      CHECK(h.sync_padding_bytes == 0);
+      // one prepared segment while no session has written
+      CHECK(eventually([&] { return db->health().segments_queued == 1; }));
+
+      // set from another thread while the compactor runs
+      std::thread([&] { db->set_compact_thresholds(8, 2); }).join();
+      CHECK(db->compact_thresholds().unpinned_mb == 8);
+      CHECK(db->compact_thresholds().pinned_mb == 2);
+      h = db->health();
+      CHECK(h.compact_unpinned_threshold_bytes == 8u << 20);
+      CHECK(h.compact_pinned_threshold_bytes == 2u << 20);
+      CHECK_THROWS_AS(db->set_compact_thresholds(33, 2), std::invalid_argument);
+      CHECK(db->compact_thresholds().unpinned_mb == 8);
+      db->set_compact_thresholds(32, 0);
+      CHECK(db->health().compact_unpinned_threshold_bytes == sal::segment_size - 64);
+      CHECK(db->health().compact_pinned_threshold_bytes == 0);
+
+      // every commit that has something new syncs once
+      auto ws = db->start_write_session();
+      for (unsigned i = 0; i < 5; ++i)
+      {
+         auto tx = ws->start_transaction(0);
+         tx.upsert(key(i), "v");
+         tx.commit();
+      }
+      h = db->health();
+      CHECK(h.syncs >= 5);
+      CHECK(h.sync_padding_bytes > 0);
+      CHECK(h.sync_padding_bytes <=
+            h.syncs * (sal::system_config::os_page_size() - 64));
+   }
+   {
+      // a reopen: the thresholds are its configuration's, the totals start again
+      auto db = engine::database::open(dir.path);
+      CHECK(db->compact_thresholds().unpinned_mb == 16);
+      CHECK(db->compact_thresholds().pinned_mb == 4);
+      CHECK(db->health().syncs == 0);
+      CHECK(db->health().sync_padding_bytes == 0);
+      CHECK(db->health().compactor_bytes_copied == 0);
+   }
+}

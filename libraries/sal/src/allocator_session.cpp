@@ -69,7 +69,30 @@ namespace sal
       _session_num = allocator_session_number(-1);
    }
 
+   // The session gives its segment up and takes no other now: it is no longer an active
+   // write session (allocator::active_write_sessions) until its next allocation.
    void allocator_session::finalize_active_segment()
+   {
+      retire_active_segment();
+      count_as_segment_holder(-1);
+   }
+
+   // Counted under `queue` (1 pinned, 0 unpinned) as a session that holds a segment for
+   // writing, or (-1) not counted. Once per segment taken or given up, never per write.
+   void allocator_session::count_as_segment_holder(int queue) noexcept
+   {
+      if (!_counts_as_writer)
+         queue = -1;
+      if (queue == _counted_queue)
+         return;
+      if (_counted_queue >= 0)
+         _sega._segment_holders[_counted_queue].fetch_sub(1, std::memory_order_relaxed);
+      if (queue >= 0)
+         _sega._segment_holders[queue].fetch_add(1, std::memory_order_relaxed);
+      _counted_queue = int8_t(queue);
+   }
+
+   void allocator_session::retire_active_segment()
    {
       // sync() owns terminal-marker and trailing-space accounting when this
       // dirty segment is drained. Rollover callers (including chunk placement)
@@ -108,7 +131,8 @@ namespace sal
       auto  new_num = _alloc_seg_num;
       _alloc_seg_ptr = old_ptr;
       _alloc_seg_num = old_num;
-      finalize_active_segment();  // final bookkeeping of the old one
+      retire_active_segment();  // final bookkeeping of the old one (the session keeps
+                                // holding a segment: its count does not change)
       _alloc_seg_ptr = new_ptr;
       _alloc_seg_num = new_num;
    }
@@ -230,6 +254,7 @@ namespace sal
       _alloc_seg_num      = num;
       _alloc_seg_ptr      = ptr;
       _segment_of_reserve = of_reserve;
+      count_as_segment_holder(_alloc_to_pinned ? 1 : 0);
       SAL_CRASH_POINT("segment:handed_out");
 
       // Initialize segment header with session information
@@ -283,6 +308,7 @@ namespace sal
          auto pos_before = _alloc_seg_ptr->get_alloc_pos();
          _sega.record_session_write(_session_num,
                                     _alloc_seg_ptr->sync(st, cfg, user_data));
+         count_sync(pos_before, _alloc_seg_ptr->get_alloc_pos());
          // Count sync header padding as reclaimable space so the compactor
          // knows segments filled with many small commits are mostly free.
          auto sync_hdr_size = _alloc_seg_ptr->get_alloc_pos() - pos_before;
@@ -328,6 +354,7 @@ namespace sal
              seg->is_finalized() and not seg->is_read_only();
 
          const auto bytes_synced = seg->sync(st, cfg, user_data);
+         count_sync(pos_before, seg->get_alloc_pos());
          SAL_CRASH_POINT("sync:dirty_synced");
          _sega.record_session_write(_session_num, bytes_synced);
 

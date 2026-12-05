@@ -52,6 +52,32 @@ namespace sal
 
          // Thread state for the segment provider thread
          segment_thread_state segment_provider_thread_state;
+
+         // gofractally/psitri#52. These three words lie in what was padding between the
+         // provider's thread state and its (64-byte aligned) queues: 48 bytes that every
+         // header of layout_version 1 has and that were never written (zero from the
+         // file's creation). The size of the struct and the offset of everything else
+         // are unchanged, so the stamp is unchanged: a store written before these
+         // fields opens here (they are stored afresh at every open) and a store
+         // written here opens with a build that does not know them (it does not look).
+         //
+         /// The address space asked of the system for the segment file at this open
+         /// (block_allocator: allocator.cpp address_space_for), bytes.
+         std::atomic<uint64_t> address_space_asked{0};
+         /// What was granted: the request, or a half, a quarter, ... of it when the
+         /// system refused (block_allocator's constructor). The file cannot grow past
+         /// it in this open. Less than address_space_asked: the request was refused.
+         std::atomic<uint64_t> address_space_granted{0};
+         /// Bytes the compactor has copied since open (compacted segments and
+         /// promotions to the cache). One writer, the compactor thread: a load and a
+         /// store. Zeroed at open. On this line: the provider thread's heartbeat (one
+         /// store a millisecond) and, with lines of 128 bytes, the first slots of the
+         /// queue of prepared segments (touched when a segment is prepared or taken);
+         /// nothing a writer touches per write.
+         std::atomic<uint64_t> compactor_bytes_copied{0};
+         /// Padding still unused (zero).
+         uint64_t _unused_before_provider[3] = {0, 0, 0};
+
          segment_provider     _segment_provider;
 
          // Thread state for the release thread (frees objects with fine-grained read locks)
@@ -105,6 +131,10 @@ namespace sal
       SAL_PIN_LAYOUT(offsetof(allocator_state, clean_exit_flag), 16);
       SAL_PIN_LAYOUT(offsetof(allocator_state, _config), 24);
       SAL_PIN_LAYOUT(offsetof(allocator_state, read_bit_decay_thread_state), 88);
+      SAL_PIN_LAYOUT(offsetof(allocator_state, segment_provider_thread_state), 120);
+      SAL_PIN_LAYOUT(offsetof(allocator_state, address_space_asked), 144);
+      SAL_PIN_LAYOUT(offsetof(allocator_state, address_space_granted), 152);
+      SAL_PIN_LAYOUT(offsetof(allocator_state, compactor_bytes_copied), 160);
       SAL_PIN_LAYOUT(offsetof(allocator_state, _segment_provider), 192);
       SAL_PIN_LAYOUT(offsetof(allocator_state, _cache_difficulty_state), 267376);
       SAL_PIN_LAYOUT_BY_LINE(offsetof(allocator_state, _read_lock_queue), 267584, 267648);

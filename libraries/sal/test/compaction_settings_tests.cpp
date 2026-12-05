@@ -1,0 +1,748 @@
+// gofractally/psitri#52: the compaction thresholds as a run-time setting, the one
+// function that decides whether a segment qualifies (sal::qualifies), prepared
+// segments that follow the active write sessions, and the health figures added with
+// them (segment size, thresholds, address space asked and granted, bytes the
+// compactor copied, syncs and their padding).
+//
+// The Rust port has the same cases: rust/sal_art_ref/tests/compaction_settings.rs.
+#include <catch2/catch_test_macros.hpp>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <map>
+#include <thread>
+#include <vector>
+
+#include <sal/allocator_impl.hpp>
+#include <sal/allocator_session_impl.hpp>
+#include <sal/smart_ptr_impl.hpp>
+
+namespace fs = std::filesystem;
+
+namespace
+{
+   using meta = sal::mapped_memory::segment_meta;
+   constexpr uint64_t MiB = 1024 * 1024;
+
+   struct cs_node : sal::alloc_header
+   {
+      static constexpr sal::header_type type_id = sal::header_type::start_user_type;
+      cs_node(uint32_t size, sal::ptr_address_seq seq) noexcept
+          : sal::alloc_header(size, type_id, seq)
+      {
+      }
+   };
+
+   struct temp_store
+   {
+      fs::path path;
+      explicit temp_store(const char* name)
+          : path(fs::temp_directory_path() / (std::string("sal_compaction_settings_") + name))
+      {
+         fs::remove_all(path);
+         fs::create_directories(path);
+      }
+      ~temp_store() { fs::remove_all(path); }
+   };
+
+   template <class F>
+   bool eventually(F&& done, std::chrono::seconds limit = std::chrono::seconds(60))
+   {
+      const auto end = std::chrono::steady_clock::now() + limit;
+      while (!done())
+      {
+         if (std::chrono::steady_clock::now() > end)
+            return false;
+         std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      return true;
+   }
+   // `value()` is `want` now and still is a little later (the provider and the
+   // compactor pass about once a millisecond).
+   template <class F>
+   bool settles_at(F&& value, uint64_t want)
+   {
+      if (!eventually([&] { return uint64_t(value()) == want; }, std::chrono::seconds(20)))
+         return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      return uint64_t(value()) == want;
+   }
+
+   // Nothing is pinned (no pinned cache), nothing is promoted: every segment is an
+   // unpinned one and only the threshold passes of the compactor move anything.
+   sal::runtime_config config(uint8_t unpinned_mb, uint8_t pinned_mb)
+   {
+      sal::runtime_config cfg;
+      cfg.max_pinned_cache_size_mb             = 0;
+      cfg.enable_read_cache                    = false;
+      cfg.compact_unpinned_unused_threshold_mb = unpinned_mb;
+      cfg.compact_pinned_unused_threshold_mb   = pinned_mb;
+      return cfg;
+   }
+
+   std::vector<sal::segment_health> segments(const sal::allocator& a)
+   {
+      std::vector<sal::segment_health> out(a.health().segment_count);
+      out.resize(a.health_segments(out.data(), uint32_t(out.size())));
+      return out;
+   }
+
+   // Objects of 64 KiB, by the segment they were written to.
+   constexpr uint32_t object_bytes = 64 * 1024;
+   struct filled
+   {
+      std::map<uint32_t, std::vector<sal::ptr_address>> by_segment;
+      uint32_t                                          active = ~0u;  // the writer's own
+   };
+   // Fills `whole` segments and starts one more (which stays the session's active one).
+   filled fill(sal::allocator& a, sal::allocator_session& ses, uint32_t whole)
+   {
+      filled   out;
+      uint32_t last = ~0u;
+      for (;;)
+      {
+         const sal::ptr_address adr = ses.alloc<cs_node>(object_bytes, sal::alloc_hint{});
+         const uint32_t         seg = *a.resolve(adr).second.segment();
+         out.by_segment[seg].push_back(adr);
+         if (seg != last && out.by_segment.size() == whole + 1)
+         {
+            out.active = seg;
+            break;
+         }
+         last = seg;
+      }
+      ses.sync(sal::sync_type::none);
+      return out;
+   }
+   // Releases objects of `seg` until its freed count is the largest it can be below
+   // `below` bytes; with `one_more`, one object further (at or over `below`).
+   uint32_t free_to_just_under(sal::allocator& a, sal::allocator_session& ses, filled& f,
+                               uint32_t seg, uint64_t below, bool one_more)
+   {
+      const uint64_t base = segments(a)[seg].freed;
+      REQUIRE(base < below);
+      uint64_t count = (below - 1 - base) / object_bytes + (one_more ? 1 : 0);
+      auto&    objs  = f.by_segment[seg];
+      REQUIRE(count < objs.size());
+      for (uint64_t i = 0; i < count; ++i)
+      {
+         ses.release(objs.back());
+         objs.pop_back();
+      }
+      const uint64_t want = base + count * object_bytes;
+      REQUIRE(eventually([&] { return segments(a)[seg].freed == want; }));
+      return uint32_t(want);
+   }
+   // Every object still alive of `seg` is where it was written / is somewhere else.
+   bool none_moved(sal::allocator& a, const filled& f, uint32_t seg)
+   {
+      for (auto adr : f.by_segment.at(seg))
+         if (*a.resolve(adr).second.segment() != seg)
+            return false;
+      return true;
+   }
+   bool all_moved(sal::allocator& a, const filled& f, uint32_t seg)
+   {
+      for (auto adr : f.by_segment.at(seg))
+         if (*a.resolve(adr).second.segment() == seg)
+            return false;
+      return true;
+   }
+   uint32_t count_qualifying(const sal::allocator& a)
+   {
+      const auto     t   = a.compact_thresholds_now();
+      const uint64_t now = *sal::get_current_time_msec();
+      uint32_t       n   = 0;
+      const auto     s   = segments(a);
+      for (uint32_t i = 0; i < s.size(); ++i)
+         n += sal::qualifies(sal::segment_number(i), s[i].freed, s[i].flags, now, t);
+      return n;
+   }
+}  // namespace
+
+// The same table as rust/sal/src/compactor.rs (`qualifies_cases`).
+TEST_CASE("qualifies: the cases", "[sal][compaction][settings]")
+{
+   const sal::compact_thresholds t{16 * MiB, 4 * MiB};
+   const uint32_t                seg_bytes = uint32_t(sal::segment_size);
+   struct row
+   {
+      uint32_t freed;
+      uint32_t flags;
+      bool     expect;
+   };
+   const row table[] = {
+       // read-only, not pinned: the unpinned threshold
+       {uint32_t(16 * MiB), meta::read_only, true},      // exactly at the threshold
+       {uint32_t(16 * MiB) - 1, meta::read_only, false},  // one byte under
+       {uint32_t(16 * MiB) + 1, meta::read_only, true},
+       {uint32_t(4 * MiB), meta::read_only, false},  // the pinned threshold is not its
+       {0, meta::read_only, false},
+       {seg_bytes, meta::read_only, true},
+       // read-only and pinned: the pinned threshold
+       {uint32_t(4 * MiB), meta::read_only | meta::pinned, true},
+       {uint32_t(4 * MiB) - 1, meta::read_only | meta::pinned, false},
+       {uint32_t(16 * MiB), meta::read_only | meta::pinned, true},
+       // states that are not the compactor's, however much is freed
+       {seg_bytes, meta::active, false},
+       {seg_bytes, meta::active | meta::pinned, false},
+       {seg_bytes, meta::read_only | meta::pending, false},  // compacted, waiting for readers
+       {seg_bytes, meta::read_only | meta::pending | meta::pinned, false},
+       {seg_bytes, meta::free, false},
+       {seg_bytes, meta::queued, false},
+       {seg_bytes, meta::queued | meta::pinned, false},
+       {seg_bytes, meta::read_only | meta::active, false},
+       {seg_bytes, 0, false},  // never used
+       {seg_bytes, meta::pinned, false},
+   };
+   for (const auto& r : table)
+   {
+      INFO("freed " << r.freed << " flags " << r.flags);
+      CHECK(sal::qualifies(sal::segment_number(7), r.freed, r.flags, 1234, t) == r.expect);
+      // neither the segment's number nor the time decides today
+      CHECK(sal::qualifies(sal::segment_number(0), r.freed, r.flags, 0, t) == r.expect);
+   }
+   // a threshold of 0: everything the compactor may take
+   const sal::compact_thresholds zero{0, 0};
+   CHECK(sal::qualifies(sal::segment_number(1), 0, meta::read_only, 0, zero));
+   CHECK(sal::qualifies(sal::segment_number(1), 0, meta::read_only | meta::pinned, 0, zero));
+   CHECK(!sal::qualifies(sal::segment_number(1), 0, meta::active, 0, zero));
+   // the largest threshold: only a segment with nothing live (all but its footer freed)
+   const uint64_t                whole = sal::compact_threshold_bytes(sal::max_compact_threshold_mb);
+   const sal::compact_thresholds most{whole, whole};
+   CHECK(whole == sal::segment_size - 64);
+   CHECK(sal::qualifies(sal::segment_number(1), uint32_t(whole), meta::read_only, 0, most));
+   CHECK(!sal::qualifies(sal::segment_number(1), uint32_t(whole) - 128, meta::read_only, 0, most));
+   CHECK(sal::qualifies(sal::segment_number(1), uint32_t(whole), meta::read_only | meta::pinned,
+                        0, most));
+   // MiB to bytes
+   CHECK(sal::compact_threshold_bytes(0) == 0);
+   CHECK(sal::compact_threshold_bytes(16) == 16 * MiB);
+   CHECK(sal::compact_threshold_bytes(31) == 31 * MiB);
+   CHECK(sal::max_compact_threshold_mb == sal::segment_size / MiB);
+   // above the range (only a configuration given at open can hold it): never reached
+   CHECK(sal::compact_threshold_bytes(255) == 255 * MiB);
+}
+
+TEST_CASE("compaction thresholds: defaults, range and what health reports",
+          "[sal][compaction][settings]")
+{
+   temp_store dir("range");
+   {
+      sal::allocator a(dir.path, sal::runtime_config{});
+      // the defaults are what they were
+      CHECK(a.get_compact_thresholds().unpinned_mb == 16);
+      CHECK(a.get_compact_thresholds().pinned_mb == 4);
+      auto h = a.health();
+      CHECK(h.segment_bytes == sal::segment_size);
+      CHECK(h.compact_unpinned_threshold_bytes == 16 * MiB);
+      CHECK(h.compact_pinned_threshold_bytes == 4 * MiB);
+
+      // out of range: refused, nothing changed (neither value)
+      CHECK_THROWS_AS(a.set_compact_thresholds(sal::max_compact_threshold_mb + 1, 2),
+                      std::invalid_argument);
+      CHECK_THROWS_AS(a.set_compact_thresholds(2, sal::max_compact_threshold_mb + 1),
+                      std::invalid_argument);
+      CHECK_THROWS_AS(a.set_compact_thresholds(~0u, ~0u), std::invalid_argument);
+      CHECK_THROWS_AS(a.set_compact_thresholds(256, 0), std::invalid_argument);  // (not 0 mod 256)
+      CHECK(a.get_compact_thresholds().unpinned_mb == 16);
+      CHECK(a.get_compact_thresholds().pinned_mb == 4);
+
+      // the ends of the range
+      a.set_compact_thresholds(0, sal::max_compact_threshold_mb);
+      CHECK(a.get_compact_thresholds().unpinned_mb == 0);
+      CHECK(a.get_compact_thresholds().pinned_mb == 32);
+      h = a.health();
+      CHECK(h.compact_unpinned_threshold_bytes == 0);
+      CHECK(h.compact_pinned_threshold_bytes == sal::segment_size - 64);
+      CHECK(a.get_runtime_config().compact_unpinned_unused_threshold_mb == 0);
+      CHECK(a.get_runtime_config().compact_pinned_unused_threshold_mb == 32);
+
+      a.set_compact_thresholds(9, 3);
+      h = a.health();
+      CHECK(h.compact_unpinned_threshold_bytes == 9 * MiB);
+      CHECK(h.compact_pinned_threshold_bytes == 3 * MiB);
+   }
+   {
+      // the setting is the opener's: a reopen has what its configuration says
+      sal::allocator a(dir.path, sal::runtime_config{});
+      CHECK(a.get_compact_thresholds().unpinned_mb == 16);
+      CHECK(a.get_compact_thresholds().pinned_mb == 4);
+   }
+}
+
+TEST_CASE("compaction thresholds set at run time decide what the compactor takes",
+          "[sal][compaction][settings]")
+{
+   temp_store dir("thresholds");
+   // Opened at the largest threshold: nothing is taken unless it is wholly freed.
+   sal::allocator a(dir.path, config(32, 32), false);
+   a.register_type_ops<cs_node>();
+   a.start_background_threads();
+   auto ses = a.create_session();
+
+   constexpr uint32_t under_count = 5, over_count = 5;
+   auto               f           = fill(a, *ses, under_count + over_count);
+   std::vector<uint32_t> under, over;
+   for (auto& [seg, objs] : f.by_segment)
+      if (seg != f.active)
+         (under.size() < under_count ? under : over).push_back(seg);
+   REQUIRE(over.size() == over_count);
+   for (auto seg : under)
+      REQUIRE((segments(a)[seg].flags & ~uint32_t(meta::pinned)) == meta::read_only);
+
+   // Freed to just under 8 MiB (under) and to just over it (over): one object apart.
+   const uint64_t                 T = 8 * MiB;
+   std::map<uint32_t, uint32_t>   freed;
+   for (auto seg : under)
+   {
+      freed[seg] = free_to_just_under(a, *ses, f, seg, T, false);
+      CHECK(freed[seg] < T);
+      CHECK(freed[seg] + object_bytes >= T);
+   }
+   for (auto seg : over)
+   {
+      freed[seg] = free_to_just_under(a, *ses, f, seg, T, true);
+      CHECK(freed[seg] >= T);
+      CHECK(freed[seg] < T + object_bytes);
+   }
+   ses->sync(sal::sync_type::none);
+
+   // At 32 the running compactor takes none of them, pass after pass.
+   std::this_thread::sleep_for(std::chrono::milliseconds(150));
+   CHECK(a.health().segments_compactable == 0);
+   CHECK(a.health().compactor_bytes_copied == 0);
+   for (auto seg : f.by_segment)
+      CHECK(none_moved(a, f, seg.first));
+
+   // What health counts as compactable is what the pass takes: with the compactor
+   // stopped, at each threshold, the count is the one sal::qualifies gives for the
+   // segments as they are, and at 8 MiB it is the segments freed to just over it.
+   a.stop_compactor_thread();
+   for (uint32_t mb : {0u, 1u, 7u, 8u, 9u, 16u, 31u, 32u})
+   {
+      a.set_compact_thresholds(mb, mb);
+      INFO("threshold " << mb << " MiB");
+      CHECK(a.health().segments_compactable == count_qualifying(a));
+      if (mb == 0)
+         CHECK(a.health().segments_compactable == a.health().segments_read_only);
+      if (mb == 7)
+         CHECK(a.health().segments_compactable == under_count + over_count);
+      if (mb == 8)
+         CHECK(a.health().segments_compactable == over_count);
+      if (mb >= 9)
+         CHECK(a.health().segments_compactable == 0);
+   }
+   a.set_compact_thresholds(8, 8);
+   const uint64_t written_before = a.health().bytes_written;
+   uint64_t       live_in_over   = 0;
+   for (auto seg : over)
+      live_in_over += f.by_segment[seg].size() * uint64_t(object_bytes);
+   a.start_background_threads();  // (restarts them all)
+
+   // 8 MiB: the segments just over it are compacted, those just under are not.
+   REQUIRE(eventually([&] {
+      for (auto seg : over)
+         if (!all_moved(a, f, seg))
+            return false;
+      return true;
+   }));
+   std::this_thread::sleep_for(std::chrono::milliseconds(100));
+   for (auto seg : under)
+   {
+      INFO("segment " << seg);
+      CHECK(none_moved(a, f, seg));
+      CHECK(segments(a)[seg].freed == freed[seg]);
+      CHECK((segments(a)[seg].flags & ~uint32_t(meta::pinned)) == meta::read_only);
+   }
+   CHECK(none_moved(a, f, f.active));
+   // what the compactor copied is what was live in the segments it took
+   CHECK(a.health().compactor_bytes_copied == live_in_over);
+   // ... and the store's bytes written count the compactor's writes too (its session
+   // is one of the 64 summed; the writer wrote nothing meanwhile)
+   CHECK(a.health().bytes_written - written_before >= live_in_over);
+   std::printf("[settings] compactor copied %llu bytes; bytes_written rose by %llu\n",
+               (unsigned long long)a.health().compactor_bytes_copied,
+               (unsigned long long)(a.health().bytes_written - written_before));
+   // the compactor holds a segment it copies into and is not an active write session
+   CHECK(a.active_write_sessions() == 1);
+   CHECK(a.health().segments_active >= 2);
+
+   // Lowered while the compactor runs: in force at its next pass.
+   a.set_compact_thresholds(7, 7);
+   CHECK(eventually([&] {
+      for (auto seg : under)
+         if (!all_moved(a, f, seg))
+            return false;
+      return true;
+   }));
+   CHECK(none_moved(a, f, f.active));
+   uint64_t live_in_under = 0;
+   for (auto seg : under)
+      live_in_under += f.by_segment[seg].size() * uint64_t(object_bytes);
+   CHECK(a.health().compactor_bytes_copied == live_in_over + live_in_under);
+
+   for (auto& [seg, objs] : f.by_segment)
+      for (auto adr : objs)
+         ses->release(adr);
+}
+
+TEST_CASE("the largest threshold takes only a segment that is wholly freed",
+          "[sal][compaction][settings]")
+{
+   temp_store     dir("whole");
+   sal::allocator a(dir.path, config(32, 32), false);
+   a.register_type_ops<cs_node>();
+   a.start_background_threads();
+   a.stop_compactor_thread();
+   auto ses = a.create_session();
+
+   auto                  f = fill(a, *ses, 4);
+   std::vector<uint32_t> segs;
+   for (auto& [seg, objs] : f.by_segment)
+      if (seg != f.active)
+         segs.push_back(seg);
+   REQUIRE(segs.size() == 4);
+   // two wholly freed, one with a single object left, one untouched
+   for (uint32_t i = 0; i < 3; ++i)
+   {
+      auto& objs = f.by_segment[segs[i]];
+      while (objs.size() > (i == 2 ? 1u : 0u))
+      {
+         ses->release(objs.back());
+         objs.pop_back();
+      }
+   }
+   const uint64_t whole = sal::segment_size - 64;
+   REQUIRE(eventually([&] {
+      const auto s = segments(a);
+      return s[segs[0]].freed == whole && s[segs[1]].freed == whole &&
+             s[segs[2]].freed == whole - object_bytes;
+   }));
+   CHECK(a.health().compact_unpinned_threshold_bytes == whole);
+   CHECK(a.health().segments_compactable == 2);
+   CHECK(count_qualifying(a) == 2);
+
+   a.start_background_threads();
+   // the two with nothing live come back (their state is no longer read-only alone)
+   CHECK(eventually([&] {
+      const auto s = segments(a);
+      return (s[segs[0]].flags & ~uint32_t(meta::pinned)) != meta::read_only &&
+             (s[segs[1]].flags & ~uint32_t(meta::pinned)) != meta::read_only;
+   }));
+   std::this_thread::sleep_for(std::chrono::milliseconds(100));
+   // one object alive keeps a segment, at the largest threshold
+   CHECK(none_moved(a, f, segs[2]));
+   CHECK(none_moved(a, f, segs[3]));
+   CHECK((segments(a)[segs[2]].flags & ~uint32_t(meta::pinned)) == meta::read_only);
+   CHECK(a.health().compactor_bytes_copied == 0);  // nothing was live in what it took
+
+   // 0: every segment the compactor may take qualifies
+   a.stop_compactor_thread();
+   a.set_compact_thresholds(0, 0);
+   CHECK(a.health().segments_compactable == a.health().segments_read_only);
+   CHECK(a.health().segments_compactable >= 2);
+
+   for (auto& [seg, objs] : f.by_segment)
+      for (auto adr : objs)
+         ses->release(adr);
+}
+
+TEST_CASE("prepared segments follow the active write sessions", "[sal][provider][settings]")
+{
+   temp_store     dir("prepared");
+   sal::allocator a(dir.path, config(255, 255), false);
+   a.register_type_ops<cs_node>();
+   // Without its threads the store has prepared what the floor asks for: one.
+   CHECK(a.health().segments_queued == 1);
+   CHECK(a.prepared_segment_target(true) == 1);
+   CHECK(a.prepared_segment_target(false) == 0);
+   a.start_background_threads();
+   auto queued = [&] { return a.health().segments_queued; };
+
+   // no session writes: the floor
+   CHECK(a.active_write_sessions() == 0);
+   CHECK(settles_at(queued, 1));
+   // (spare: exist with their storage, are nobody's and promised to nobody)
+   auto spare = [&] { return a.storage().available_segments; };
+   CHECK(settles_at(spare, sal::allocator::reserve_segments + 1));
+
+   // a session that has taken no segment is not an active write session
+   auto idle = a.create_session();
+   CHECK(a.active_write_sessions() == 0);
+
+   std::vector<sal::allocator_session_ptr> writers;
+   std::vector<sal::ptr_address>           objects;
+   auto add_writers = [&](size_t upto) {
+      while (writers.size() < upto)
+      {
+         writers.push_back(a.create_session());
+         objects.push_back(writers.back()->alloc<cs_node>(uint32_t(256), sal::alloc_hint{}));
+      }
+   };
+   for (size_t n : {size_t(1), size_t(4), size_t(16)})
+   {
+      add_writers(n);
+      CHECK(a.active_write_sessions() == n);
+      CHECK(a.prepared_segment_target(true) == n);
+      CHECK(settles_at(queued, n));
+      // Spare segments that exist with their storage, prepared or free: the reserve
+      // and one, or the prepared ones when those are more.
+      CHECK(a.spare_segment_level() == std::max<size_t>(sal::allocator::reserve_segments + 1, n));
+      CHECK(settles_at(spare, a.spare_segment_level()));
+      std::printf("[settings] %zu writer(s): %u prepared segment(s), %u active, %lld spare with "
+                  "storage (prepared and free), file %llu MiB\n",
+                  n, queued(), a.health().segments_active,
+                  (long long)spare(), (unsigned long long)(a.health().store_bytes >> 20));
+   }
+   // the store's own sessions (compactor, release thread) are not counted
+   CHECK(a.health().sessions == 16 + 1 + 2);
+
+   // A session that gives its segment up stops being one; it is one again at its next
+   // allocation.
+   writers[0]->next_allocation_segment();
+   CHECK(a.active_write_sessions() == 15);
+   CHECK(settles_at(queued, 15));
+   objects.push_back(writers[0]->alloc<cs_node>(uint32_t(256), sal::alloc_hint{}));
+   CHECK(a.active_write_sessions() == 16);
+   CHECK(settles_at(queued, 16));
+   // rolling over to the next segment does not change the count
+   {
+      const uint32_t before = *a.resolve(objects.back()).second.segment();
+      uint32_t       now    = before;
+      while (now == before)
+      {
+         objects.push_back(writers[0]->alloc<cs_node>(uint32_t(1 << 20), sal::alloc_hint{}));
+         now = *a.resolve(objects.back()).second.segment();
+         CHECK(a.active_write_sessions() == 16);
+      }
+      CHECK(settles_at(queued, 16));
+   }
+   // a commit (sync) does not give the segment up
+   writers[1]->sync(sal::sync_type::none);
+   CHECK(a.active_write_sessions() == 16);
+
+   // sessions close: the count comes down with them, to the floor
+   for (auto adr : objects)
+      writers[0]->release(adr);
+   writers.erase(writers.begin() + 3, writers.end());
+   CHECK(a.active_write_sessions() == 3);
+   CHECK(settles_at(queued, 3));
+   writers.clear();
+   CHECK(a.active_write_sessions() == 0);
+   CHECK(settles_at(queued, 1));
+
+   // (The other queue, for sessions that do not allocate to pinned segments, is kept
+   // empty: no session can be made one today, allocator_session::set_alloc_to_pinned is
+   // private and unused.)
+   CHECK(a.prepared_segment_target(false) == 0);
+}
+
+TEST_CASE("a burst of sessions that all need a segment at once makes progress",
+          "[sal][provider][settings]")
+{
+   temp_store     dir("burst");
+   sal::allocator a(dir.path, config(255, 255), false);
+   a.register_type_ops<cs_node>();
+   a.start_background_threads();
+
+   constexpr int            threads = 16, rounds = 2;
+   std::atomic<int>         ready{0}, failed{0}, taken{0};
+   std::atomic<bool>        go{false}, hold{true};
+   std::vector<std::thread> pool;
+   for (int t = 0; t < threads; ++t)
+      pool.emplace_back([&] {
+         try
+         {
+            auto ses = a.create_session();
+            auto adr = ses->alloc<cs_node>(uint32_t(256), sal::alloc_hint{});  // its first segment
+            ses->release(adr);
+            ready.fetch_add(1);
+            while (!go.load())
+               std::this_thread::yield();
+            // every session's segment is "full" at the same moment, `rounds` times over
+            for (int r = 0; r < rounds; ++r)
+            {
+               ses->next_allocation_segment();
+               adr = ses->alloc<cs_node>(uint32_t(256), sal::alloc_hint{});
+               ses->release(adr);
+               taken.fetch_add(1);
+            }
+            ses->sync(sal::sync_type::none);
+            while (hold.load())
+               std::this_thread::sleep_for(std::chrono::milliseconds(1));
+         }
+         catch (...)
+         {
+            failed.fetch_add(1);
+            ready.fetch_add(1);
+         }
+      });
+   REQUIRE(eventually([&] { return ready.load() == threads; }));
+   REQUIRE(failed.load() == 0);
+   // one prepared segment each before the burst
+   CHECK(settles_at([&] { return a.health().segments_queued; }, threads));
+   const auto t0 = std::chrono::steady_clock::now();
+   go            = true;
+   // twice as many segments are asked for as were prepared: the rest are waited for
+   CHECK(eventually([&] { return taken.load() == threads * rounds || failed.load(); }));
+   const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count();
+   CHECK(failed.load() == 0);
+   CHECK(taken.load() == threads * rounds);
+   std::printf("[settings] burst: %d sessions took %d segments in %lld ms\n", threads,
+               threads * rounds, (long long)ms);
+   CHECK(a.active_write_sessions() == threads);
+   CHECK(settles_at([&] { return a.health().segments_queued; }, threads));
+   hold = false;
+   for (auto& th : pool)
+      th.join();
+   CHECK(settles_at([&] { return a.health().segments_queued; }, 1));
+}
+
+TEST_CASE("health: the address space asked for and granted", "[sal][health][settings]")
+{
+   constexpr uint64_t GiB = 1024 * MiB;
+   temp_store         dir("address_space");
+   auto               cfg = config(16, 4);
+   cfg.max_database_size  = int64_t(1 * GiB);  // a limit: the store asks for 64 GiB
+   {
+      sal::allocator a(dir.path, cfg);
+      const auto     h = a.health();
+      CHECK(h.address_space_asked_bytes == 64 * GiB);
+      CHECK(h.address_space_granted_bytes == 64 * GiB);
+      CHECK(a.address_space_bytes() == 64 * GiB);
+   }
+   {
+      // The system refuses anything above 20 GiB (the test's seam: on this thread a
+      // request above it is answered as mmap answers one it cannot grant). The store
+      // halves what it asks until it is granted, opens all the same, and says so.
+      sal::block_allocator::testing_refuse_address_space_above(20 * GiB);
+      sal::allocator a(dir.path, cfg, false);
+      sal::block_allocator::testing_refuse_address_space_above(0);
+      a.register_type_ops<cs_node>();
+      a.start_background_threads();
+      const auto h = a.health();
+      CHECK(h.address_space_asked_bytes == 64 * GiB);
+      CHECK(h.address_space_granted_bytes == 16 * GiB);
+      CHECK(h.address_space_granted_bytes < h.address_space_asked_bytes);
+      // the usable size is capped by what was granted
+      CHECK(a.address_space_bytes() == 16 * GiB);
+      CHECK(a.storage().address_space_bytes == 16 * GiB);
+      // and the store works
+      auto ses = a.create_session();
+      ses->release(ses->alloc<cs_node>(uint32_t(256), sal::alloc_hint{}));
+   }
+   {
+      // the record is of this open, not of the last one
+      sal::allocator a(dir.path, cfg, false);
+      a.register_type_ops<cs_node>();
+      CHECK(a.health().address_space_granted_bytes == 64 * GiB);
+   }
+}
+
+TEST_CASE("health: syncs and the padding their headers take", "[sal][health][settings]")
+{
+   temp_store     dir("syncs");
+   const uint32_t page = uint32_t(sal::system_config::os_page_size());
+   {
+      sal::allocator a(dir.path, config(255, 255), false);
+      a.register_type_ops<cs_node>();
+      a.start_background_threads();
+      CHECK(a.health().syncs == 0);
+      CHECK(a.health().sync_padding_bytes == 0);
+      auto ses = a.create_session();
+
+      constexpr int                 N = 12;
+      uint64_t                      expect_padding = 0, expect_freed = 0;
+      std::vector<sal::ptr_address> objects;
+      for (int i = 0; i < N; ++i)
+      {
+         // a small write (100 bytes, which take one grain of 128; more of them each
+         // round), then a sync
+         uint32_t pos = 0;
+         for (int k = 0; k <= i % 3; ++k)
+         {
+            objects.push_back(ses->alloc<cs_node>(uint32_t(128), sal::alloc_hint{}));
+            const auto [obj, loc] = a.resolve(objects.back());
+            pos = uint32_t(loc.segment_offset()) + obj->size();  // the allocation position
+         }
+         // the header's region runs from the position to the next page boundary that
+         // leaves the header 64 bytes
+         const uint32_t region = (pos + 64 + page - 1) / page * page - pos;
+         expect_padding += region - 64;
+         const uint32_t seg          = *a.resolve(objects.back()).second.segment();
+         const uint32_t freed_before = segments(a)[seg].freed;
+         ses->sync(sal::sync_type::none);
+         CHECK(a.health().syncs == uint64_t(i + 1));
+         CHECK(a.health().sync_padding_bytes == expect_padding);
+         // The header's whole region (its own 64 bytes and the padding) is counted as
+         // freed in the segment, as a released object's bytes are: nothing copies it
+         // when the segment is compacted.
+         CHECK(segments(a)[seg].freed == freed_before + region);
+         expect_freed += region;
+         if (i == 0)
+            std::printf("[settings] a 100-byte write then a sync: the object took %u bytes, "
+                        "the sync header's region %u, padding %u (OS page %u)\n",
+                        a.resolve(objects.back()).first->size(), region, region - 64, page);
+      }
+      // a sync with nothing new writes no header and counts nothing
+      ses->sync(sal::sync_type::none);
+      ses->sync(sal::sync_type::none);
+      CHECK(a.health().syncs == N);
+      CHECK(a.health().sync_padding_bytes == expect_padding);
+      {
+         const uint32_t seg = *a.resolve(objects.back()).second.segment();
+         CHECK(segments(a)[seg].freed == expect_freed);
+         std::printf("[settings] %d syncs after small writes: %llu bytes of objects, freed "
+                     "count %u (sync header regions), padding %llu\n",
+                     N, (unsigned long long)objects.size() * 128, segments(a)[seg].freed,
+                     (unsigned long long)expect_padding);
+      }
+      for (auto adr : objects)
+         ses->release(adr);
+   }
+   {
+      // zeroed at open
+      sal::allocator a(dir.path, config(255, 255), false);
+      a.register_type_ops<cs_node>();
+      a.start_background_threads();
+      CHECK(a.health().syncs == 0);
+      CHECK(a.health().sync_padding_bytes == 0);
+      CHECK(a.health().compactor_bytes_copied == 0);
+   }
+}
+
+TEST_CASE("health: the compactor's copied bytes are zero after a reopen",
+          "[sal][health][settings]")
+{
+   temp_store dir("copied");
+   {
+      sal::allocator a(dir.path, config(1, 1), false);
+      a.register_type_ops<cs_node>();
+      a.start_background_threads();
+      auto ses = a.create_session();
+      auto f   = fill(a, *ses, 3);
+      // half of every whole segment dies
+      uint64_t kept = 0;
+      for (auto& [seg, objs] : f.by_segment)
+      {
+         if (seg == f.active)
+            continue;
+         for (size_t i = objs.size() / 2; i < objs.size(); ++i)
+            ses->release(objs[i]);
+         objs.resize(objs.size() / 2);
+         kept += objs.size() * uint64_t(object_bytes);
+      }
+      CHECK(eventually([&] { return a.health().compactor_bytes_copied == kept; }));
+      // (kept alive: the store is closed with them; a reopen does not need them)
+   }
+   {
+      sal::allocator a(dir.path, config(255, 255), false);
+      a.register_type_ops<cs_node>();
+      a.start_background_threads();
+      CHECK(a.health().compactor_bytes_copied == 0);
+   }
+}

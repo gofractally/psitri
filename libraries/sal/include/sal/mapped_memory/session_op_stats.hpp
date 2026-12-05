@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -78,11 +79,38 @@ namespace sal::mapped_memory
    struct alignas(session_operation_cacheline_size) session_operation_slot
    {
       std::array<std::atomic<uint64_t>, session_operation_count> counts{};
+      // (gofractally/psitri#52) In what was padding of the row (bytes 200..215 of 256;
+      // zero in every file written before): the session's syncs. Same owner, same
+      // discipline as the counts. The file's schema_version is unchanged: a build
+      // without these fields neither reads nor writes them.
+      /// Calls of segment::sync by this session that wrote a sync header.
+      std::atomic<uint64_t> syncs{0};
+      /// Over those calls: bytes the header's region took of the segment (the
+      /// allocation position after the sync less the position before) less the 64
+      /// bytes the header itself is given.
+      std::atomic<uint64_t> sync_padding_bytes{0};
+
+      /// The bytes of a sync header's region that are the header's own.
+      static constexpr uint32_t sync_header_own_bytes = 64;
 
       void clear() noexcept
       {
          for (auto& count : counts)
             count.store(0, std::memory_order_relaxed);
+         syncs.store(0, std::memory_order_relaxed);
+         sync_padding_bytes.store(0, std::memory_order_relaxed);
+      }
+
+      /// A sync by the session's owner moved the allocation position by `region`
+      /// bytes (a sync header and what follows it to the end of the page): a load and
+      /// a store each, see add_by_owner.
+      void add_sync_by_owner(uint32_t region) noexcept
+      {
+         syncs.store(syncs.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+         sync_padding_bytes.store(
+             sync_padding_bytes.load(std::memory_order_relaxed) +
+                 (region > sync_header_own_bytes ? region - sync_header_own_bytes : 0),
+             std::memory_order_relaxed);
       }
 
       void add(session_operation op, uint64_t delta = 1) noexcept
@@ -107,6 +135,10 @@ namespace sal::mapped_memory
 
    static_assert(sizeof(session_operation_slot) % session_operation_cacheline_size == 0,
                  "session op slots should not share cache lines");
+   // (the Rust port reads the row by these numbers: sal/src/health.rs)
+   static_assert(sizeof(session_operation_slot) == 256);
+   static_assert(offsetof(session_operation_slot, syncs) == 200);
+   static_assert(offsetof(session_operation_slot, sync_padding_bytes) == 208);
 
    struct session_operation_stats
    {
@@ -163,6 +195,17 @@ namespace sal::mapped_memory
          for (uint32_t i = 0; i < session_cap; ++i)
             result += sessions[i].get(op);
          return result;
+      }
+
+      /// Syncs that wrote a header, and their padding, summed over the session rows.
+      void sync_totals(uint64_t& syncs, uint64_t& padding_bytes) const noexcept
+      {
+         syncs = padding_bytes = 0;
+         for (uint32_t i = 0; i < session_cap; ++i)
+         {
+            syncs         += sessions[i].syncs.load(std::memory_order_relaxed);
+            padding_bytes += sessions[i].sync_padding_bytes.load(std::memory_order_relaxed);
+         }
       }
 
       /// Every kind, summed over the session rows (relaxed loads; no row is locked).

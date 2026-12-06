@@ -27,18 +27,34 @@ pub struct Mapping {
 unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 
-/// Whether a writer holds the store in `dir` (its exclusive lock on the
-/// `header` file). False when there is no store there.
+/// Whether a writer holds the store in `dir`: an exclusive lock on any of
+/// its files (the store's files directly in `dir` and one directory down;
+/// every mapped file is locked by its owner). False when there is no store
+/// there.
 pub fn store_lock_held(dir: &Path) -> bool {
-    let Ok(file) = File::open(dir.join("header")) else {
-        return false;
-    };
-    // SAFETY: flock on a descriptor this function owns; given back when
-    // `file` is dropped.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK);
+    fn held(path: &Path) -> bool {
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
+        // SAFETY: flock on a descriptor this function owns; given back when
+        // `file` is dropped.
+        let refused = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0;
+        refused && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
     }
-    false
+    fn any_held(dir: &Path, deeper: bool) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_file() => held(&path),
+                Ok(kind) if kind.is_dir() && deeper => any_held(&path, false),
+                _ => false,
+            }
+        })
+    }
+    any_held(dir, true)
 }
 /// Waits until no writer holds the store in `dir`, or `timeout` has passed;
 /// true when none does.

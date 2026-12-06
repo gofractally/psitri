@@ -876,6 +876,12 @@ fn handles_follow_the_ownership_rules() {
     assert!(ws.start_transaction(0).is_err());
     assert!(db.start_read_session().is_err());
     drop((tree, cursor, ws, db));
+    // (A store this process has just closed can still be locked for an
+    // instant: another test of this binary that is starting a child process
+    // at that moment has forked, and the child holds a copy of every
+    // descriptor, the store's included, until its exec closes them. Seen as
+    // `Locked` on the open below, about once in ten runs of this file.)
+    assert!(big::Database::wait_unlocked(temp.path(), std::time::Duration::from_secs(10)));
     // and the store is whole: everything committed is there, nothing else
     let db = big::Database::open(temp.path(), OpenMode::OpenExisting, &config(SyncMode::None)).unwrap();
     let ws = db.start_write_session().unwrap();
@@ -1062,6 +1068,12 @@ fn the_compactor_runs_under_the_public_interface() {
     for dir in [with.path(), without.path()] {
         let db = big::Database::open(dir, OpenMode::ReadOnly, &node_config()).unwrap();
         require_same_scan(db.start_read_session().unwrap().create_cursor(0).unwrap(), &model);
-        assert!(db.usage().unwrap().size_bytes <= 4 * SEGMENT, "{:?}", db.usage().unwrap());
+        assert!(
+            db.usage().unwrap().size_bytes <= 4 * SEGMENT,
+            "{}: {:?}; health {:?}",
+            dir.display(),
+            db.usage().unwrap(),
+            db.health().map(|h| (h.segment_count, h.segments_free, h.segments_compactable, h.segments_pinned, h.reclaimable_bytes))
+        );
     }
 }

@@ -2303,7 +2303,7 @@ fn edit_set_root(session: &Arc<SessionCore>, slot: usize, tree: Tree) -> Result<
 /// with [`Frame::commit`] or [`Frame::abort`]; dropped, it aborts.
 pub struct Frame<'t> {
     tx: &'t mut Transaction,
-    saved: Option<sa::DetachedSavepoint>,
+    saved: Option<SavedHandle>,
 }
 impl Frame<'_> {
     /// Keeps what was written since the frame was made in the transaction.
@@ -2345,6 +2345,172 @@ impl Drop for Frame<'_> {
 struct HeldRoot {
     index: u32,
     slot: usize,
+    /// The subtrees open under this root (C++ `tree_handle::_children`).
+    children: Vec<Child>,
+}
+/// A subtree open for editing (C++ `tree_handle::open_child`): the key it is
+/// stored under in its parent, the editor of its own working tree (a detached
+/// transaction in the session's `slot`), and the subtrees open under it. What
+/// is written through it goes to its own working tree; the parent's record is
+/// written when the transaction commits, deepest first.
+struct Child {
+    key: Vec<u8>,
+    slot: usize,
+    children: Vec<Child>,
+}
+/// What a savepoint keeps of a handle (C++ `tree_handle::savepoint`): its
+/// working tree and, for every subtree open at that moment, its key and the
+/// same again.
+struct SavedHandle {
+    working: sa::DetachedSavepoint,
+    children: Vec<(Vec<u8>, SavedHandle)>,
+}
+
+/// The children of the handle at `path` under a root's own children.
+fn children_at<'c>(mut children: &'c mut Vec<Child>, path: &[usize]) -> Result<&'c mut Vec<Child>> {
+    for &i in path {
+        children = &mut children.get_mut(i).ok_or_else(ended)?.children;
+    }
+    Ok(children)
+}
+fn child_slots(children: &[Child], out: &mut Vec<usize>) {
+    for c in children {
+        out.push(c.slot);
+        child_slots(&c.children, out);
+    }
+}
+/// Gives up the editors of `children` and of everything open under them.
+fn close_children(session: &SessionCore, children: Vec<Child>) -> Result<()> {
+    let mut slots = Vec::new();
+    child_slots(&children, &mut slots);
+    if slots.is_empty() {
+        return Ok(());
+    }
+    if session.gate.entered_by_caller() {
+        for slot in slots {
+            session.abandon(slot);
+        }
+        return Ok(());
+    }
+    session.with(|state| {
+        let mut first = Ok(());
+        for slot in slots {
+            if let Some(tx) = state.txs.get_mut(slot).and_then(Option::take) {
+                let done = state.ws.abort_detached(tx);
+                if first.is_ok() {
+                    first = done;
+                }
+            }
+        }
+        first
+    })
+}
+/// C++ `tree_handle::flush`: writes every open subtree back into its parent's
+/// working tree, deepest first. A subtree is taken off the list only when its
+/// record is written, so that an error leaves the rest to be given up with
+/// the transaction.
+fn flush_children(session: &SessionCore, parent: usize, children: &mut Vec<Child>) -> Result<()> {
+    while let Some(mut child) = children.pop() {
+        let done = flush_children(session, child.slot, &mut child.children).and_then(|()| {
+            session.with(|state| {
+                let State { ws, txs } = state;
+                if txs.get(child.slot).and_then(Option::as_ref).ok_or_else(ended)?.must_abort() {
+                    return Err(must_abort());
+                }
+                let editor = txs.get_mut(child.slot).and_then(Option::take).ok_or_else(ended)?;
+                let root = ws.into_root(editor); // the editor's reference, now ours
+                let stored = match txs.get_mut(parent).and_then(Option::as_mut) {
+                    // (the record takes a reference of its own)
+                    Some(tx) => ws.upsert_subtree(tx, &child.key, root),
+                    None => Err(ended()),
+                };
+                let released = ws.release_root(root);
+                stored.and(released)
+            })
+        });
+        if let Err(e) = done {
+            // (its editor may be gone already; closing looks for what is left)
+            children.push(child);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+fn save_handle(state: &mut State<'_>, slot: usize, children: &[Child]) -> Result<SavedHandle> {
+    let working = {
+        let State { ws, txs } = state;
+        let tx = txs.get(slot).and_then(Option::as_ref).ok_or_else(ended)?;
+        ws.save_detached(tx)?
+    };
+    let mut saved = SavedHandle { working, children: Vec::with_capacity(children.len()) };
+    for c in children {
+        match save_handle(state, c.slot, &c.children) {
+            Ok(s) => saved.children.push((c.key.clone(), s)),
+            Err(e) => {
+                let _ = release_saved(state, saved);
+                return Err(e);
+            }
+        }
+    }
+    Ok(saved)
+}
+fn release_saved(state: &mut State<'_>, saved: SavedHandle) -> Result<()> {
+    let mut first = state.ws.release_savepoint(saved.working);
+    for (_, child) in saved.children {
+        let done = release_saved(state, child);
+        if first.is_ok() {
+            first = done;
+        }
+    }
+    first
+}
+/// C++ `tree_handle::restore`: the handle in `slot` is as it was at the
+/// savepoint: its working tree, the same subtrees open (found by key: one
+/// that `set_root` closed since is opened again on the tree it had), each as
+/// it was, and none of those opened since. Goes on past an error and returns
+/// the first.
+fn restore_handle(
+    state: &mut State<'_>,
+    slot: usize,
+    children: &mut Vec<Child>,
+    saved: SavedHandle,
+) -> Result<()> {
+    let mut first = {
+        let State { ws, txs } = state;
+        match txs.get_mut(slot).and_then(Option::as_mut) {
+            Some(tx) => ws.rollback_detached(tx, saved.working),
+            None => ws.release_savepoint(saved.working).and(Err(ended())),
+        }
+    };
+    let mut now = std::mem::take(children);
+    for (key, saved_child) in saved.children {
+        let mut child = match now.iter().position(|c| c.key == key) {
+            Some(at) => now.remove(at),
+            None => {
+                // closed since: an editor on nothing, which the restore below
+                // gives the tree the subtree had (and its own subtrees)
+                let editor = state.ws.edit_detached(NULL_PTR_ADDRESS);
+                Child { key, slot: state.keep(editor), children: Vec::new() }
+            }
+        };
+        let done = restore_handle(state, child.slot, &mut child.children, saved_child);
+        if first.is_ok() {
+            first = done;
+        }
+        children.push(child);
+    }
+    // what is left was opened since the savepoint
+    let mut slots = Vec::new();
+    child_slots(&now, &mut slots);
+    for slot in slots {
+        if let Some(tx) = state.txs.get_mut(slot).and_then(Option::take) {
+            let done = state.ws.abort_detached(tx);
+            if first.is_ok() {
+                first = done;
+            }
+        }
+    }
+    first
 }
 
 /// C++ `big_engine::transaction`: the one writer of a root, from
@@ -2373,7 +2539,7 @@ impl Transaction {
         session.db.transaction_opened();
         Transaction {
             session: session.clone(),
-            roots: vec![HeldRoot { index, slot }],
+            roots: vec![HeldRoot { index, slot, children: Vec::new() }],
             _thread: PhantomData,
         }
     }
@@ -2387,7 +2553,10 @@ impl Transaction {
     /// Whether a write failed after it had begun: the working tree may be half
     /// changed, `commit` is refused and the transaction can only be aborted.
     pub fn must_abort(&self) -> bool {
-        let slots: Vec<usize> = self.roots.iter().map(|r| r.slot).collect();
+        let mut slots: Vec<usize> = self.roots.iter().map(|r| r.slot).collect();
+        for root in &self.roots {
+            child_slots(&root.children, &mut slots);
+        }
         self.session
             .with(|state| {
                 Ok(slots.iter().any(|&slot| {
@@ -2514,7 +2683,7 @@ impl Transaction {
                         Ok(state.ws.try_begin_detached(index)?.map(|tx| state.keep(tx)))
                     })
                 })?;
-                self.roots.push(HeldRoot { index, slot });
+                self.roots.push(HeldRoot { index, slot, children: Vec::new() });
                 self.roots.len() - 1
             }
         };
@@ -2565,6 +2734,11 @@ impl Transaction {
     fn commit_tree_impl(self, sync: Option<SyncMode>) -> Result<Tree> {
         let slot = self.primary_slot()?;
         let session = self.session.clone();
+        // (open subtrees are written back first: the tree handed back is the
+        // one published; an error here aborts, as dropping `self` does)
+        let mut this = self;
+        this.flush_subtrees()?;
+        let self_ = this;
         // the view's own reference, taken while the transaction still holds
         // the root's writer
         let root = session.with(|state| {
@@ -2574,7 +2748,7 @@ impl Transaction {
             ws.retain_root(root)?;
             Ok(root)
         })?;
-        match self.commit_impl(sync) {
+        match self_.commit_impl(sync) {
             Ok(_) => Ok(Tree::of(&session, session.db.adopt(root))),
             Err(e) => {
                 let _ = session.with(|state| state.ws.release_root(root));
@@ -2590,6 +2764,9 @@ impl Transaction {
             // (dropping `self` aborts)
             return Err(must_abort());
         }
+        // C++ commit(): every open subtree is written back, deepest first.
+        // An error (the store is full) leaves the transaction aborted.
+        self.flush_subtrees()?;
         let primary = self.roots[0].index;
         let mut roots = std::mem::take(&mut self.roots);
         self.session.db.transaction_closed();
@@ -2645,25 +2822,113 @@ impl Transaction {
     /// what the abort gives up). Roots opened with `open_root` are not
     /// covered, as in C++.
     pub fn sub_transaction(&mut self) -> Result<Frame<'_>> {
-        let slot = self.primary_slot()?;
-        let saved = self.session.with(|state| {
-            let State { ws, txs } = state;
-            let tx = txs.get_mut(slot).and_then(Option::as_mut).ok_or_else(ended)?;
-            ws.save_detached(tx)
-        })?;
+        let root = self.roots.first().ok_or_else(ended)?;
+        let saved = self.session.with(|state| save_handle(state, root.slot, &root.children))?;
         Ok(Frame { tx: self, saved: Some(saved) })
     }
-    fn end_frame(&mut self, saved: sa::DetachedSavepoint, keep: bool) -> Result<()> {
-        let slot = self.primary_slot();
-        self.session.with(|state| {
-            let State { ws, txs } = state;
-            let tx = slot.ok().and_then(|slot| txs.get_mut(slot)).and_then(Option::as_mut);
-            match tx {
-                Some(tx) if !keep => ws.rollback_detached(tx, saved),
-                // kept, or the transaction has ended (its tree is gone with it)
-                _ => ws.release_savepoint(saved),
+    fn end_frame(&mut self, saved: SavedHandle, keep: bool) -> Result<()> {
+        let session = self.session.clone();
+        match self.roots.first_mut() {
+            Some(root) if !keep => {
+                session.with(|state| restore_handle(state, root.slot, &mut root.children, saved))
             }
-        })
+            // kept, or the transaction has ended (its trees are gone with it)
+            _ => session.with(|state| release_saved(state, saved)),
+        }
+    }
+
+    // ── subtrees open for editing ───────────────────────────────────────────
+
+    /// C++ `open_subtree(key)`: an editor of the tree stored under `key` of
+    /// the root this transaction was started on, in place. What is written
+    /// through it is part of the transaction: the record under `key` is
+    /// written when the transaction commits (deepest subtree first) and is
+    /// given up when it aborts. Asking again for the same key gives the same
+    /// editor. A key that holds no tree (absent, or a value) gives an editor
+    /// of an empty tree, which replaces what the key held at commit.
+    ///
+    /// Reads through the transaction itself see the subtree as it was when
+    /// it was opened; the subtree's own writes are read through its editor.
+    pub fn open_subtree(&mut self, key: &[u8]) -> Result<SubtreeEditor<'_>> {
+        let at = self.open_child(0, &[], key, false)?;
+        Ok(SubtreeEditor { tx: self, root: 0, path: vec![at] })
+    }
+    /// C++ `create_subtree(key)`: an editor of a new, empty tree to be stored
+    /// under `key` (or the editor already open for that key).
+    pub fn create_subtree(&mut self, key: &[u8]) -> Result<SubtreeEditor<'_>> {
+        let at = self.open_child(0, &[], key, true)?;
+        Ok(SubtreeEditor { tx: self, root: 0, path: vec![at] })
+    }
+    /// The slot of the handle at `path` under root `root` (the root's own
+    /// transaction for an empty path).
+    fn handle_slot(&self, root: usize, path: &[usize]) -> Result<usize> {
+        let held = self.roots.get(root).ok_or_else(ended)?;
+        let mut slot = held.slot;
+        let mut children = &held.children;
+        for &i in path {
+            let child = children.get(i).ok_or_else(ended)?;
+            slot = child.slot;
+            children = &child.children;
+        }
+        Ok(slot)
+    }
+    /// Opens (or finds) the subtree under `key` of the handle at `path`;
+    /// returns its place among that handle's children.
+    fn open_child(&mut self, root: usize, path: &[usize], key: &[u8], create: bool) -> Result<usize> {
+        let parent = self.handle_slot(root, path)?;
+        {
+            let held = self.roots.get_mut(root).ok_or_else(ended)?;
+            let children = children_at(&mut held.children, path)?;
+            if let Some(at) = children.iter().position(|c| c.key == key) {
+                return Ok(at);
+            }
+        }
+        let session = self.session.clone();
+        // the tree the key holds now in the parent's working tree, if any
+        let base = if create {
+            NULL_PTR_ADDRESS
+        } else {
+            let working = session.with(|state| {
+                let tx = state.txs.get(parent).and_then(Option::as_ref).ok_or_else(ended)?;
+                if tx.must_abort() {
+                    return Err(must_abort());
+                }
+                Ok(tx.working_root())
+            })?;
+            session
+                .read(&mut Ops::of(Op::TxnGet), |reader| {
+                    Ok(sa::Tree::at(reader, working)
+                        .get_subtree(key)?
+                        .map(|tree| tree.root_address()))
+                })?
+                .unwrap_or(NULL_PTR_ADDRESS)
+        };
+        let slot = session.with(|state| {
+            state.ws.retain_root(base)?; // the editor's reference
+            let editor = state.ws.edit_detached(base);
+            Ok(state.keep(editor))
+        })?;
+        let held = self.roots.get_mut(root).ok_or_else(ended)?;
+        let children = children_at(&mut held.children, path)?;
+        children.push(Child { key: key.to_vec(), slot, children: Vec::new() });
+        Ok(children.len() - 1)
+    }
+    /// The subtrees open under the handle at `path` are closed and what was
+    /// written through them given up (`set_root` on that handle: they
+    /// belonged to the tree it replaced).
+    fn close_children_of(&mut self, root: usize, path: &[usize]) -> Result<()> {
+        let session = self.session.clone();
+        let held = self.roots.get_mut(root).ok_or_else(ended)?;
+        let children = std::mem::take(children_at(&mut held.children, path)?);
+        close_children(&session, children)
+    }
+    /// Writes every open subtree back, under every root held.
+    fn flush_subtrees(&mut self) -> Result<()> {
+        let session = self.session.clone();
+        for root in &mut self.roots {
+            flush_children(&session, root.slot, &mut root.children)?;
+        }
+        Ok(())
     }
     /// C++ `abort()`: gives the working trees up; the roots are as they were.
     pub fn abort(mut self) -> Result<()> {
@@ -2675,7 +2940,11 @@ impl Transaction {
         }
         self.session.db.transaction_closed();
         let mut first: Result<()> = Ok(());
-        for root in std::mem::take(&mut self.roots) {
+        for mut root in std::mem::take(&mut self.roots) {
+            let closed = close_children(&self.session, std::mem::take(&mut root.children));
+            if first.is_ok() && !matches!(&closed, Err(e) if is_closed(e)) {
+                first = closed;
+            }
             if self.session.gate.entered_by_caller() {
                 // dropped inside a callback of its own session: later
                 self.session.abandon(root.slot);
@@ -2787,8 +3056,23 @@ impl RootEditor<'_> {
     }
     /// C++ `set_root(tree)`: the exchange. The root's working tree becomes
     /// `tree` (`Tree::default()`: empty) and what it was is returned, held.
+    ///
+    /// Subtrees open under this root are closed: they belonged to the tree
+    /// replaced, and what was written through them is given up.
     pub fn set_root(&mut self, tree: Tree) -> Result<Tree> {
-        edit_set_root(&self.tx.session, self.slot()?, tree)
+        let displaced = edit_set_root(&self.tx.session, self.slot()?, tree)?;
+        self.tx.close_children_of(self.at, &[])?;
+        Ok(displaced)
+    }
+    /// [`Transaction::open_subtree`] for this root.
+    pub fn open_subtree(&mut self, key: &[u8]) -> Result<SubtreeEditor<'_>> {
+        let at = self.tx.open_child(self.at, &[], key, false)?;
+        Ok(SubtreeEditor { tx: self.tx, root: self.at, path: vec![at] })
+    }
+    /// [`Transaction::create_subtree`] for this root.
+    pub fn create_subtree(&mut self, key: &[u8]) -> Result<SubtreeEditor<'_>> {
+        let at = self.tx.open_child(self.at, &[], key, true)?;
+        Ok(SubtreeEditor { tx: self.tx, root: self.at, path: vec![at] })
     }
     pub fn get_range_with(
         &self,
@@ -2827,6 +3111,101 @@ impl RootEditor<'_> {
     /// A cursor on this root as the transaction has changed it so far.
     pub fn snapshot_cursor(&self) -> Result<Cursor> {
         edit_cursor(&self.tx.session, self.slot()?)
+    }
+}
+
+/// C++ `tree_handle` of an open subtree ([`Transaction::open_subtree`]): the
+/// editor of a tree stored under a key of a transaction's root, or of another
+/// open subtree. It borrows the transaction; ask for it again by its key to
+/// go on (the same editor is found). Its reads see what was written through
+/// it.
+pub struct SubtreeEditor<'a> {
+    tx: &'a mut Transaction,
+    root: usize,
+    path: Vec<usize>,
+}
+
+impl SubtreeEditor<'_> {
+    fn slot(&self) -> Result<usize> {
+        self.tx.handle_slot(self.root, &self.path)
+    }
+    pub fn upsert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        edit(&self.tx.session, self.slot()?, Op::TxnUpsert, |t| t.upsert(key, value))
+    }
+    /// 0 if the key was there, -1 if not.
+    pub fn remove(&mut self, key: &[u8]) -> Result<i32> {
+        edit_remove(&self.tx.session, self.slot()?, key)
+    }
+    pub fn remove_range_counted(&mut self, lower: &[u8], upper: &[u8]) -> Result<u64> {
+        edit(&self.tx.session, self.slot()?, Op::TxnRemoveRangeCounted, |t| {
+            t.remove_range_counted(lower, upper)
+        })
+    }
+    pub fn upsert_subtree(&mut self, key: &[u8], tree: &Tree) -> Result<()> {
+        edit_subtree(&self.tx.session, self.slot()?, key, tree)
+    }
+    /// C++ `set_root(tree)` on a subtree's handle: its working tree becomes
+    /// `tree` and what it was is returned, held. Subtrees open under it are
+    /// closed.
+    pub fn set_root(&mut self, tree: Tree) -> Result<Tree> {
+        let displaced = edit_set_root(&self.tx.session, self.slot()?, tree)?;
+        self.tx.close_children_of(self.root, &self.path)?;
+        Ok(displaced)
+    }
+    /// An editor of the tree stored under `key` of this subtree
+    /// ([`Transaction::open_subtree`], one level down).
+    pub fn open_subtree(&mut self, key: &[u8]) -> Result<SubtreeEditor<'_>> {
+        let at = self.tx.open_child(self.root, &self.path, key, false)?;
+        let mut path = self.path.clone();
+        path.push(at);
+        Ok(SubtreeEditor { tx: self.tx, root: self.root, path })
+    }
+    /// [`Transaction::create_subtree`], one level down.
+    pub fn create_subtree(&mut self, key: &[u8]) -> Result<SubtreeEditor<'_>> {
+        let at = self.tx.open_child(self.root, &self.path, key, true)?;
+        let mut path = self.path.clone();
+        path.push(at);
+        Ok(SubtreeEditor { tx: self.tx, root: self.root, path })
+    }
+    pub fn get_range_with(
+        &self,
+        key: &[u8],
+        callback: impl FnOnce(&[u8]),
+        offset: u64,
+        length: u64,
+    ) -> Result<bool> {
+        edit_read_range(&self.tx.session, self.slot()?, key, callback, offset, length)
+    }
+    pub fn get_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool> {
+        self.get_range_with(key, callback, 0, READ_ALL)
+    }
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut result = None;
+        self.get_range_with(key, |v| result = Some(v.to_vec()), 0, READ_ALL)?;
+        Ok(result)
+    }
+    /// C++ `get_point(key, callback)` (see [`Tree::get_point_with`]).
+    pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
+        edit_read_point(&self.tx.session, self.slot()?, key, callback)
+    }
+    pub fn get_point_into(&self, key: &[u8], out: &mut Vec<u8>) -> Result<PointRead> {
+        self.get_point_with(key, |v| {
+            out.clear();
+            out.extend_from_slice(v);
+        })
+    }
+    /// A cursor on this subtree as the transaction has changed it so far.
+    pub fn snapshot_cursor(&self) -> Result<Cursor> {
+        edit_cursor(&self.tx.session, self.slot()?)
+    }
+}
+impl KvWriter for SubtreeEditor<'_> {
+    type Error = Error;
+    fn upsert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        SubtreeEditor::upsert(self, key, value)
+    }
+    fn remove(&mut self, key: &[u8]) -> Result<i32> {
+        SubtreeEditor::remove(self, key)
     }
 }
 

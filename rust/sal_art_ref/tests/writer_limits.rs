@@ -103,6 +103,8 @@ fn nothing_is_left_when_everything_is_removed() {
         for (_, snap) in snaps {
             ws.release_snapshot(snap).unwrap();
         }
+        // (what the writer left to the release thread is applied first)
+        assert!(ws.allocator().wait_for_releases(std::time::Duration::from_secs(60)));
         assert_eq!(
             ws.total_allocated_objects(),
             0,

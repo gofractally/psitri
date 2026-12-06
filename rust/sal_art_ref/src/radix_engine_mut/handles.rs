@@ -65,6 +65,12 @@ impl DetachedTransaction<'_> {
     pub fn root_index(&self) -> Option<u32> {
         self.index
     }
+    /// The transaction's working tree as it is now (null: empty). The
+    /// reference is the transaction's: a caller that keeps the address takes
+    /// its own ([`WriteSession::retain_root`]).
+    pub fn working_root(&self) -> PtrAddress {
+        self.root
+    }
     /// The address of the working root now; null for an empty tree.
     pub fn root_address(&self) -> PtrAddress {
         self.root

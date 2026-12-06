@@ -2023,6 +2023,14 @@ impl WriteSession {
         })?;
         Ok((Tree::of(&self.core, held), version))
     }
+    /// A transaction on root `root` that is never committed: for work that
+    /// is expected to be thrown away (a speculative run). It reads the root
+    /// as committed now, with its own writes over it, takes no writer (any
+    /// number run at once, beside the root's own transaction), and is ended
+    /// by dropping it. See [`crate::TransientTransaction`].
+    pub fn start_transient_transaction(&self, root: u32) -> Result<crate::TransientTransaction<Tree>> {
+        Ok(crate::TransientTransaction::new(self.get_root(root)?))
+    }
     /// C++ `create_temporary_tree()`: an empty tree in no root.
     pub fn create_temporary_tree(&self) -> Result<Tree> {
         if self.core.db.is_closed() {
@@ -2537,6 +2545,42 @@ impl Transaction {
     /// [`Transaction::commit_synced`], returning the commit's number.
     pub fn commit_versioned_synced(self, sync: SyncMode) -> Result<u64> {
         self.commit_impl(Some(sync))
+    }
+    /// [`Transaction::commit`], handing back the tree it published: the
+    /// read-only view of the root as of this commit, which is what the
+    /// transaction is once it has committed. The tree is taken from the
+    /// transaction, with its own reference, before the root's writer is given
+    /// up: no other commit can come between this one and the tree returned
+    /// (`get_root` after a commit can be given a later writer's tree). It is
+    /// what to store under a key of another root as this commit's snapshot
+    /// (`upsert_subtree`).
+    pub fn commit_tree(self) -> Result<Tree> {
+        self.commit_tree_impl(None)
+    }
+    /// [`Transaction::commit_tree`] with the sync of this commit given by the
+    /// caller ([`Transaction::commit_synced`]).
+    pub fn commit_tree_synced(self, sync: SyncMode) -> Result<Tree> {
+        self.commit_tree_impl(Some(sync))
+    }
+    fn commit_tree_impl(self, sync: Option<SyncMode>) -> Result<Tree> {
+        let slot = self.primary_slot()?;
+        let session = self.session.clone();
+        // the view's own reference, taken while the transaction still holds
+        // the root's writer
+        let root = session.with(|state| {
+            let State { ws, txs } = state;
+            let tx = txs.get(slot).and_then(Option::as_ref).ok_or_else(ended)?;
+            let root = tx.working_root();
+            ws.retain_root(root)?;
+            Ok(root)
+        })?;
+        match self.commit_impl(sync) {
+            Ok(_) => Ok(Tree::of(&session, session.db.adopt(root))),
+            Err(e) => {
+                let _ = session.with(|state| state.ws.release_root(root));
+                Err(e)
+            }
+        }
     }
     fn commit_impl(mut self, sync: Option<SyncMode>) -> Result<u64> {
         if self.roots.is_empty() {

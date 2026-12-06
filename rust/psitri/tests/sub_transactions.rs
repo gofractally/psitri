@@ -273,3 +273,104 @@ fn the_sync_of_one_commit_is_the_callers() {
     let db = open(&temp, OpenMode::OpenExisting, SyncMode::Fsync);
     assert_eq!(committed(&db).len(), 4);
 }
+
+#[test]
+fn a_commit_hands_back_the_tree_it_published_whatever_is_committed_next() {
+    let temp = Scratch::new("sub-commit-tree");
+    let db = open(&temp, OpenMode::CreateOnly, SyncMode::None);
+    const CHAIN: u32 = 0;
+    const SNAPSHOTS: u32 = 1;
+    let ws = db.start_write_session().unwrap();
+    {
+        let mut tx = ws.start_transaction(CHAIN).unwrap();
+        tx.upsert(b"height", b"0").unwrap();
+        tx.commit().unwrap();
+    }
+    // Another thread is waiting for the root while this one holds it: its
+    // commit follows this one's at once, before this thread does anything
+    // else. The tree this commit hands back is this commit's all the same.
+    let (started, waiting) = std::sync::mpsc::channel::<()>();
+    let mut tx = ws.start_transaction(CHAIN).unwrap();
+    let other = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let ws = db.start_write_session().unwrap();
+            started.send(()).unwrap();
+            let mut tx = ws.start_transaction(CHAIN).unwrap(); // waits
+            tx.upsert(b"height", b"2").unwrap();
+            tx.upsert(b"late", b"x").unwrap();
+            tx.commit().unwrap();
+        })
+    };
+    waiting.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50)); // let it reach the wait
+    tx.upsert(b"height", b"1").unwrap();
+    let block_1 = tx.commit_tree().unwrap();
+    other.join().unwrap();
+    // the root has moved on
+    assert_eq!(committed(&db)[b"height".as_slice()], b"2");
+    // the tree has not
+    let read = |tree: &big::Tree, key: &[u8]| tree.snapshot_cursor().unwrap().get(key).unwrap();
+    assert_eq!(read(&block_1, b"height").as_deref(), Some(b"1".as_slice()));
+    assert!(read(&block_1, b"late").is_none());
+    // stored as block 1's snapshot under another root, and read back from there
+    {
+        let mut snap = ws.start_transaction(SNAPSHOTS).unwrap();
+        snap.upsert_subtree(b"00000001/aa", &block_1).unwrap();
+        snap.commit().unwrap();
+    }
+    drop(block_1);
+    let rs = db.start_read_session().unwrap();
+    let mut c = rs.create_cursor(SNAPSHOTS).unwrap();
+    assert!(c.lower_bound(b"00000001/").unwrap());
+    let state = c.subtree_cursor().unwrap().expect("the saved tree");
+    assert_eq!(state.get(b"height").unwrap().as_deref(), Some(b"1".as_slice()));
+    assert!(state.get(b"late").unwrap().is_none());
+}
+
+#[test]
+fn a_speculative_run_reads_the_root_with_its_own_writes_and_leaves_nothing() {
+    let temp = Scratch::new("sub-transient");
+    let db = open(&temp, OpenMode::CreateOnly, SyncMode::None);
+    let ws = db.start_write_session().unwrap();
+    {
+        let mut tx = ws.start_transaction(0).unwrap();
+        tx.upsert(b"a", b"1").unwrap();
+        tx.upsert(b"b", b"2").unwrap();
+        tx.commit().unwrap();
+    }
+    let before = committed(&db);
+    // two at once, and the root's own transaction beside them: none waits
+    let mut one = ws.start_transient_transaction(0).unwrap();
+    let mut two = ws.start_transient_transaction(0).unwrap();
+    one.upsert(b"a", b"one").unwrap();
+    one.remove(b"b").unwrap();
+    one.upsert(b"c", b"3").unwrap();
+    two.upsert(b"a", b"two").unwrap();
+    assert_eq!(one.get(b"a").unwrap().as_deref(), Some(b"one".as_slice()));
+    assert!(one.get(b"b").unwrap().is_none());
+    assert_eq!(two.get(b"a").unwrap().as_deref(), Some(b"two".as_slice()));
+    assert_eq!(two.get(b"b").unwrap().as_deref(), Some(b"2".as_slice()));
+    // ordered, with its changes applied
+    let mut keys = Vec::new();
+    let mut c = one.snapshot_cursor().unwrap();
+    let mut more = c.seek_begin().unwrap();
+    while more {
+        keys.push(c.key().to_vec());
+        more = c.next().unwrap();
+    }
+    assert_eq!(keys, vec![b"a".to_vec(), b"c".to_vec()]);
+    // a block is applied meanwhile; the speculative runs go on reading the
+    // root as it was when they began
+    {
+        let mut tx = ws.start_transaction(0).unwrap();
+        tx.upsert(b"b", b"changed").unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(two.get(b"b").unwrap().as_deref(), Some(b"2".as_slice()));
+    drop(one);
+    drop(two);
+    let mut after = before.clone();
+    after.insert(b"b".to_vec(), b"changed".to_vec());
+    assert_eq!(committed(&db), after, "nothing of a speculative run is left");
+}

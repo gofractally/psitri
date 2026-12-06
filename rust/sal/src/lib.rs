@@ -81,7 +81,8 @@ pub mod shutdown_record;
 
 pub use alloc_header::{AllocHeader, HeaderType, PtrAddressSeq, SyncHeader};
 pub use allocator::{
-    Allocator, DestroyContext, Object, ObjectTypeOps, OpenMode, Reader, RecoveryContext,
+    Allocator, DestroyContext, Object, ObjectTypeOps, OpenMode, ReadCacheSettings, Reader,
+    RecoveryContext,
     RootObjectRecord, StorageUsage,
 };
 pub use allocator_session::{AllocatorSession, RootWriter};

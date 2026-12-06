@@ -64,18 +64,14 @@ pub struct BackgroundThreads {
     compactor: SegmentThread,
     /// The read cache's sweep: only when the store was opened with the read
     /// cache on.
-    decay: Option<SegmentThread>,
+    decay: SegmentThread,
 }
 impl BackgroundThreads {
     /// `stop_background_threads()`: returns when the threads have ended. False
     /// when one of them had panicked.
     pub fn stop(&mut self) -> bool {
-        let decay = self.decay.as_mut().is_none_or(|thread| thread.stop());
+        let decay = self.decay.stop();
         self.compactor.stop() && decay
-    }
-    /// Whether the read cache's sweep thread exists.
-    pub fn has_read_cache_sweep(&self) -> bool {
-        self.decay.is_some()
     }
     /// Whether the compactor thread has ended (it ends only when stopped, or by
     /// a panic).
@@ -115,20 +111,16 @@ impl Allocator {
             move |thread| compactor_loop(&alloc, thread),
         )
         .map_err(|e| Error::io(this.dir(), e))?;
-        let decay = if this.read_cache_on() {
-            let alloc = Arc::clone(this);
-            Some(
-                SegmentThread::start(
-                    "read_bit_decay",
-                    this.header_region(),
-                    state::OFFSET_READ_BIT_DECAY_THREAD_STATE,
-                    move |thread| crate::read_cache::decay_loop(&alloc, thread),
-                )
-                .map_err(|e| Error::io(this.dir(), e))?,
-            )
-        } else {
-            None
-        };
+        // The read cache's sweep: started whether or not the cache is on (it
+        // can be turned on while the store is open); off, it only waits.
+        let alloc = Arc::clone(this);
+        let decay = SegmentThread::start(
+            "read_bit_decay",
+            this.header_region(),
+            state::OFFSET_READ_BIT_DECAY_THREAD_STATE,
+            move |thread| crate::read_cache::decay_loop(&alloc, thread),
+        )
+        .map_err(|e| Error::io(this.dir(), e))?;
         Ok(BackgroundThreads { compactor, decay })
     }
 

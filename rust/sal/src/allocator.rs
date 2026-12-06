@@ -216,6 +216,19 @@ impl DestroyContext<'_> {
     }
 }
 
+/// The read cache's settings ([`Allocator::set_read_cache_settings`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReadCacheSettings {
+    /// `enable_read_cache`: reads are sampled and what they find hot is
+    /// promoted.
+    pub enabled: bool,
+    /// `read_cache_window_sec`: not 0.
+    pub window_sec: u64,
+    /// `max_pinned_cache_size_mb`.
+    pub pinned_cache_mb: u64,
+}
+
+
 /// How a store is opened for writing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OpenMode {
@@ -259,6 +272,9 @@ struct ReadWrite {
     /// unless [`Allocator::set_mlock_pinned`] turns it on: a pinned segment
     /// is first of all where new and hot objects are put together.
     mlock_pinned: AtomicBool,
+    /// The read cache's settings were changed: the compactor, which owns the
+    /// controller's interval, starts it again from the initial difficulty.
+    cache_restart: AtomicBool,
     /// `_last_reservation_error`: its errno.
     last_reservation_error: core::sync::atomic::AtomicI32,
     closed: bool,
@@ -736,6 +752,7 @@ impl Allocator {
                 grow_refused: AtomicBool::new(false),
                 read_cache_on: AtomicBool::new(cfg.enable_read_cache != 0),
                 mlock_pinned: AtomicBool::new(false),
+                cache_restart: AtomicBool::new(false),
                 last_reservation_error: core::sync::atomic::AtomicI32::new(0),
                 closed: false,
             })),
@@ -1727,6 +1744,63 @@ impl Allocator {
     #[inline(always)]
     pub(crate) fn read_cache_on(&self) -> bool {
         matches!(&self.files, Files::ReadWrite(rw) if rw.read_cache_on.load(Relaxed))
+    }
+    /// The read cache's settings as they are now.
+    pub fn read_cache_settings(&self) -> ReadCacheSettings {
+        use crate::config::RuntimeConfig as C;
+        let at = state::OFFSET_CONFIG;
+        ReadCacheSettings {
+            enabled: self.header.atomic_u8(at + offset_of!(C, enable_read_cache)).load(Relaxed) != 0,
+            window_sec: self.read_cache_window_sec(),
+            pinned_cache_mb: self
+                .header
+                .atomic_u64(at + offset_of!(C, max_pinned_cache_size_mb))
+                .load(Relaxed),
+        }
+    }
+    /// Changes the read cache's settings of the open store: whether reads are
+    /// sampled, the window (seconds) over which the pinned cache's budget is
+    /// spent on promotions and after which a read's mark is cleared, and the
+    /// pinned cache's size (MiB; 32 per pinned segment).
+    ///
+    /// Any thread, while sessions read and the compactor runs. Each value is
+    /// one atomic word of the mapped configuration (a later open that passes
+    /// its own configuration overrides them). In force: sampling at once; the
+    /// window at the sweep's next pass; the budget at the compactor's next
+    /// pass, when pinned segments over a smaller budget stop being pinned,
+    /// oldest first. A change starts the controller again: the initial
+    /// difficulty and a new interval, so that nothing measured under the old
+    /// settings is scaled against the new target.
+    ///
+    /// A window of 0 is refused ([`Error::InvalidArgument`], nothing changed),
+    /// as is a change on a read-only store.
+    pub fn set_read_cache_settings(&self, new: ReadCacheSettings) -> Result<()> {
+        use crate::config::RuntimeConfig as C;
+        if self.read_only() {
+            return Err(Error::InvalidArgument("the store is open read-only".into()));
+        }
+        if new.window_sec == 0 {
+            return Err(Error::InvalidArgument("the read cache's window is 0 seconds".into()));
+        }
+        // one change at a time (the provider's lock: the budget is its limit)
+        let _one = self.provider();
+        if self.read_cache_settings() == new {
+            return Ok(());
+        }
+        let at = state::OFFSET_CONFIG;
+        let h = &self.header;
+        h.atomic_u64(at + offset_of!(C, max_pinned_cache_size_mb)).store(new.pinned_cache_mb, Relaxed);
+        h.atomic_u64(at + offset_of!(C, read_cache_window_sec)).store(new.window_sec, Relaxed);
+        h.atomic_u8(at + offset_of!(C, enable_read_cache)).store(new.enabled as u8, Relaxed);
+        self.cache_difficulty()
+            .configure(new.pinned_cache_mb.wrapping_mul(MB), new.window_sec);
+        self.rw().cache_restart.store(true, Relaxed);
+        self.rw().read_cache_on.store(new.enabled, Relaxed);
+        Ok(())
+    }
+    /// True once after the settings changed (the compactor asks).
+    pub(crate) fn take_cache_restart(&self) -> bool {
+        self.rw().cache_restart.swap(false, Relaxed)
     }
     /// The difficulty as it is now: one load of a word that readers only read.
     #[inline(always)]

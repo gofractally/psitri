@@ -196,6 +196,11 @@ pub(crate) fn promote_rcache_data(
     stats: &mut PromoteStats,
 ) -> crate::Result<bool> {
     let difficulty = alloc.cache_difficulty();
+    if alloc.take_cache_restart() {
+        // the settings changed: nothing measured under the old ones counts
+        difficulty.set_difficulty(state::cache_difficulty::INITIAL_DIFFICULTY);
+        difficulty.restart_interval(ClockTicks::now());
+    }
     let mut more_work = false;
     let mut ages: Option<PinnedAges> = None;
     let mut ids = [PtrAddress(0); PROMOTE_BATCH];
@@ -319,8 +324,13 @@ pub(crate) fn decay_loop(alloc: &Allocator, thread: &ThreadControl) {
         .atomic_u32(state::OFFSET_NEXT_CLEAR_READ_BIT_POSITION);
     let started = std::time::Instant::now();
     let mut last_index = position.load(Relaxed) as u64;
-    while thread.yield_for(Duration::from_millis(10)) {
-        if !alloc.read_cache_on() {
+    loop {
+        // (off: it waits, and looks again a few times a second)
+        let on = alloc.read_cache_on();
+        if !thread.yield_for(Duration::from_millis(if on { 10 } else { 250 })) {
+            break;
+        }
+        if !on {
             continue;
         }
         let max = alloc.control_blocks().allocated_address_count();
@@ -598,13 +608,68 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_change_while_the_store_is_open() {
+        use crate::allocator::ReadCacheSettings;
+        let store = Store::with_budget("settings", false, 18_000, 0);
+        let alloc = store.alloc();
+        let was = alloc.read_cache_settings();
+        assert_eq!(was, ReadCacheSettings { enabled: false, window_sec: 18_000, pinned_cache_mb: 0 });
+        // a window of 0 is refused and nothing changes
+        assert!(alloc.set_read_cache_settings(ReadCacheSettings { window_sec: 0, ..was }).is_err());
+        assert_eq!(alloc.read_cache_settings(), was);
+
+        let addresses = store.objects(4);
+        assert_eq!(alloc.pinned_segments(), Vec::<u32>::new());
+        alloc.set_read_cache_difficulty(0);
+        {
+            let ses = AllocatorSession::new(alloc).unwrap();
+            ses.resolve(addresses[0]).unwrap();
+            ses.resolve(addresses[0]).unwrap();
+        }
+        assert_eq!(alloc.read_cache_backlog(), 0, "off: no read is sampled");
+
+        // on, with room for two pinned segments and a window of ten minutes
+        let new = ReadCacheSettings { enabled: true, window_sec: 600, pinned_cache_mb: 64 };
+        alloc.set_read_cache_settings(new).unwrap();
+        assert_eq!(alloc.read_cache_settings(), new);
+        assert_eq!(alloc.cache_difficulty().settings(), (64 << 20, 600_000));
+        {
+            let ses = AllocatorSession::new(alloc).unwrap();
+            ses.resolve(addresses[0]).unwrap();
+            ses.resolve(addresses[0]).unwrap();
+        }
+        assert_eq!(alloc.read_cache_backlog(), 1, "sampled at once");
+        // the compactor's next pass starts the controller again (the
+        // difficulty this test had set to 0 is the initial one), and what it
+        // moves goes to a segment that is pinned now
+        let stats = alloc.promote_read_cache_now().unwrap();
+        assert_eq!((stats.taken, stats.moved), (1, 1));
+        assert_eq!(alloc.read_cache_difficulty(), state::cache_difficulty::INITIAL_DIFFICULTY);
+        assert_eq!(alloc.read_cache_totals().cold_to_hot_promotions, 1);
+        assert_eq!(alloc.pinned_segments().len(), 1);
+
+        // a smaller budget: pinned segments over it give way at the next pass
+        store.objects(1);
+        store.objects(1);
+        assert_eq!(alloc.pinned_segments().len(), 2);
+        alloc.set_read_cache_settings(ReadCacheSettings { pinned_cache_mb: 0, ..new }).unwrap();
+        alloc.recycle_segments().unwrap();
+        assert_eq!(alloc.pinned_segments(), Vec::<u32>::new());
+        // the same settings again change nothing (no restart is asked for)
+        alloc.promote_read_cache_now().unwrap();
+        alloc.set_read_cache_difficulty(7);
+        alloc.set_read_cache_settings(alloc.read_cache_settings()).unwrap();
+        alloc.promote_read_cache_now().unwrap();
+        assert_eq!(alloc.read_cache_difficulty(), 7);
+    }
+
+    #[test]
     fn disabled_is_off() {
         let store = Store::new("disabled", false, 18_000);
         let alloc = store.alloc();
         alloc.set_read_cache_difficulty(0);
         let addresses = store.objects(4);
         let mut threads = Allocator::start_background_threads(alloc).unwrap();
-        assert!(!threads.has_read_cache_sweep(), "no sweep thread");
         {
             let ses = AllocatorSession::new(alloc).unwrap();
             for _ in 0..4 {
@@ -635,7 +700,6 @@ mod tests {
         }
         assert!(store.word(addresses[3]).active());
         let mut threads = Allocator::start_background_threads(alloc).unwrap();
-        assert!(threads.has_read_cache_sweep());
         let cleared = (0..300).any(|_| {
             std::thread::sleep(Duration::from_millis(10));
             !store.word(addresses[3]).active()

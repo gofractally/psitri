@@ -215,3 +215,35 @@ fn a_common_release_is_finished_by_the_writer_and_queues_nothing() {
     assert_eq!(after.destroyed_background, before.destroyed_background);
     assert_eq!(db.pending_releases().unwrap(), 0);
 }
+
+#[test]
+fn what_readers_hold_is_reported_with_its_age() {
+    let temp = Scratch::new("release-held");
+    let db = open(&temp, OpenMode::CreateOnly);
+    let ws = db.start_write_session().unwrap();
+    assert_eq!(db.held_trees(), big::HeldTrees::default());
+    filled(&ws, 0, 2000);
+    // a reader takes the head and keeps it while two more blocks are written
+    let rs = db.start_read_session().unwrap();
+    let old = rs.get_root(0).unwrap();
+    let copy = old.clone(); // a copy of a handle is the same hold
+    std::thread::sleep(Duration::from_millis(1100));
+    filled(&ws, 0, 2100);
+    let newer = rs.get_root(0).unwrap();
+    let held = db.held_trees();
+    assert_eq!((held.count, held.distinct), (2, 2), "{held:?}");
+    assert_eq!((held.over_1s, held.over_10s, held.over_60s), (1, 0, 0), "{held:?}");
+    assert!(held.oldest_ms >= 1100, "{held:?}");
+    assert_eq!(held.oldest.len(), 2);
+    assert!(held.oldest[0].1 >= held.oldest[1].1, "oldest first");
+    // the same tree taken twice is two holds of one tree
+    let again = rs.get_root(0).unwrap();
+    let held = db.held_trees();
+    assert_eq!((held.count, held.distinct), (3, 2), "{held:?}");
+    // given back, they are gone from the report
+    drop((old, copy, again));
+    let held = db.held_trees();
+    assert_eq!((held.count, held.distinct, held.over_1s), (1, 1, 0), "{held:?}");
+    drop(newer);
+    assert_eq!(db.held_trees().count, 0);
+}

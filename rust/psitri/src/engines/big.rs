@@ -429,7 +429,30 @@ impl Gate {
 #[derive(Default)]
 struct Held {
     roots: Vec<PtrAddress>,
+    /// When each reference was taken (beside `roots`; meaningful where the
+    /// root is not null): how long a tree has been held.
+    since: Vec<std::time::Instant>,
     free: Vec<usize>,
+}
+
+/// The trees that handles hold now ([`Database::held_trees`]): what readers,
+/// cursors, snapshots and saved handles keep alive whatever the roots hold
+/// by now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldTrees {
+    /// References held (one for a tree and all the copies of its handle).
+    pub count: u64,
+    /// Different trees among them.
+    pub distinct: u64,
+    /// How long the longest-held one has been held, milliseconds (0: none).
+    pub oldest_ms: u64,
+    /// How many have been held for more than a second, ten seconds, a minute.
+    pub over_1s: u64,
+    pub over_10s: u64,
+    pub over_60s: u64,
+    /// The longest-held ones, oldest first (at most 32): an opaque number
+    /// that tells trees apart, and the age in milliseconds.
+    pub oldest: Vec<(u32, u64)>,
 }
 /// Where a reference is remembered: which list (threads are spread over
 /// several, so that readers that take and give back a root per read do not
@@ -492,13 +515,17 @@ impl DbCore {
         } else {
             let list = this_thread() as usize % HELD_LISTS;
             let mut held = locked(&self.held[list]);
+            // (a clock read, not a system call; the list's lock is held anyway)
+            let now = std::time::Instant::now();
             let at = match held.free.pop() {
                 Some(at) => {
                     held.roots[at] = root;
+                    held.since[at] = now;
                     at
                 }
                 None => {
                     held.roots.push(root);
+                    held.since.push(now);
                     held.roots.len() - 1
                 }
             };
@@ -509,6 +536,33 @@ impl DbCore {
             root,
             slot,
         })
+    }
+    /// What is held now: see [`HeldTrees`]. Each list is locked in turn, for
+    /// the length of a copy.
+    fn held_trees(&self) -> HeldTrees {
+        let now = std::time::Instant::now();
+        let mut all: Vec<(u32, u64)> = Vec::new();
+        for list in &self.held {
+            let held = locked(list);
+            for (root, since) in held.roots.iter().zip(&held.since) {
+                if !root.is_null() {
+                    all.push((root.0, now.saturating_duration_since(*since).as_millis() as u64));
+                }
+            }
+        }
+        let mut out = HeldTrees { count: all.len() as u64, ..HeldTrees::default() };
+        let mut ids: Vec<u32> = all.iter().map(|a| a.0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        out.distinct = ids.len() as u64;
+        out.over_1s = all.iter().filter(|a| a.1 > 1_000).count() as u64;
+        out.over_10s = all.iter().filter(|a| a.1 > 10_000).count() as u64;
+        out.over_60s = all.iter().filter(|a| a.1 > 60_000).count() as u64;
+        all.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        out.oldest_ms = all.first().map_or(0, |a| a.1);
+        all.truncate(32);
+        out.oldest = all;
+        out
     }
     /// Takes the reference in `slot` out of the list: the caller gives it
     /// back. `None` when `close` already has.
@@ -1038,6 +1092,15 @@ impl Database {
     /// by where from and where to; what was left where it was).
     pub fn read_cache_totals(&self) -> Result<sal::CacheTotals> {
         self.core.with_sa(|db| Ok(db.read_cache_totals()))
+    }
+    /// The trees that handles hold now: how many, how many different ones, and
+    /// for how long ([`HeldTrees`]). A tree a long-running reader holds stays
+    /// alive, with everything only it reaches, however many blocks have been
+    /// written and pruned since: this is where an operator sees it. (How many
+    /// bytes a held tree alone keeps is not computed: it would take a walk of
+    /// the tree.) Not on a hot path: it locks the lists the handles use.
+    pub fn held_trees(&self) -> HeldTrees {
+        self.core.held_trees()
     }
     /// C++ `pending_releases()`: references that wait to be given up by the
     /// release thread (queued by sessions, posted by dropped trees, or being

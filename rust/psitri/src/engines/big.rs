@@ -1008,6 +1008,11 @@ impl Database {
     pub fn read_cache_totals(&self) -> Result<sal::CacheTotals> {
         self.core.with_sa(|db| Ok(db.read_cache_totals()))
     }
+    /// Addresses the sessions queued for promotion that the compactor has not
+    /// looked at yet (an instantaneous figure).
+    pub fn read_cache_backlog(&self) -> Result<u64> {
+        self.core.with_sa(|db| Ok(db.read_cache_backlog()))
+    }
     /// Whether pinned segments are also locked into memory (`mlock`); off at
     /// open. See [`sal::Allocator::set_mlock_pinned`].
     pub fn set_mlock_pinned(&self, on: bool) -> Result<()> {

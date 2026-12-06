@@ -1173,6 +1173,10 @@ impl Database {
     pub fn read_cache_totals(&self) -> sal::CacheTotals {
         self.alloc.read_cache_totals()
     }
+    /// Addresses queued for promotion and not yet looked at by the compactor.
+    pub fn read_cache_backlog(&self) -> u64 {
+        self.alloc.read_cache_backlog()
+    }
     /// Whether pinned segments are also locked into memory (off at open).
     /// See [`sal::Allocator::set_mlock_pinned`].
     pub fn set_mlock_pinned(&self, on: bool) {

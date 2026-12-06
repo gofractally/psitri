@@ -2770,8 +2770,12 @@ impl Transaction {
     }
     /// [`Transaction::commit`] with the sync of this one commit given by the
     /// caller in place of the database's `sync_mode`. `SyncMode::None`
-    /// publishes with no flush: the commit is visible at once and becomes
-    /// durable with the next commit that flushes. With further roots open,
+    /// publishes with no flush: the commit is visible at once and is as
+    /// durable as an unflushed write is (it survives the death of the
+    /// process, not a power loss). A later commit that flushes does NOT make
+    /// it durable: a sync flushes what that sync closes, in its own segment,
+    /// and the roots file as it is then (C++ `sal/config.hpp`: "durability is
+    /// that of the level each commit was made with"). With further roots open,
     /// each is published with the same `sync`.
     pub fn commit_synced(self, sync: SyncMode) -> Result<()> {
         self.commit_impl(Some(sync)).map(|_| ())

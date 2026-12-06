@@ -797,8 +797,10 @@ impl<'s, 'db> Transaction<'s, 'db> {
     }
     /// [`Transaction::commit_versioned`] synced as `sync` says and not as the
     /// database's `sync_mode` does: `SyncType::None` publishes the root with
-    /// no flush at all (it becomes durable with the next commit that
-    /// flushes).
+    /// no flush at all. Such a commit survives the death of the process, not
+    /// a power loss, and a later commit that flushes does not make it durable
+    /// (C++ `sal/config.hpp`: durability is that of the level each commit was
+    /// made with).
     pub fn commit_versioned_synced(mut self, sync: SyncType) -> Result<u64> {
         if self.failed_inside {
             return Err(Error::InvalidArgument(

@@ -2234,7 +2234,7 @@ fn edit<R>(
     f: impl for<'s, 'db> FnOnce(&mut sa::Transaction<'s, 'db>) -> Result<R>,
 ) -> Result<R> {
     session.with(|state| {
-        let State { ws, txs } = state;
+        let State { ws, txs, .. } = state;
         ws.count_operation(op, 1);
         let tx = txs.get_mut(slot).and_then(Option::as_mut).ok_or_else(ended)?;
         ws.with_transaction(tx, f)
@@ -2322,7 +2322,7 @@ fn edit_cursor(session: &Arc<SessionCore>, slot: usize) -> Result<Cursor> {
 fn edit_subtree(session: &SessionCore, slot: usize, key: &[u8], tree: &Tree) -> Result<()> {
     let sub = tree.root_for(session)?;
     session.with(|state| {
-        let State { ws, txs } = state;
+        let State { ws, txs, .. } = state;
         ws.count_operation(Op::TxnUpsert, 1);
         let tx = txs.get_mut(slot).and_then(Option::as_mut).ok_or_else(ended)?;
         ws.upsert_subtree(tx, key, sub)
@@ -2331,7 +2331,7 @@ fn edit_subtree(session: &SessionCore, slot: usize, key: &[u8], tree: &Tree) -> 
 fn edit_set_root(session: &Arc<SessionCore>, slot: usize, tree: Tree) -> Result<Tree> {
     let new = tree.root_for(session)?;
     let displaced = session.with(|state| {
-        let State { ws, txs } = state;
+        let State { ws, txs, .. } = state;
         let tx = txs.get_mut(slot).and_then(Option::as_mut).ok_or_else(ended)?;
         ws.retain_root(new)?; // the transaction's reference to its new tree
         match ws.exchange_root(tx, new) {
@@ -2412,7 +2412,8 @@ struct Child {
 /// working tree and, for every subtree open at that moment, its key and the
 /// same again.
 struct SavedHandle {
-    working: sa::DetachedSavepoint,
+    /// The slot of the savepoint in the session's state.
+    working: usize,
     children: Vec<(Vec<u8>, SavedHandle)>,
 }
 
@@ -2463,7 +2464,7 @@ fn flush_children(session: &SessionCore, parent: usize, children: &mut Vec<Child
     while let Some(mut child) = children.pop() {
         let done = flush_children(session, child.slot, &mut child.children).and_then(|()| {
             session.with(|state| {
-                let State { ws, txs } = state;
+                let State { ws, txs, .. } = state;
                 if txs.get(child.slot).and_then(Option::as_ref).ok_or_else(ended)?.must_abort() {
                     return Err(must_abort());
                 }
@@ -2488,9 +2489,10 @@ fn flush_children(session: &SessionCore, parent: usize, children: &mut Vec<Child
 }
 fn save_handle(state: &mut State<'_>, slot: usize, children: &[Child]) -> Result<SavedHandle> {
     let working = {
-        let State { ws, txs } = state;
+        let State { ws, txs, .. } = state;
         let tx = txs.get(slot).and_then(Option::as_ref).ok_or_else(ended)?;
-        ws.save_detached(tx)?
+        let savepoint = ws.save_detached(tx)?;
+        state.keep_saved(savepoint)
     };
     let mut saved = SavedHandle { working, children: Vec::with_capacity(children.len()) };
     for c in children {
@@ -2505,7 +2507,10 @@ fn save_handle(state: &mut State<'_>, slot: usize, children: &[Child]) -> Result
     Ok(saved)
 }
 fn release_saved(state: &mut State<'_>, saved: SavedHandle) -> Result<()> {
-    let mut first = state.ws.release_savepoint(saved.working);
+    let mut first = match state.take_saved(saved.working) {
+        Some(savepoint) => state.ws.release_savepoint(savepoint),
+        None => Ok(()), // (the session ended: it gave every savepoint up)
+    };
     for (_, child) in saved.children {
         let done = release_saved(state, child);
         if first.is_ok() {
@@ -2525,12 +2530,15 @@ fn restore_handle(
     children: &mut Vec<Child>,
     saved: SavedHandle,
 ) -> Result<()> {
-    let mut first = {
-        let State { ws, txs } = state;
-        match txs.get_mut(slot).and_then(Option::as_mut) {
-            Some(tx) => ws.rollback_detached(tx, saved.working),
-            None => ws.release_savepoint(saved.working).and(Err(ended())),
+    let mut first = match state.take_saved(saved.working) {
+        Some(savepoint) => {
+            let State { ws, txs, .. } = state;
+            match txs.get_mut(slot).and_then(Option::as_mut) {
+                Some(tx) => ws.rollback_detached(tx, savepoint),
+                None => ws.release_savepoint(savepoint).and(Err(ended())),
+            }
         }
+        None => Err(ended()),
     };
     let mut now = std::mem::take(children);
     for (key, saved_child) in saved.children {
@@ -2792,7 +2800,7 @@ impl Transaction {
         // the view's own reference, taken while the transaction still holds
         // the root's writer
         let root = session.with(|state| {
-            let State { ws, txs } = state;
+            let State { ws, txs, .. } = state;
             let tx = txs.get(slot).and_then(Option::as_ref).ok_or_else(ended)?;
             let root = tx.working_root();
             ws.retain_root(root)?;

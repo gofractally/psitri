@@ -563,3 +563,66 @@ fn frames_and_editors_given_up_leak_nothing() {
     tx.commit().unwrap();
     assert_eq!(settled_objects(&db), 0);
 }
+
+#[test]
+fn references_that_code_never_gives_back_are_given_back_once() {
+    // (not a C++ case: the owned reference's own guarantee: savepoints whose
+    // frames are forgotten are given up when their session ends: once, not
+    // twice and not never)
+    let temp = Scratch::new("acct-forgotten");
+    let db = open(&temp);
+    {
+        let ws = db.start_write_session().unwrap();
+        let mut tx = ws.start_transaction(0).unwrap();
+        for i in 0..2000 {
+            tx.upsert(format!("row{i}").as_bytes(), &[3; 60]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let baseline = settled_objects(&db);
+    for round in 0..10 {
+        let ws = db.start_write_session().unwrap();
+        {
+            let mut tx = ws.start_transaction(0).unwrap();
+            let mut frame = tx.sub_transaction().unwrap();
+            for i in 0..500 {
+                frame.upsert(format!("row{}", i * 3 + round).as_bytes(), &[9; 3000]).unwrap();
+                frame.open_subtree(b"sub").unwrap().upsert(&[i as u8], b"x").unwrap();
+            }
+            let mut inner = frame.sub_transaction().unwrap();
+            inner.upsert(b"inner", b"1").unwrap();
+            // never ended: their destructors do not run
+            std::mem::forget(inner);
+            std::mem::forget(frame);
+            // (The transaction itself is ended: dropped in the first five
+            // rounds, committed in the rest. A transaction handle that is
+            // forgotten keeps its session alive, as any forgotten handle of
+            // a shared object does: not something a reference type can undo.)
+            if round >= 5 {
+                tx.commit().unwrap();
+            }
+        }
+        // the session ends with two savepoints still in it
+        drop(ws);
+        if round < 5 {
+            // nothing was committed: the store holds what it held
+            assert_eq!(settled_objects(&db), baseline, "round {round}");
+        }
+    }
+    // (A committed round leaves a tree of another shape, so its count is not
+    // the baseline's. What says nothing is held back is that giving the
+    // root up leaves nothing at all.)
+    {
+        let ws = db.start_write_session().unwrap();
+        let mut tx = ws.start_transaction(0).unwrap();
+        assert_eq!(tx.get(b"inner").unwrap().as_deref(), Some(b"1".as_slice()));
+        drop(tx.primary().set_root(big::Tree::default()).unwrap());
+        tx.commit().unwrap();
+    }
+    assert_eq!(settled_objects(&db), 0);
+    // the root is free and reads as before
+    let ws = db.start_write_session().unwrap();
+    let mut tx = ws.start_transaction(0).unwrap();
+    tx.upsert(b"after", b"1").unwrap();
+    tx.commit().unwrap();
+}

@@ -41,21 +41,21 @@
 //! session.
 
 use super::{Transaction, WriteSession, VT_SUBTREE};
-use sal::{Error, PtrAddress, Reader, Result, RootWriter, SyncType};
+use sal::{Error, OwnedRef, PtrAddress, Reader, Result, RootWriter, SyncType};
 
 /// A transaction between calls: see the module documentation. It owns one
-/// reference to its working root and, for a root's transaction, the root's
-/// write lock. It must be ended through the session that made it
-/// ([`WriteSession::commit_detached`], [`WriteSession::abort_detached`] or
-/// [`WriteSession::into_root`]); one that is dropped instead gives the root's
-/// write lock back and leaves its working tree allocated until the store is
-/// next recovered.
+/// reference to its working root ([`sal::OwnedRef`]) and, for a root's
+/// transaction, the root's write lock. It is ended through the session that
+/// made it ([`WriteSession::commit_detached`], [`WriteSession::abort_detached`]
+/// or [`WriteSession::into_root`]); one that is dropped instead gives the
+/// root's write lock back, and its working tree is given up by the release
+/// thread (the owned reference posts itself): nothing is leaked.
 #[derive(Debug)]
 pub struct DetachedTransaction<'db> {
     /// The root it commits to; `None` for an editor of a tree that is in no
     /// root (C++ `write_transaction`).
     index: Option<u32>,
-    root: PtrAddress,
+    root: OwnedRef<'db>,
     failed_inside: bool,
     writer: Option<RootWriter<'db>>,
 }
@@ -69,11 +69,11 @@ impl DetachedTransaction<'_> {
     /// reference is the transaction's: a caller that keeps the address takes
     /// its own ([`WriteSession::retain_root`]).
     pub fn working_root(&self) -> PtrAddress {
-        self.root
+        self.root.address()
     }
     /// The address of the working root now; null for an empty tree.
     pub fn root_address(&self) -> PtrAddress {
-        self.root
+        self.root.address()
     }
     /// See [`Transaction::must_abort`].
     pub fn must_abort(&self) -> bool {
@@ -88,13 +88,13 @@ fn must_abort() -> Error {
 }
 
 /// A savepoint of a transaction's working tree
-/// ([`WriteSession::save_detached`]). It owns one reference to that tree,
-/// which [`WriteSession::rollback_detached`] hands back to the transaction and
-/// [`WriteSession::release_savepoint`] gives up: one of the two must be
-/// called, or the tree is kept until the store is next recovered.
+/// ([`WriteSession::save_detached`]). It owns one reference to that tree
+/// ([`sal::OwnedRef`]), which [`WriteSession::rollback_detached`] hands back
+/// to the transaction and [`WriteSession::release_savepoint`] gives up. One
+/// that is dropped instead gives its reference up through the release thread.
 #[must_use]
-pub struct DetachedSavepoint {
-    root: PtrAddress,
+pub struct DetachedSavepoint<'db> {
+    root: OwnedRef<'db>,
     failed_inside: bool,
 }
 
@@ -143,7 +143,7 @@ impl<'db> WriteSession<'db> {
         let (root, writer) = self.ses.start_transaction(index)?;
         Ok(DetachedTransaction {
             index: Some(index),
-            root,
+            root: OwnedRef::adopt(self.ses.allocator(), root),
             failed_inside: false,
             writer: Some(writer),
         })
@@ -152,12 +152,13 @@ impl<'db> WriteSession<'db> {
     /// another thread's transaction is the root's writer
     /// ([`sal::Allocator::wait_root_writer`] waits for it to end).
     pub fn try_begin_detached(&mut self, index: u32) -> Result<Option<DetachedTransaction<'db>>> {
+        let alloc = self.ses.allocator();
         Ok(self
             .ses
             .try_start_transaction(index)?
             .map(|(root, writer)| DetachedTransaction {
                 index: Some(index),
-                root,
+                root: OwnedRef::adopt(alloc, root),
                 failed_inside: false,
                 writer: Some(writer),
             }))
@@ -169,7 +170,7 @@ impl<'db> WriteSession<'db> {
     pub fn edit_detached(&mut self, base: PtrAddress) -> DetachedTransaction<'db> {
         DetachedTransaction {
             index: None,
-            root: base,
+            root: OwnedRef::adopt(self.ses.allocator(), base),
             failed_inside: false,
             writer: None,
         }
@@ -185,26 +186,37 @@ impl<'db> WriteSession<'db> {
     ) -> R {
         struct Lent<'t, 's, 'db> {
             home: &'t mut DetachedTransaction<'db>,
+            alloc: &'db sal::Allocator,
             attached: Transaction<'s, 'db>,
         }
         impl Drop for Lent<'_, '_, '_> {
             fn drop(&mut self) {
-                self.home.root = self.attached.root;
+                // the reference comes home (what `home` holds meanwhile is null)
+                let lent = std::mem::replace(
+                    &mut self.home.root,
+                    OwnedRef::adopt(self.alloc, self.attached.root),
+                );
+                debug_assert!(lent.is_null());
+                let _ = lent.into_raw();
                 self.home.failed_inside = self.attached.failed_inside || std::thread::panicking();
                 self.home.writer = self.attached.writer.take();
                 self.attached.done = true; // the reference goes back to `home`
             }
         }
+        let alloc = self.ses.allocator();
+        // the working tree's reference goes with the attached transaction
+        // for the length of the call
+        let root = std::mem::replace(&mut tx.root, OwnedRef::null(alloc)).into_raw();
         let attached = Transaction {
             ws: self,
             // An editor has no root of its own; nothing in a write uses the index.
             index: tx.index.unwrap_or(0),
-            root: tx.root,
+            root,
             writer: tx.writer.take(),
             failed_inside: tx.failed_inside,
             done: false,
         };
-        let mut lent = Lent { home: tx, attached };
+        let mut lent = Lent { home: tx, alloc, attached };
         f(&mut lent.attached)
     }
     /// C++ `commit()` of a root's transaction; returns the commit's number.
@@ -221,7 +233,7 @@ impl<'db> WriteSession<'db> {
     ) -> Result<u64> {
         let Some(index) = tx.index else {
             // (the working tree is given up: an editor is ended with `into_root`)
-            self.release_root(tx.root)?;
+            tx.root.release(&mut self.ses)?;
             return Err(Error::InvalidArgument(
                 "an editor of a detached tree has no root to commit to".into(),
             ));
@@ -229,7 +241,9 @@ impl<'db> WriteSession<'db> {
         Transaction {
             ws: self,
             index,
-            root: tx.root,
+            // (the transaction owns it from here: commit hands it to the root
+            // record, and its own drop aborts)
+            root: tx.root.into_raw(),
             writer: tx.writer,
             failed_inside: tx.failed_inside,
             done: false,
@@ -242,9 +256,8 @@ impl<'db> WriteSession<'db> {
     /// the tree as it is now, so that nothing written afterwards changes it
     /// (the next write copies what it changes), and remembers whether a write
     /// had already failed inside the transaction.
-    pub fn save_detached(&mut self, tx: &DetachedTransaction<'db>) -> Result<DetachedSavepoint> {
-        self.retain_root(tx.root)?;
-        Ok(DetachedSavepoint { root: tx.root, failed_inside: tx.failed_inside })
+    pub fn save_detached(&mut self, tx: &DetachedTransaction<'db>) -> Result<DetachedSavepoint<'db>> {
+        Ok(DetachedSavepoint { root: tx.root.retained(&self.ses)?, failed_inside: tx.failed_inside })
     }
     /// C++ `tree_handle::restore(savepoint)` (a frame's `abort()`): the
     /// working tree is again the one the savepoint holds; what was written
@@ -254,20 +267,20 @@ impl<'db> WriteSession<'db> {
     pub fn rollback_detached(
         &mut self,
         tx: &mut DetachedTransaction<'db>,
-        savepoint: DetachedSavepoint,
+        savepoint: DetachedSavepoint<'db>,
     ) -> Result<()> {
         let written = std::mem::replace(&mut tx.root, savepoint.root);
         tx.failed_inside = savepoint.failed_inside;
-        self.release_root(written)
+        written.release(&mut self.ses)
     }
     /// A frame's `commit()`: the savepoint is given up and what was written
     /// since stays in the transaction.
-    pub fn release_savepoint(&mut self, savepoint: DetachedSavepoint) -> Result<()> {
-        self.release_root(savepoint.root)
+    pub fn release_savepoint(&mut self, savepoint: DetachedSavepoint<'db>) -> Result<()> {
+        savepoint.root.release(&mut self.ses)
     }
     /// C++ `abort()`: gives the working tree up, then the root's write lock.
     pub fn abort_detached(&mut self, tx: DetachedTransaction<'db>) -> Result<()> {
-        let released = self.release_root(tx.root);
+        let released = tx.root.release(&mut self.ses);
         drop(tx.writer);
         released
     }
@@ -275,7 +288,7 @@ impl<'db> WriteSession<'db> {
     /// publishing anything and hands its working tree over: the address, with
     /// the reference the transaction owned now **the caller's**.
     pub fn into_root(&mut self, tx: DetachedTransaction<'db>) -> PtrAddress {
-        tx.root
+        tx.root.into_raw()
     }
 
     /// C++ `tree_handle::set_root(tree)`: the transaction's working tree
@@ -290,7 +303,8 @@ impl<'db> WriteSession<'db> {
         if tx.failed_inside {
             return Err(must_abort());
         }
-        Ok(std::mem::replace(&mut tx.root, tree))
+        let alloc = self.ses.allocator();
+        Ok(std::mem::replace(&mut tx.root, OwnedRef::adopt(alloc, tree)).into_raw())
     }
     /// C++ `upsert_subtree(key, const tree&)`: stores a share of `tree` under
     /// `key` as a nested tree. `tree` is a root the caller holds a reference

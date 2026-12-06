@@ -86,6 +86,7 @@ pub(crate) struct ReleaseState {
     entries_applied: AtomicU64,
     entries_still_shared: AtomicU64,
     entries_without_location: AtomicU64,
+    errors: AtomicU64,
     passes: AtomicU64,
     idle_passes: AtomicU64,
     busy_nanos: AtomicU64,
@@ -119,6 +120,11 @@ pub struct ReleaseStats {
     /// Entries whose control block had no location (the C++ skips the destroy
     /// silently; not expected).
     pub entries_without_location: u64,
+    /// Releases that failed where there was no caller to tell: on the release
+    /// thread, or of a reference that was dropped. A reference released twice
+    /// shows here (the count was already zero); the C++ stops the process.
+    /// Never expected: a test asserts it is 0.
+    pub release_errors: u64,
     /// Passes of the release thread over the queues, and how many of them
     /// found nothing.
     pub passes: u64,
@@ -148,6 +154,9 @@ impl ReleaseState {
     pub(crate) fn note_without_location(&self) {
         self.entries_without_location.fetch_add(1, Relaxed);
     }
+    pub(crate) fn note_error(&self) {
+        self.errors.fetch_add(1, Relaxed);
+    }
     /// `post_release(adr)`.
     pub(crate) fn post(&self, address: PtrAddress) {
         let mut posted = self.posted.lock().unwrap_or_else(|e| e.into_inner());
@@ -168,6 +177,7 @@ impl ReleaseState {
             entries_applied: self.entries_applied.load(Relaxed),
             entries_still_shared: self.entries_still_shared.load(Relaxed),
             entries_without_location: self.entries_without_location.load(Relaxed),
+            release_errors: self.errors.load(Relaxed),
             passes: self.passes.load(Relaxed),
             idle_passes: self.idle_passes.load(Relaxed),
             busy_nanos: self.busy_nanos.load(Relaxed),
@@ -198,7 +208,9 @@ fn apply_posted(alloc: &Allocator, ses: &mut AllocatorSession<'_>) -> bool {
     for &address in &posted {
         // a shared one is a decrement; a last one is destroyed up to the
         // budget and the rest goes to this session's own queue
-        let _ = ses.release(address);
+        if ses.release(address).is_err() {
+            state.note_error();
+        }
         ses.release_read_lock();
         state.steps.fetch_add(1, Release);
         state.posted_pending.fetch_sub(1, Release);
@@ -281,4 +293,83 @@ pub(crate) fn drain_stopped(alloc: &Allocator) -> crate::Result<()> {
     let mut ids = [PtrAddress(0); BATCH];
     while pass(alloc, &mut ses, &mut ids) {}
     ses.finish()
+}
+
+/// One reference to an object, owned: the Rust counterpart of the C++
+/// `smart_ptr`, so that a reference cannot be kept or lost by accident.
+///
+/// It is given up one of three ways, and only these:
+///
+/// * [`OwnedRef::release`], through a session: the fast path (a shared
+///   reference is a decrement; the last is destroyed up to the session's
+///   inline budget, as [`AllocatorSession::release`] does);
+/// * [`OwnedRef::into_raw`]: the reference is handed to something else that
+///   owns it from then on (a record of a tree, a root, a queue);
+/// * being dropped: the reference is posted to the release thread
+///   ([`Allocator::post_release`]). A destructor has no session to release
+///   through; posting needs none, so a reference that code forgot, or that
+///   an early return or a panic left behind, is still given up. (With no
+///   release thread running it waits until one starts or the store is
+///   closed, which applies everything posted.)
+///
+/// Null is the empty tree: it owns nothing and all three do nothing.
+#[must_use]
+pub struct OwnedRef<'a> {
+    alloc: &'a Allocator,
+    address: PtrAddress,
+}
+
+impl<'a> OwnedRef<'a> {
+    /// Takes over a reference to `address` that the caller holds.
+    pub fn adopt(alloc: &'a Allocator, address: PtrAddress) -> Self {
+        OwnedRef { alloc, address }
+    }
+    /// The empty tree.
+    pub fn null(alloc: &'a Allocator) -> Self {
+        OwnedRef { alloc, address: crate::NULL_PTR_ADDRESS }
+    }
+    /// The object's address. Reading it gives no ownership: whoever keeps the
+    /// address beyond this value's life takes a reference of its own
+    /// ([`OwnedRef::retained`]).
+    #[inline]
+    pub fn address(&self) -> PtrAddress {
+        self.address
+    }
+    pub fn is_null(&self) -> bool {
+        self.address.is_null()
+    }
+    /// One more reference to the same object (C++: a copy of a `smart_ptr`).
+    pub fn retained(&self, ses: &AllocatorSession<'a>) -> crate::Result<OwnedRef<'a>> {
+        if !self.address.is_null() {
+            ses.retain(self.address)?;
+        }
+        Ok(OwnedRef { alloc: self.alloc, address: self.address })
+    }
+    /// Gives the reference up through `ses`, now.
+    pub fn release(self, ses: &mut AllocatorSession<'a>) -> crate::Result<()> {
+        let address = self.into_raw();
+        if address.is_null() {
+            Ok(())
+        } else {
+            ses.release(address)
+        }
+    }
+    /// Hands the reference over: the caller (or what it stores the address
+    /// in) owns it from here.
+    pub fn into_raw(self) -> PtrAddress {
+        let address = self.address;
+        std::mem::forget(self);
+        address
+    }
+}
+impl Drop for OwnedRef<'_> {
+    fn drop(&mut self) {
+        // (post_release ignores null and a store opened read-only)
+        self.alloc.post_release(self.address);
+    }
+}
+impl core::fmt::Debug for OwnedRef<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "OwnedRef({})", self.address.0)
+    }
 }

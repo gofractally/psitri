@@ -264,5 +264,11 @@ pub fn settled_objects(db: &psitri::big::Database) -> u64 {
         "deferred releases still pending: {:?}",
         db.release_stats().unwrap()
     );
+    let stats = db.release_stats().unwrap();
+    assert_eq!(
+        (stats.release_errors, stats.entries_still_shared, stats.entries_without_location),
+        (0, 0, 0),
+        "a deferred release went wrong (a reference released twice shows as an error): {stats:?}"
+    );
     db.object_count().unwrap()
 }

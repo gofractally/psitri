@@ -40,6 +40,10 @@ pub(super) struct State<'db> {
     pub(super) ws: sa::WriteSession<'db>,
     /// Open transactions by slot; the public handles hold the slot's number.
     pub(super) txs: Vec<Option<DetachedTransaction<'db>>>,
+    /// Savepoints of open frames by slot (each owns a reference to a working
+    /// tree: it carries the borrowed lifetime, so it stays here and the
+    /// frame's handle holds the slot's number).
+    pub(super) saved: Vec<Option<sa::DetachedSavepoint<'db>>>,
 }
 
 impl<'db> State<'db> {
@@ -55,6 +59,25 @@ impl<'db> State<'db> {
                 self.txs.len() - 1
             }
         }
+    }
+}
+
+impl<'db> State<'db> {
+    /// Keeps a savepoint and returns its slot.
+    pub(super) fn keep_saved(&mut self, savepoint: sa::DetachedSavepoint<'db>) -> usize {
+        match self.saved.iter().position(Option::is_none) {
+            Some(slot) => {
+                self.saved[slot] = Some(savepoint);
+                slot
+            }
+            None => {
+                self.saved.push(Some(savepoint));
+                self.saved.len() - 1
+            }
+        }
+    }
+    pub(super) fn take_saved(&mut self, slot: usize) -> Option<sa::DetachedSavepoint<'db>> {
+        self.saved.get_mut(slot).and_then(Option::take)
     }
 }
 
@@ -79,6 +102,7 @@ impl OwnedSession {
             state: Some(State {
                 ws,
                 txs: Vec::new(),
+                saved: Vec::new(),
             }),
             _db: db,
         })
@@ -98,6 +122,13 @@ impl OwnedSession {
             return Ok(());
         };
         let mut first = Ok(());
+        // savepoints of frames never ended: given up through the session
+        for savepoint in std::mem::take(&mut state.saved).into_iter().flatten() {
+            let released = state.ws.release_savepoint(savepoint);
+            if first.is_ok() {
+                first = released;
+            }
+        }
         for tx in state.txs.drain(..).flatten() {
             let aborted = state.ws.abort_detached(tx);
             if first.is_ok() {

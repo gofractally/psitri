@@ -769,14 +769,15 @@ impl<'a> AllocatorSession<'a> {
         self.ensure_locked();
         let stats = self.sega.release_state();
         let Ok(cb) = self.cb(address) else {
-            stats.note_without_location();
+            stats.note_error();
             return;
         };
         let pre = cb.load();
         let (last, word) = match cb.release() {
             Ok(r) => r,
             Err(_) => {
-                stats.note_without_location();
+                // the count was already zero: released twice
+                stats.note_error();
                 return;
             }
         };
@@ -801,11 +802,13 @@ impl<'a> AllocatorSession<'a> {
         })();
         match destroyed {
             Ok(()) => stats.note_destroyed(1, true),
-            Err(_) => stats.note_without_location(),
+            Err(_) => stats.note_error(),
         }
         // its children: a budget of their own, the rest to this session's queue
         let spill = stats.running.load(Relaxed);
-        let _ = self.release_cascade(&mut pending, spill, true);
+        if self.release_cascade(&mut pending, spill, true).is_err() {
+            stats.note_error();
+        }
         self.pending = pending;
     }
     /// Gives up the references in `pending` (and what their objects owned,

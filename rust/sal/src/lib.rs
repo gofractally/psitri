@@ -104,7 +104,7 @@ pub use health::{
 pub use location::Location;
 pub use mapped_memory::cache_difficulty::CacheTotals;
 pub use read_cache::PromoteStats;
-pub use release::{ReleaseStats, INLINE_DESTROY_BUDGET};
+pub use release::{OwnedRef, ReleaseStats, INLINE_DESTROY_BUDGET};
 pub use numbers::{PtrAddress, NULL_PTR_ADDRESS};
 pub use recovery::{RecoveryHooks, RecoveryStats};
 

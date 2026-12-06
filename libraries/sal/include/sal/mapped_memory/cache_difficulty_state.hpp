@@ -43,7 +43,11 @@ namespace sal
                 std::chrono::duration_cast<std::chrono::milliseconds>(current_time - _last_update);
             int64_t elapsed_ms = elapsed_time.count();
 
-            int64_t target_ms = _cache_frequency_window.count();
+            // The two settings, each loaded once for the whole update: another
+            // thread may store them meanwhile (configure_cache), and one update
+            // must not see two values of either (gofractally/psitri#53).
+            const int64_t  target_ms   = window_ms_now();
+            const uint64_t cache_bytes = __atomic_load_n(&_total_cache_size, __ATOMIC_RELAXED);
 
             if (elapsed_ms <= 0 || target_ms <= 0)
                return;  // No change if invalid
@@ -53,7 +57,7 @@ namespace sal
             // are approximately proportional to that gap, so adjust the gap by
             // the expected/actual byte ratio instead of creeping by a fixed
             // amount every slice.
-            uint64_t target_bps = target_promoted_bytes_per_sec();
+            uint64_t target_bps = (cache_bytes * 1000) / uint64_t(target_ms);
             if (target_bps == 0)
                return;
 
@@ -151,17 +155,40 @@ namespace sal
 
          void configure_cache(uint64_t cache_bytes, uint64_t frequency_window_sec) noexcept
          {
-            _total_cache_size      = cache_bytes;
-            _cache_frequency_window =
-                std::chrono::milliseconds(frequency_window_sec * 1000);
+            // Any thread, while the compactor runs its updates: atomic stores of
+            // two independent words (see compactor_update_difficulty).
+            __atomic_store_n(&_total_cache_size, cache_bytes, __ATOMIC_RELAXED);
+            __atomic_store_n(window_ms_word(), int64_t(frequency_window_sec * 1000),
+                             __ATOMIC_RELAXED);
+         }
+
+         /**
+          * Compactor thread only. Starts the controller again after the settings
+          * changed: the initial difficulty and a new interval, so that bytes
+          * counted under the old target are not scaled against the new one.
+          */
+         void compactor_restart(time_point current_time = std::chrono::system_clock::now())
+         {
+            _cache_difficulty.store(initial_cache_difficulty, std::memory_order_relaxed);
+            _bytes_promoted_since_last_difficulty_update = 0;
+            _last_update                                 = current_time;
+         }
+         static constexpr uint64_t initial_cache_difficulty =
+             uint64_t(-1) - (uint64_t(-1) / 1024);  // 1 in 1024 probability
+
+         int64_t window_ms_now() const noexcept
+         {
+            return __atomic_load_n(const_cast<cache_difficulty_state*>(this)->window_ms_word(),
+                                   __ATOMIC_RELAXED);
          }
 
          uint64_t target_promoted_bytes_per_sec() const noexcept
          {
-            const auto window_ms = _cache_frequency_window.count();
+            const auto window_ms = window_ms_now();
             if (window_ms <= 0)
                return 0;
-            return (_total_cache_size * 1000) / uint64_t(window_ms);
+            return (__atomic_load_n(&_total_cache_size, __ATOMIC_RELAXED) * 1000) /
+                   uint64_t(window_ms);
          }
 
          void compactor_policy_satisfied_bytes(
@@ -255,6 +282,12 @@ namespace sal
            * to changes in probability of access.
            */
          std::chrono::milliseconds _cache_frequency_window{60000};
+         /// The window's count, as the word the atomic builtins take.
+         int64_t* window_ms_word() noexcept
+         {
+            static_assert(sizeof(std::chrono::milliseconds) == sizeof(int64_t));
+            return reinterpret_cast<int64_t*>(&_cache_frequency_window);
+         }
 
          std::atomic<uint64_t>                              total_cache_policy_satisfied_bytes{0};
          std::atomic<uint64_t>                              total_promoted_bytes{0};

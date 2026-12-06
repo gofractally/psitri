@@ -265,3 +265,67 @@ TEST_CASE("disabled read cache does not enqueue sampled reads", "[sal][read_cach
 
    fs::remove_all(path);
 }
+
+TEST_CASE("the read cache's settings change while the store is open", "[sal][read_cache]")
+{
+   auto path = temp_dir("sal_read_cache_settings_test");
+
+   sal::runtime_config cfg;
+   cfg.enable_read_cache        = false;
+   cfg.max_pinned_cache_size_mb = 32;
+   cfg.sync_mode                = sal::sync_type::mprotect;
+
+   {
+      sal::allocator alloc(path, cfg, false);
+      alloc.register_type_ops<cache_test_node>();
+      alloc.start_background_threads();  // allocations require the segment provider
+      alloc.stop_compactor_thread();     // this test drains the promotion queue itself
+      auto ses = alloc.create_session();
+      auto adr = ses->alloc<cache_test_node>(uint32_t{64}, sal::alloc_hint{});
+      ses->sync(sal::sync_type::mprotect, cfg);
+
+      const auto was = alloc.get_read_cache_settings();
+      CHECK(was == sal::allocator::read_cache_settings{false, cfg.read_cache_window_sec, 32});
+      // a window of 0 is refused and nothing changes
+      CHECK_THROWS_AS(alloc.set_read_cache_settings({true, 0, 32}), std::invalid_argument);
+      CHECK(alloc.get_read_cache_settings() == was);
+
+      auto& state = alloc._mapped_state->_cache_difficulty_state;
+      state._cache_difficulty.store(0, std::memory_order_relaxed);
+      auto& queue = alloc._mapped_state->_session_data.rcache_queue(ses->get_session_num());
+      auto  read_twice = [&]
+      {
+         for (int i = 0; i < 2; ++i)
+         {
+            auto lock = ses->lock();
+            auto ref  = ses->get_ref<cache_test_node>(adr);
+            (void)ref;
+         }
+      };
+      read_twice();
+      CHECK(queue.usage() == 0);  // off: no read is sampled
+
+      // on, a window of ten minutes, room for two pinned segments
+      const sal::allocator::read_cache_settings on{true, 600, 64};
+      alloc.set_read_cache_settings(on);
+      CHECK(alloc.get_read_cache_settings() == on);
+      CHECK(state.target_promoted_bytes_per_sec() == (64ull << 20) / 600);
+      read_twice();
+      CHECK(queue.usage() == 1);  // sampled at once
+
+      // the compactor's next pass starts the controller again: the difficulty
+      // this test had set to 0 is the initial one
+      (void)alloc.compactor_promote_rcache_data(*ses);
+      CHECK(queue.usage() == 0);
+      CHECK(state.get_cache_difficulty() ==
+            sal::mapped_memory::cache_difficulty_state::initial_cache_difficulty);
+
+      // the same settings again ask for no restart
+      state._cache_difficulty.store(7, std::memory_order_relaxed);
+      alloc.set_read_cache_settings(on);
+      (void)alloc.compactor_promote_rcache_data(*ses);
+      CHECK(state.get_cache_difficulty() == 7);
+   }
+
+   fs::remove_all(path);
+}

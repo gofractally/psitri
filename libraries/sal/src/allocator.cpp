@@ -1859,11 +1859,25 @@ namespace sal
           _mapped_state->next_clear_read_bit_position.load(std::memory_order_relaxed);
 
       // Loop until thread should exit (yield returns false)
-      while (thread.yield(milliseconds(10)))
+      while (true)
       {
+         // With the read cache off no read sets a bit, so there is nothing to
+         // clear: the thread waits and looks again a few times a second (the
+         // cache can be turned on while the store is open).
+         const bool cache_on =
+             __atomic_load_n(&_mapped_state->_config.enable_read_cache, __ATOMIC_RELAXED);
+         if (!thread.yield(milliseconds(cache_on ? 10 : 250)))
+            break;
+         if (!cache_on)
+            continue;
          time_point current_time      = high_resolution_clock::now();
          uint32_t   max_address_count = _ptr_alloc.current_max_address_count();
-         uint32_t   window_time_sec   = _mapped_state->_config.read_cache_window_sec;
+         if (max_address_count == 0)
+            continue;
+         // (never 0: the divisions below are by the window. set_read_cache_settings
+         // refuses 0; a configuration given at open may hold it.)
+         uint64_t window_time_sec = std::max<uint64_t>(
+             1, __atomic_load_n(&_mapped_state->_config.read_cache_window_sec, __ATOMIC_RELAXED));
          double elapsed_seconds = std::chrono::duration<double>(current_time - start_time).count();
 
          double elapsed_round     = uint64_t(elapsed_seconds / window_time_sec);
@@ -1976,9 +1990,15 @@ namespace sal
          {
             try
             {
-               compactor_promote_rcache_data(sesr);
+               // The read cache off: nothing of it is done (no queue is looked at,
+               // the controller does not tick, no room is asked for).
+               const bool cache_on = __atomic_load_n(&_mapped_state->_config.enable_read_cache,
+                                                     __ATOMIC_RELAXED);
+               if (cache_on)
+                  compactor_promote_rcache_data(sesr);
                compact_pinned_segment(sesr, &thread);
-               compactor_promote_rcache_data(sesr);
+               if (cache_on)
+                  compactor_promote_rcache_data(sesr);
                compact_unpinned_segment(sesr, &thread);
                compact_deadest_segments(sesr, &thread);
             }
@@ -2162,6 +2182,9 @@ namespace sal
    bool allocator::compactor_promote_rcache_data(allocator_session& ses)
    {
       bool        more_work = false;
+      // the settings changed: nothing measured under the old ones counts
+      if (_cache_restart.exchange(false, std::memory_order_relaxed))
+         _mapped_state->_cache_difficulty_state.compactor_restart();
       ptr_address read_ids[1024];
       uint64_t    oldest_hot_vage = uint64_t(-1);
       uint64_t    newest_hot_vage = 0;
@@ -3216,6 +3239,31 @@ namespace sal
       __atomic_store_n(&cfg.compact_pinned_unused_threshold_mb, uint8_t(pinned_mb),
                        __ATOMIC_RELAXED);
    }
+   void allocator::set_read_cache_settings(const read_cache_settings& settings)
+   {
+      if (settings.window_sec == 0)
+         throw std::invalid_argument("sal: the read cache's window is 0 seconds");
+      if (_read_only)
+         throw std::logic_error(
+             "sal: the store is open read-only: its configuration cannot be changed");
+      std::lock_guard<std::mutex> one(_cache_settings_mx);
+      if (get_read_cache_settings() == settings)
+         return;
+      auto& cfg = _mapped_state->_config;
+      __atomic_store_n(&cfg.max_pinned_cache_size_mb, settings.pinned_cache_mb, __ATOMIC_RELAXED);
+      __atomic_store_n(&cfg.read_cache_window_sec, settings.window_sec, __ATOMIC_RELAXED);
+      _mapped_state->_cache_difficulty_state.configure_cache(
+          settings.pinned_cache_mb * 1024ULL * 1024ULL, settings.window_sec);
+      _cache_restart.store(true, std::memory_order_relaxed);
+      __atomic_store_n(&cfg.enable_read_cache, settings.enabled, __ATOMIC_RELAXED);
+   }
+   allocator::read_cache_settings allocator::get_read_cache_settings() const noexcept
+   {
+      const auto& cfg = _mapped_state->_config;
+      return {__atomic_load_n(&cfg.enable_read_cache, __ATOMIC_RELAXED),
+              __atomic_load_n(&cfg.read_cache_window_sec, __ATOMIC_RELAXED),
+              __atomic_load_n(&cfg.max_pinned_cache_size_mb, __ATOMIC_RELAXED)};
+   }
    allocator::compact_thresholds_mb allocator::get_compact_thresholds() const noexcept
    {
       const auto& cfg = _mapped_state->_config;
@@ -3955,7 +4003,8 @@ namespace sal
       // Resolve effective max_count from the (already RLIMIT-capped) config.
       // If 0, mlock would never succeed — skip the attempt entirely.
       const int max_count =
-          _mapped_state->_config.max_pinned_cache_size_mb / (segment_size / 1024 / 1024);
+          __atomic_load_n(&_mapped_state->_config.max_pinned_cache_size_mb, __ATOMIC_RELAXED) /
+          (segment_size / 1024 / 1024);
       if (pin && max_count > 0)
       {
          // if it is not already mlocked, mlock it
@@ -4024,7 +4073,8 @@ namespace sal
 
       int mlocked_count = provider_state.mlock_segments.count();
       int max_count =
-          _mapped_state->_config.max_pinned_cache_size_mb / (segment_size / 1024 / 1024);
+          __atomic_load_n(&_mapped_state->_config.max_pinned_cache_size_mb, __ATOMIC_RELAXED) /
+          (segment_size / 1024 / 1024);
 
       if (mlocked_count <= max_count)
          return;

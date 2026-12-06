@@ -749,6 +749,10 @@ namespace sal
       // compactor thread iterates it (compactor_promote_rcache_data) — an unsynchronized
       // RMW vs read torn the bitmap, corrupting the segment set (TSan-confirmed race).
       mutable std::mutex       _mlock_segments_mx;
+      // The read cache's settings were changed (set_read_cache_settings): the
+      // compactor, which owns the controller's interval, starts it again.
+      std::atomic<bool>        _cache_restart{false};
+      std::mutex               _cache_settings_mx;  // one change at a time
       std::mutex               _utility_mx;   // sessionless SYNC release (serialized session)
       allocator_session_ptr    _utility_ses{nullptr};
       bool                     _utility_init = false;
@@ -1029,6 +1033,35 @@ namespace sal
       void set_compact_thresholds(uint32_t unpinned_mb, uint32_t pinned_mb);
       /// The thresholds in force, as configured (MiB).
       compact_thresholds_mb get_compact_thresholds() const noexcept;
+
+      /// The read cache's settings (set_read_cache_settings).
+      struct read_cache_settings
+      {
+         bool     enabled         = false;  ///< reads are sampled, the hot is promoted
+         uint64_t window_sec      = 0;      ///< not 0
+         uint64_t pinned_cache_mb = 0;      ///< 32 per pinned segment
+         bool     operator==(const read_cache_settings&) const = default;
+      };
+      /**
+       * Change the read cache's settings of an open store: whether reads are
+       * sampled, the window over which the pinned cache's budget is spent on
+       * promotions and after which a read's mark is cleared, and the pinned
+       * cache's size. The Rust port has the same function.
+       *
+       * Any thread, while sessions read and the compactor runs: each value is one
+       * atomic word of the mapped configuration. In force: sampling at once; the
+       * window at the sweep's next pass; the budget at the provider's next pass
+       * (pinned segments over a smaller budget are unlocked, oldest first). A
+       * change starts the promotion controller again (the initial difficulty, a
+       * new interval), on the compactor's thread.
+       *
+       * A window of 0 throws std::invalid_argument and nothing is changed; on a
+       * store opened read-only: std::logic_error. The budget is not capped by
+       * RLIMIT_MEMLOCK here: a segment that cannot be locked is not pinned and
+       * is counted (failed_mlock_regions).
+       */
+      void set_read_cache_settings(const read_cache_settings& settings);
+      read_cache_settings get_read_cache_settings() const noexcept;
       /// The same in bytes of freed space, as sal::qualifies takes them
       /// (sal::compact_threshold_bytes of each).
       compact_thresholds compact_thresholds_now() const noexcept

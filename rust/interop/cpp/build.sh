@@ -38,6 +38,16 @@ srcs="$here/psitri_interop_gen.cpp $root/libraries/sal/src/block_allocator.cpp \
 build() {  # name, flags
    name=$1; shift
    objs=""
+   # A header newer than an object makes every object stale: objects built
+   # against different versions of a class do not agree on its layout (the
+   # generator then aborts at run time, e.g. "mutex lock failed").
+   for o in "$out/$name".*.o; do
+      [ -f "$o" ] || continue
+      if [ -n "$(find "$root/libraries" "$here" -name '*.hpp' -newer "$o" -print -quit)" ]; then
+         rm -f "$out/$name".*.o
+         break
+      fi
+   done
    for s in $srcs; do
       o="$out/$name.$(basename "$s" .cpp).o"
       objs="$objs $o"

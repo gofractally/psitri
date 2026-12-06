@@ -292,7 +292,8 @@ namespace sal
       auto  cread = cb.load(std::memory_order_acquire);
       auto  ptr   = reinterpret_cast<T*>(_block_base_ptr + *cread.loc().offset());
       assert(int(T::type_id) == int(alloc_header::type_id) or int(T::type_id) == int(ptr->type()));
-      if (_sega._mapped_state->_config.enable_read_cache && cread.ref > 0 &&
+      if (__atomic_load_n(&_sega._mapped_state->_config.enable_read_cache, __ATOMIC_RELAXED) &&
+          cread.ref > 0 &&
           is_read_only(cread.loc()) && should_cache(adr, ptr->size()) &&
           cb.try_mark_read_cache_pending())
       {

@@ -2080,6 +2080,22 @@ impl WriteSession {
         })?;
         Ok((Tree::of(&self.core, held), version))
     }
+    /// Seals what this session has built: everything it has written since
+    /// its last sync (the trees of its detached editors included) becomes
+    /// read-only and, as `sync` says, durable. Nothing is published.
+    ///
+    /// For a tree built by [`WriteSession::start_write_transaction`] that
+    /// ANOTHER session is going to store under a key and commit. That
+    /// commit flushes what its own session wrote, not what this one did: a
+    /// tree handed over without this would be referenced by a durable commit
+    /// while its own pages were never flushed, and a power loss could leave
+    /// the reference pointing at nothing. (A tree that a commit of this
+    /// session published is sealed by that commit, at the commit's level.)
+    /// Within one process the hand-over is safe without it: a tree someone
+    /// else holds is never changed in place.
+    pub fn sync(&self, sync: SyncMode) -> Result<()> {
+        self.core.with(|state| state.ws.sync_session(sync))
+    }
     /// A transaction on root `root` that is never committed: for work that
     /// is expected to be thrown away (a speculative run). It reads the root
     /// as committed now, with its own writes over it, takes no writer (any
@@ -3311,6 +3327,48 @@ impl RangeReader for RootEditor<'_> {
 
 // ── the editor of a tree in no root ────────────────────────────────────────────
 
+/// A savepoint of a [`WriteTransaction`] ([`WriteTransaction::sub_transaction`]).
+/// It is the editor for as long as it lives; it ends with
+/// [`EditorFrame::commit`] or [`EditorFrame::abort`]; dropped, it aborts.
+pub struct EditorFrame<'t> {
+    editor: &'t mut WriteTransaction,
+    saved: Option<usize>,
+}
+impl EditorFrame<'_> {
+    /// Keeps what was written since the frame was made.
+    pub fn commit(mut self) -> Result<()> {
+        match self.saved.take() {
+            Some(saved) => self.editor.end_frame(saved, true),
+            None => Ok(()),
+        }
+    }
+    /// Gives up what was written since the frame was made.
+    pub fn abort(mut self) -> Result<()> {
+        match self.saved.take() {
+            Some(saved) => self.editor.end_frame(saved, false),
+            None => Ok(()),
+        }
+    }
+}
+impl std::ops::Deref for EditorFrame<'_> {
+    type Target = WriteTransaction;
+    fn deref(&self) -> &WriteTransaction {
+        self.editor
+    }
+}
+impl std::ops::DerefMut for EditorFrame<'_> {
+    fn deref_mut(&mut self) -> &mut WriteTransaction {
+        self.editor
+    }
+}
+impl Drop for EditorFrame<'_> {
+    fn drop(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            let _ = self.editor.end_frame(saved, false);
+        }
+    }
+}
+
 /// C++ `write_transaction`: an editor of a detached tree
 /// (`start_write_transaction(create_temporary_tree())`, or of a copy of a tree
 /// someone holds). Reads reflect its writes; [`WriteTransaction::get_tree`]
@@ -3381,6 +3439,34 @@ impl WriteTransaction {
     /// A cursor on the tree as edited so far.
     pub fn snapshot_cursor(&self) -> Result<Cursor> {
         edit_cursor(&self.session, self.slot()?)
+    }
+    /// A savepoint of this editor's tree, as [`Transaction::sub_transaction`]
+    /// is of a root's transaction: writes go through the frame, which keeps
+    /// them ([`EditorFrame::commit`]) or puts the tree back as it was
+    /// ([`EditorFrame::abort`], or a drop). Frames nest. This is what a block
+    /// built on a detached tree uses for each of its transactions.
+    pub fn sub_transaction(&mut self) -> Result<EditorFrame<'_>> {
+        let slot = self.slot()?;
+        let saved = self.session.with(|state| {
+            let State { ws, txs, .. } = state;
+            let tx = txs.get(slot).and_then(Option::as_ref).ok_or_else(ended)?;
+            let savepoint = ws.save_detached(tx)?;
+            Ok(state.keep_saved(savepoint))
+        })?;
+        Ok(EditorFrame { editor: self, saved: Some(saved) })
+    }
+    fn end_frame(&mut self, saved: usize, keep: bool) -> Result<()> {
+        let slot = self.slot;
+        self.session.with(|state| {
+            let Some(savepoint) = state.take_saved(saved) else {
+                return Ok(()); // (the session ended: it gave every savepoint up)
+            };
+            let State { ws, txs, .. } = state;
+            match slot.and_then(|slot| txs.get_mut(slot)).and_then(Option::as_mut) {
+                Some(tx) if !keep => ws.rollback_detached(tx, savepoint),
+                _ => ws.release_savepoint(savepoint),
+            }
+        })
     }
     /// C++ `get_tree()`: ends the editor and hands its tree over.
     pub fn get_tree(mut self) -> Result<Tree> {

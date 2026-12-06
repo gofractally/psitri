@@ -374,6 +374,13 @@ impl<'db> WriteSession<'db> {
             }
         }
     }
+    /// C++ `allocator_session::sync(st)`: everything this session has
+    /// allocated or changed since its last sync becomes read-only and, as
+    /// `sync` says, durable. Nothing is published. See
+    /// [`sal::AllocatorSession::sync`].
+    pub fn sync_session(&mut self, sync: SyncType) -> Result<()> {
+        self.ses.sync(sync, &[])
+    }
     /// The `sync_mode` the database was opened with (what `commit` applies).
     pub fn sync_mode(&self) -> SyncType {
         self.sync

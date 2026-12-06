@@ -36,7 +36,7 @@ target_compile_options(sal
         -Wall 
         -Wextra
         -Werror
-        -Wno-vla-cxx-extension
+        $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-vla-cxx-extension>
 )
 
 # Debug definitions

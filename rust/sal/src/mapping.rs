@@ -27,6 +27,42 @@ pub struct Mapping {
 unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 
+/// Whether a writer holds the store in `dir` (its exclusive lock on the
+/// `header` file). False when there is no store there.
+pub fn store_lock_held(dir: &Path) -> bool {
+    let Ok(file) = File::open(dir.join("header")) else {
+        return false;
+    };
+    // SAFETY: flock on a descriptor this function owns; given back when
+    // `file` is dropped.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK);
+    }
+    false
+}
+/// Waits until no writer holds the store in `dir`, or `timeout` has passed;
+/// true when none does.
+///
+/// For whoever opens a store right after its writer process was killed or
+/// has exited: the operating system gives a dead process's file locks up
+/// when the last reference to its open files is dropped, and that can be an
+/// instant AFTER the process has been reaped (Linux finishes closing the
+/// files of an exiting task from a work queue). An open made in that
+/// instant is refused with [`Error::Locked`] although nobody holds the
+/// store. A node that restarts itself after a crash should wait here first.
+pub fn wait_store_unlocked(dir: &Path, timeout: std::time::Duration) -> bool {
+    let end = std::time::Instant::now() + timeout;
+    loop {
+        if !store_lock_held(dir) {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 impl Mapping {
     /// Opens `path` read-only, takes the shared lock, maps the whole file.
     pub fn open_read_only(path: &Path) -> Result<Mapping> {

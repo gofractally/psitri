@@ -1188,6 +1188,12 @@ fn run_child(scratch: &Path, stage: &str, env: &[(&str, u64)], timeout_s: u64) -
         }
         std::thread::sleep(Duration::from_millis(5));
     };
+    // (a child that died can leave the store locked for an instant after it
+    // has been reaped: see `sal::wait_store_unlocked`)
+    assert!(
+        big::Database::wait_unlocked(&scratch.join("db"), Duration::from_secs(10)),
+        "the store of the child of stage {stage} stayed locked"
+    );
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     // (the harness's "test child ... " may stand before a note)
     for note in log.lines().filter_map(|l| l.find("subtree sessions: ").map(|at| &l[at..])) {

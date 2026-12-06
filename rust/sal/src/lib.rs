@@ -105,6 +105,7 @@ pub use location::Location;
 pub use mapped_memory::cache_difficulty::CacheTotals;
 pub use read_cache::PromoteStats;
 pub use release::{OwnedRef, ReleaseStats, INLINE_DESTROY_BUDGET};
+pub use mapping::{store_lock_held, wait_store_unlocked};
 pub use numbers::{PtrAddress, NULL_PTR_ADDRESS};
 pub use recovery::{RecoveryHooks, RecoveryStats};
 

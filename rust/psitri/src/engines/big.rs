@@ -967,6 +967,13 @@ impl Database {
     pub fn close(self) -> Result<()> {
         self.core.close()
     }
+    /// Waits until no writer holds the store in `dir` or `timeout` has passed;
+    /// true when none does. To be called before opening a store whose writer
+    /// process has just died or exited: its lock can outlive it by an instant
+    /// ([`sal::wait_store_unlocked`]).
+    pub fn wait_unlocked(dir: &Path, timeout: Duration) -> bool {
+        sal::wait_store_unlocked(dir, timeout)
+    }
     /// C++ `database::closed_cleanly(dir)`: whether the store in `dir` was
     /// closed by its last read-write owner.
     pub fn closed_cleanly(dir: &Path) -> bool {

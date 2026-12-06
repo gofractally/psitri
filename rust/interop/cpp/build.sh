@@ -22,9 +22,9 @@ if [ -z "${UCC_INCLUDE:-}" ]; then
                "$tree/CMakeCache.txt" | grep -v '^$' | head -1 || true)
       [ -n "$src" ] && [ -d "$src/include" ] && UCC_INCLUDE=$src/include
    fi
-   # a copy CMake fetched into any build tree of this checkout
+   # the copy CMake fetched for this checkout (vendor/ucc), or into a build tree
    if [ -z "${UCC_INCLUDE:-}" ]; then
-      for d in "$root"/build/*/_deps/ucc-src/include "$root"/build/_deps/ucc-src/include; do
+      for d in "$root"/vendor/ucc/include "$root"/build/*/_deps/ucc-src/include "$root"/build/_deps/ucc-src/include; do
          [ -f "$d/ucc/typed_int.hpp" ] && { UCC_INCLUDE=$d; break; }
       done
    fi
@@ -32,7 +32,7 @@ if [ -z "${UCC_INCLUDE:-}" ]; then
 fi
 [ -f "$UCC_INCLUDE/ucc/typed_int.hpp" ] || {
    echo "ucc headers not found in $UCC_INCLUDE" >&2
-   echo "set UCC_INCLUDE to a ucc include directory, or configure a CMake build tree under $root/build first (it fetches ucc into <tree>/_deps/ucc-src)" >&2
+   echo "set UCC_INCLUDE to a ucc include directory, or configure a CMake build tree first (it fetches ucc into $root/vendor/ucc)" >&2
    exit 1
 }
 mkdir -p "$out"

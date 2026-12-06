@@ -283,6 +283,11 @@ fn run_and_kill(
     };
     std::thread::sleep(Duration::from_millis(delay));
     child.kill();
+    // (the dead writer's lock can outlive it by an instant)
+    assert!(
+        sal::wait_store_unlocked(&dir.join("db"), Duration::from_secs(10)),
+        "{what}: the store of a killed writer stayed locked"
+    );
     assert!(
         sal::shutdown_record::read(&dir.join("db")) != sal::shutdown_record::ShutdownState::Clean,
         "{what}: a killed writer left a store marked clean"

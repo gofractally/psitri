@@ -263,6 +263,13 @@ fn run_and_kill(dir: &Path, seed: u64, sync: &str, r: &mut Rng, what: &str) -> V
     };
     std::thread::sleep(Duration::from_millis(delay));
     child.kill();
+    // (the dead writer's lock can outlive it by an instant: see
+    // `sal::wait_store_unlocked`. Found on Linux, where the read-only open
+    // below was refused as locked in most runs.)
+    assert!(
+        big::Database::wait_unlocked(&dir.join("db"), Duration::from_secs(10)),
+        "{what}: the store of a killed writer stayed locked"
+    );
     assert!(
         !big::Database::closed_cleanly(&dir.join("db")),
         "{what}: a killed writer left a store marked clean"

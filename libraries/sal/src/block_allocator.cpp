@@ -566,7 +566,14 @@ namespace sal
          if (_testing_fail_count.compare_exchange_strong(n, n - 1, std::memory_order_acq_rel))
          {
             if (extend && _testing_fail_partial.load(std::memory_order_relaxed))
-               (void)::ftruncate(_fd, static_cast<off_t>(offset + len / 3));
+            {
+               // (a test's partial extension: whether it succeeds does not matter,
+               // the refusal below is what is reported. An `if`, not a `(void)`
+               // cast: GCC's warn_unused_result is not silenced by the cast.)
+               if (::ftruncate(_fd, static_cast<off_t>(offset + len / 3)) != 0)
+               {
+               }
+            }
             return refused_extension(offset, extend,
                                      _testing_fail_errno.load(std::memory_order_relaxed));
          }

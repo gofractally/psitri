@@ -29,7 +29,7 @@ target_include_directories(sal_hybrid_alloc
         $<INSTALL_INTERFACE:include>)
 target_link_libraries(sal_hybrid_alloc PUBLIC ucc)
 target_compile_features(sal_hybrid_alloc PUBLIC cxx_std_23)
-target_compile_options(sal_hybrid_alloc PRIVATE -Wno-vla-cxx-extension)
+target_compile_options(sal_hybrid_alloc PRIVATE $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-vla-cxx-extension>)
 
 if(BUILD_TESTS)
     enable_testing()

@@ -1099,6 +1099,9 @@ namespace sal_art_ref::radix
       // Live count is exact only once the background release thread has drained — releases of
       // a sole-referenced object are deferred to it. Tests poll this to a quiescent point.
       uint64_t pending_releases() const { return _alloc->total_pending_releases(); }
+      // Flushes to the device since the store was opened (see
+      // sal::allocator::commit_flushes).
+      uint64_t commit_flushes() const noexcept { return _alloc->commit_flushes(); }
 
       // ── gated wide-stem feature ────────────────────────────────────────────────
       // When off (default), the growth algorithm only builds setlist_u8 → the engine is
@@ -5725,11 +5728,58 @@ namespace sal_art_ref::radix
          // the shared lock and never wait behind the writer's tree work. SAL's table IS the
          // published-root storage — no engine-side index, no engine lock (psitri's pattern).
          // The table's previous root releases on scope exit.
-         void publish(uint32_t idx, root_ptr w)
+         void publish(uint32_t idx, root_ptr w, sal::sync_type sync)
          {
             auto old = _t->_ses->set_root<sal::alloc_header>(sal::root_object_number(idx),
-                                                             std::move(w), _t->sync_mode());
+                                                             std::move(w), sync);
             SAL_CRASH_POINT("commit:old_root_held");
+         }
+         // commit() and commit_tree(): `published`, when given, receives the primary
+         // root's tree as this commit publishes it, with a reference of its own. The
+         // reference is taken before the root is published and so before the root's
+         // writer is given up: a writer already waiting for the root cannot commit
+         // between this commit and the tree handed back.
+         void commit_impl(sal::sync_type sync, tree* published)
+         {
+            if (!_open) return;
+            if (must_abort())
+            {
+               abort();
+               _t->throw_failed_inside("the transaction has been aborted and nothing of it is "
+                                       "published");
+            }
+            // Flush every root bottom-up first: a flush can throw (a subtree that cannot be
+            // written back, an allocation). Only when every root's final tree exists is any
+            // of them published, so a commit that throws has published nothing; it leaves
+            // the transaction aborted, because the flushed handles are spent.
+            root_ptr                                   primary;
+            std::vector<std::pair<uint32_t, root_ptr>> extras;
+            try
+            {
+               extras.reserve(_extra.size());
+               primary = _primary.flush();
+               for (auto& [i, h] : _extra)
+                  extras.emplace_back(i, h->flush());
+            }
+            catch (...)
+            {
+               abort();
+               throw;
+            }
+            SAL_CRASH_POINT("commit:flushed");
+            if (published)
+               *published = tree(_t, root_ptr(primary));  // retains; the writer is held
+            publish(_primary_idx, std::move(primary), sync);
+            for (auto& [i, w] : extras)
+            {
+               SAL_CRASH_POINT("commit:between_roots");
+               publish(i, std::move(w), sync);
+            }
+            SAL_CRASH_POINT("commit:published");
+            _extra.clear();
+            _open = false;
+            unlock_roots();
+            SAL_CRASH_POINT("commit:unlocked");
          }
 
         public:
@@ -5829,45 +5879,29 @@ namespace sal_art_ref::radix
          /// transaction may hold a tree that is neither the one before that write nor
          /// the one after, and can only be aborted.
          bool must_abort() const noexcept { return _open && _t->failed_inside() != _failed_at_start; }
-         void commit()
+         /// Publishes the working tree as the root, synced as the database's sync mode
+         /// says. With further roots open (open_root) each is published in turn.
+         void commit() { commit_impl(_t->sync_mode(), nullptr); }
+         /// commit() with the sync of this one commit given by the caller in place of
+         /// the database's sync mode. sync_type::none publishes with no flush: the
+         /// commit is visible at once and becomes durable with the next commit that
+         /// flushes. With further roots open, each is published with the same `sync`.
+         void commit(sal::sync_type sync) { commit_impl(sync, nullptr); }
+         /// commit(), handing back the tree it published: the read-only view of the
+         /// primary root as of this commit. The tree's reference is taken from the
+         /// transaction while it still holds the root's writer, so no other commit can
+         /// come between this one and the tree returned (get_root() after a commit can
+         /// be given a later writer's tree). It is what to store under a key of another
+         /// root as this commit's snapshot (upsert_subtree). An empty tree when the
+         /// transaction had already ended, or when it published an empty root.
+         tree commit_tree() { return commit_tree(_t->sync_mode()); }
+         /// commit_tree() with the sync of this commit given by the caller
+         /// (commit(sal::sync_type)).
+         tree commit_tree(sal::sync_type sync)
          {
-            if (!_open) return;
-            if (must_abort())
-            {
-               abort();
-               _t->throw_failed_inside("the transaction has been aborted and nothing of it is "
-                                       "published");
-            }
-            // Flush every root bottom-up first: a flush can throw (a subtree that cannot be
-            // written back, an allocation). Only when every root's final tree exists is any
-            // of them published, so a commit that throws has published nothing; it leaves
-            // the transaction aborted, because the flushed handles are spent.
-            root_ptr                                   primary;
-            std::vector<std::pair<uint32_t, root_ptr>> extras;
-            try
-            {
-               extras.reserve(_extra.size());
-               primary = _primary.flush();
-               for (auto& [i, h] : _extra)
-                  extras.emplace_back(i, h->flush());
-            }
-            catch (...)
-            {
-               abort();
-               throw;
-            }
-            SAL_CRASH_POINT("commit:flushed");
-            publish(_primary_idx, std::move(primary));
-            for (auto& [i, w] : extras)
-            {
-               SAL_CRASH_POINT("commit:between_roots");
-               publish(i, std::move(w));
-            }
-            SAL_CRASH_POINT("commit:published");
-            _extra.clear();
-            _open = false;
-            unlock_roots();
-            SAL_CRASH_POINT("commit:unlocked");
+            tree published;
+            commit_impl(sync, &published);
+            return published;
          }
          void abort() noexcept
          {
@@ -8329,6 +8363,12 @@ namespace sal_art_ref::radix
          return _engine.underlying_allocator().get_read_cache_settings();
       }
       void sync(sal::sync_type st = sal::sync_type::msync_sync) { _engine.sync(st); }
+      /// How many times this process flushed the store to the device since it was
+      /// opened, by commits and by sync(). It goes up with every commit that flushes
+      /// (by more than one: a count of flushes, not of commits) and stays as it was
+      /// for a commit at a sync level below msync_sync, which publishes without
+      /// flushing: transaction::commit(sal::sync_type::none).
+      uint64_t commit_flushes() const noexcept { return _engine.commit_flushes(); }
       /// Whether the store at `dir` was closed by its last read-write owner, without
       /// opening it. False means a read-only open will refuse it and the next
       /// read-write open will recover it.

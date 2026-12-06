@@ -462,6 +462,7 @@ namespace sal
       {
          if (st < sync_type::msync_sync)
             return;
+         _commit_flushes.fetch_add(1, std::memory_order_relaxed);
 
          // we don't msync() the _block_alloc because that is done
          // on a session-by-session basis, but we still need to fsync() it
@@ -987,6 +988,16 @@ namespace sal
          ::sal::testing::writes_failed_inside.fetch_add(1, std::memory_order_relaxed);
 #endif
       }
+      /// How many times this process flushed the store to the device since it was
+      /// opened: calls of sync() at msync_sync or above. A commit at such a level makes
+      /// them (one once it has written its sync header, one once the root is stored),
+      /// so the count goes up with every commit that flushes; a commit at a lower
+      /// level publishes without flushing and leaves it as it was. A count of
+      /// flushes, not of commits.
+      uint64_t commit_flushes() const noexcept
+      {
+         return _commit_flushes.load(std::memory_order_relaxed);
+      }
       /// Segments writers and removes took without holding a promise for them: by a
       /// session that announces nothing (ensure_write_space is the engine's to call), or
       /// by a write that outgrew what it announced.
@@ -1188,6 +1199,7 @@ namespace sal
       std::atomic<int64_t>  _testing_free_disk{-1};
       std::atomic<uint64_t> _refusals_inside_writes{0};
       std::atomic<uint64_t> _unannounced_takes{0};
+      std::atomic<uint64_t> _commit_flushes{0};
       std::atomic<uint64_t> _background_deferrals{0};
       std::atomic<size_t>   _deadest_window{64};
       std::atomic<uint64_t> _testing_free_disk_at_size{0};

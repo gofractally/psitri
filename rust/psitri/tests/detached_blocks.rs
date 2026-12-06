@@ -282,3 +282,57 @@ fn a_fork_database_built_this_way_reopens_as_it_was() {
     key.extend_from_slice(b"history");
     assert_eq!(contents(subtree_of(&forks, &key).snapshot_cursor().unwrap()), models.1);
 }
+
+#[test]
+fn a_speculative_block_is_the_same_path_abandoned() {
+    // validation of a block that is not kept: built exactly as a kept one
+    // is, on clones of the parent's trees, and then dropped where the kept
+    // one is appended. Nothing of it is left, and the parent is as it was.
+    let temp = Scratch::new("detached-speculative");
+    let db = open(&temp, OpenMode::CreateOnly);
+    let ws = db.start_write_session().unwrap();
+    let mut models = (Model::new(), Model::new());
+    let parent = build_block(
+        &ws,
+        (ws.create_temporary_tree().unwrap(), ws.create_temporary_tree().unwrap()),
+        &mut models,
+        1,
+        b'a',
+        1,
+    );
+    {
+        let mut tx = ws.start_transaction(FORKS).unwrap();
+        tx.upsert_subtree(&block_key(1, b'a', "objective"), &parent.0).unwrap();
+        tx.upsert_subtree(&block_key(1, b'a', "history"), &parent.1).unwrap();
+        tx.commit().unwrap();
+    }
+    drop(parent);
+    let baseline = settled_objects(&db);
+    // several at once, on other threads, while this one appends nothing
+    let runs: Vec<_> = (0..4u64)
+        .map(|n| {
+            let db = db.clone();
+            let mut scratch_models = models.clone();
+            std::thread::spawn(move || {
+                let ws = db.start_write_session().unwrap();
+                let forks = ws.get_root(FORKS).unwrap();
+                let parent = (
+                    subtree_of(&forks, &block_key(1, b'a', "objective")),
+                    subtree_of(&forks, &block_key(1, b'a', "history")),
+                );
+                drop(forks);
+                let built = build_block(&ws, parent, &mut scratch_models, 2, b'a', 100 + n);
+                // read back as built, then abandoned
+                assert_eq!(contents(built.0.snapshot_cursor().unwrap()), scratch_models.0);
+                drop(built);
+            })
+        })
+        .collect();
+    for r in runs {
+        r.join().unwrap();
+    }
+    assert_eq!(settled_objects(&db), baseline, "nothing of an abandoned block is left");
+    let forks = ws.get_root(FORKS).unwrap();
+    assert_eq!(contents(subtree_of(&forks, &block_key(1, b'a', "objective")).snapshot_cursor().unwrap()), models.0);
+    assert_eq!(contents(subtree_of(&forks, &block_key(1, b'a', "history")).snapshot_cursor().unwrap()), models.1);
+}

@@ -1474,4 +1474,131 @@ mod tests {
         let _ = std::fs::remove_file(roots_after(5));
         let _ = std::fs::remove_file(roots_after(COMMITS - 1));
     }
+
+    /// A store that flushes its commits, with one root flushed and another
+    /// only ever committed with `SyncType::None` (a node that flushes the
+    /// commit of its chain and nothing else), after a power loss. The C++ twin
+    /// is `sync_end_tests.cpp`, "power loss with one root flushed and another
+    /// only ever committed with none".
+    ///
+    /// One session:
+    ///
+    /// ```text
+    /// root 1 = 11, none
+    /// root 0 = a1, fsync      (the roots file is copied here)
+    /// root 1 = 12, none
+    /// root 1 = 13, none
+    /// ```
+    ///
+    /// then a copy of the store, recovered as after a power loss with only
+    /// what the sync headers vouch for, as the engine does for a store opened
+    /// with a flushing sync mode:
+    ///
+    /// * nothing lost: both roots at their newest commit;
+    /// * the bytes from the object of `12` on lost, the roots file the copy
+    ///   taken at the flushed commit: root 1 is at `11`;
+    /// * the same bytes lost and the roots file as it is (it names `13`):
+    ///   what the operating system leaves when it has written the roots page
+    ///   back and not yet the data pages. Recovery that tolerates a root with
+    ///   nothing behind it gives root 1 back EMPTY (not at `11`: an older
+    ///   record does not override a newer one). Recovery that does not
+    ///   tolerate it, which is the engine's setting, REFUSES THE STORE.
+    ///
+    /// The last line is recorded here as what happens, not as what should:
+    /// the truncation was written for stores where every commit flushes.
+    #[test]
+    fn power_loss_with_one_root_flushed_and_another_only_ever_committed_with_none() {
+        let (dir, alloc) = end_store("mixed-sync");
+        let image = dir.with_extension("image");
+        let roots_at_flush = dir.with_extension("roots-at-flush");
+        let seg;
+        let (start_12, start_13);
+        {
+            let mut ses = AllocatorSession::new(&alloc).unwrap();
+            let mut commit = |root: u32, byte: u8, st: SyncType| -> (u32, u32) {
+                let a = ses.alloc(HeaderType(5), 256, &[], filled(byte)).unwrap();
+                let at = place(&alloc, &ses, a);
+                let (_, writer) = ses.start_transaction(root).unwrap();
+                ses.transaction_commit(writer, a, st).unwrap();
+                at
+            };
+            let (s11, _) = commit(1, 0x11, SyncType::None);
+            let (sa1, _) = commit(0, 0xA1, SyncType::Fsync);
+            std::fs::copy(dir.join("roots"), &roots_at_flush).unwrap();
+            let (s12, p12) = commit(1, 0x12, SyncType::None);
+            let (s13, p13) = commit(1, 0x13, SyncType::None);
+            assert!(s11 == sa1 && sa1 == s12 && s12 == s13, "one segment");
+            assert!(p13 > p12);
+            seg = s12;
+            (start_12, start_13) = (p12, p13);
+            ses.finish().unwrap();
+        }
+        let make_image = |roots_of_the_flush: bool, lose_the_tail: bool| {
+            let _ = std::fs::remove_dir_all(&image);
+            copy_tree(&dir, &image);
+            if roots_of_the_flush {
+                std::fs::copy(&roots_at_flush, image.join("roots")).unwrap();
+            }
+            if lose_the_tail {
+                use std::os::unix::fs::FileExt;
+                let segs = std::fs::OpenOptions::new().write(true).open(image.join("segs")).unwrap();
+                // from the object of 12 to well past the header of 13's commit
+                let len = (start_13 - start_12) as usize + 4096;
+                segs.write_all_at(&vec![0; len], seg as u64 * SEGMENT_SIZE + start_12 as u64)
+                    .unwrap();
+            }
+        };
+        // What roots 0 and 1 hold after the recovery (the byte each object is
+        // filled with; 0: no root), or the recovery's refusal.
+        let roots_after = |strict: bool| -> std::result::Result<(u8, u8), String> {
+            let mut a =
+                Allocator::open_read_write(&image, end_config(), OpenMode::OpenExisting, Box::new(Plain))
+                    .unwrap();
+            let hooks = RecoveryHooks {
+                truncate_unsynced_tails: true,
+                fail_on_unresolved: strict,
+                ..RecoveryHooks::default()
+            };
+            let out = match a.recover_from_power_loss(&hooks) {
+                Err(e) => Err(e.to_string()),
+                Ok(_) => {
+                    let ses = AllocatorSession::new(&a).unwrap();
+                    let byte = |root: u32| {
+                        let at = ses.get_root(root).unwrap();
+                        if at.is_null() {
+                            return 0;
+                        }
+                        let bytes = &ses.resolve(at).unwrap().bytes()[AllocHeader::SIZE..];
+                        assert!(bytes.iter().all(|b| *b == bytes[0]), "root {root} is whole");
+                        bytes[0]
+                    };
+                    let out = (byte(0), byte(1));
+                    drop(ses);
+                    Ok(out)
+                }
+            };
+            let _ = a.close();
+            out
+        };
+        for strict in [false, true] {
+            // nothing lost
+            make_image(false, false);
+            assert_eq!(roots_after(strict), Ok((0xA1, 0x13)), "nothing lost, strict {strict}");
+            // the tail lost, the roots file of the flushed commit
+            make_image(true, true);
+            assert_eq!(roots_after(strict), Ok((0xA1, 0x11)), "older roots file, strict {strict}");
+        }
+        // the tail lost, the roots file ahead of it
+        make_image(false, true);
+        assert_eq!(roots_after(false), Ok((0xA1, 0)));
+        make_image(false, true);
+        let refused = roots_after(true).expect_err("KNOWN: the engine's setting refuses this store");
+        assert!(refused.contains("root 1 names an object that is not in any segment"), "{refused}");
+
+        alloc.close().unwrap();
+        for p in [&dir, &image] {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        let _ = std::fs::remove_file(&roots_at_flush);
+    }
 }

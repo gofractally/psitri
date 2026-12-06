@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -147,6 +148,10 @@ namespace
       uint64_t magic       = 0;
       bool     body_intact = false;
       uint64_t passed_over = 0;
+      // for a failure's report (gofractally/psitri#57): the roots the recovered
+      // image holds, and which one was looked at
+      std::string roots;
+      uint32_t    index = 0;
    };
    // (`of`: the root that holds this address; null: root 0)
    recovered recover_image(const fs::path& image, bool power_loss = false,
@@ -165,11 +170,14 @@ namespace
       out.passed_over = a.recovery_passed_over();
       auto     ses    = a.create_session();
       uint32_t index  = 0;
-      if (of != sal::null_ptr_address)
-         for (uint32_t i = 0; i < 64; ++i)
-            if (auto root = ses->get_root<torn_test_node>(sal::root_object_number(i));
-                root && root.address() == of)
+      for (uint32_t i = 0; i < 64; ++i)
+         if (auto root = ses->get_root<torn_test_node>(sal::root_object_number(i)); root)
+         {
+            out.roots += " " + std::to_string(i) + ":" + std::to_string(*root.address());
+            if (of != sal::null_ptr_address && root.address() == of)
                index = i;
+         }
+      out.index = index;
       if (const auto* node = root_node(a, *ses, index))
       {
          out.found       = true;
@@ -238,6 +246,9 @@ TEST_CASE("a compactor that dies before it has written a copy leaves nothing rec
    // behind it, whatever the destination held: zeros, or the bytes of a copy the
    // compactor had made there and given back.)
    const auto r = recover_image(g_image, false, g_copied.load());
+   INFO("object being copied when the image was taken: " << *g_copied.load()
+        << "; roots of the recovered image (index:address):" << r.roots
+        << "; root looked at: " << r.index << "; copies passed over: " << r.passed_over);
    REQUIRE(r.found);
    CHECK(r.magic == live_magic);
    CHECK(r.body_intact);

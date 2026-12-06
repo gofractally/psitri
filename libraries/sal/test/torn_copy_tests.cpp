@@ -114,6 +114,10 @@ namespace
    fs::path                      g_store;
    fs::path                      g_image;
    std::atomic<bool>             g_image_taken{false};
+   // The copy of the store is complete. (g_image_taken is set when the copy BEGINS,
+   // so that only the first copy of a live object takes one: a test that goes on
+   // when it sees that flag changes the store while its files are still being read.)
+   std::atomic<bool>             g_image_done{false};
    std::atomic<sal::ptr_address> g_copied{sal::null_ptr_address};  // the object being copied
    void                          take_image(const torn_test_node* being_copied)
    {
@@ -121,6 +125,7 @@ namespace
          return;
       g_copied = being_copied->address();
       copy_store(g_store, g_image);
+      g_image_done = true;
    }
 
    sal::runtime_config quiet_config()
@@ -197,6 +202,7 @@ TEST_CASE("a compactor that dies before it has written a copy leaves nothing rec
    fs::remove_all(g_image);
    fs::create_directories(g_store);
    g_image_taken = false;
+   g_image_done  = false;
    {
       // A compactor that takes any segment with a megabyte of dead space.
       auto cfg                                 = quiet_config();
@@ -230,12 +236,16 @@ TEST_CASE("a compactor that dies before it has written a copy leaves nothing rec
 
       // (bounded: a compactor that never comes fails the test, it does not hang it)
       const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-      while (!g_image_taken && std::chrono::steady_clock::now() < give_up)
+      // Until the image is COMPLETE, not until it was begun: the roots are cleared
+      // below, and an image whose roots file is read after that has no roots
+      // (gofractally/psitri#57: on a slower machine the copy of the files, about
+      // 100 MB, outlasted the 50 ms that follow, in every full run of the suite).
+      while (!g_image_done && std::chrono::steady_clock::now() < give_up)
          std::this_thread::sleep_for(std::chrono::milliseconds(5));
       // let the copy that was in progress finish before the store is closed
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
       g_at_copy = nullptr;
-      REQUIRE(g_image_taken);
+      REQUIRE(g_image_done);
       for (uint32_t r = 0; r < live_roots; ++r)
          (void)ses->set_root(sal::root_object_number(r), sal::smart_ptr<torn_test_node>(),
                              sal::sync_type::none);

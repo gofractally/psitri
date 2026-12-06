@@ -5,12 +5,15 @@
 //! * The fork database is a top root: `<height>/<fork>/objective` and
 //!   `<height>/<fork>/history` hold a block's trees, `head` names the head.
 //! * A block is built by a thread with its own session: it takes its
-//!   parent's two trees out of the fork database, edits copy-on-write clones
-//!   of them with detached editors (a frame for each of the block's
-//!   transactions, kept or given up), seals what it wrote, and hands the two
-//!   trees over.
-//! * One short transaction on the fork database stores the new trees under
-//!   the block's key.
+//!   parent's two trees out of the fork database and edits copy-on-write
+//!   clones of them with detached editors (a frame for each of the block's
+//!   transactions, kept or given up). Nobody else edits those clones: a tree
+//!   with one writer is a temporary tree set whole as a value, and only a
+//!   tree that several writers read, modify and write is a top root.
+//! * The builder itself then appends its block: one short transaction on
+//!   the fork database that stores its two trees under the block's key. The
+//!   commit syncs what that session wrote, the trees included: there is no
+//!   separate sync and no hand-over to another session.
 //! * A head-state top root is a read cache: set to the head's objective
 //!   tree when the head moves, so a reader finds the head in one lookup.
 mod common;
@@ -93,10 +96,8 @@ fn build_block(
             models.1.insert(k, v);
         }
     }
-    let out = (state.get_tree().unwrap(), history.get_tree().unwrap());
-    // sealed before anyone else stores them
-    ws.sync(SyncMode::None).unwrap();
-    out
+    let _ = ws;
+    (state.get_tree().unwrap(), history.get_tree().unwrap())
 }
 
 #[test]
@@ -155,12 +156,14 @@ fn two_forks_are_built_at_once_and_appended_in_one_short_transaction() {
 
     let collector = db.start_write_session().unwrap();
     for height in 1..=heights {
-        // both forks' builders start together, each from its own parent
+        // both forks' builders start together, each from its own parent, and
+        // each appends its own block: two short transactions on the fork
+        // database, one after the other, in whichever order they arrive
         let go = Arc::new(Barrier::new(2));
         let builders: Vec<_> = [b'a', b'b']
             .into_iter()
             .map(|fork| {
-                let (db, go) = (db.clone(), go.clone());
+                let (db, go, published) = (db.clone(), go.clone(), published.clone());
                 let mut m = models[&(height - 1, fork)].clone();
                 std::thread::spawn(move || {
                     let ws = db.start_write_session().unwrap();
@@ -173,49 +176,47 @@ fn two_forks_are_built_at_once_and_appended_in_one_short_transaction() {
                     go.wait();
                     let (state, history) =
                         build_block(&ws, parent, &mut m, height, fork, (height as u64) << 8 | fork as u64);
-                    // the builder goes on writing in the same session after the hand-over
+                    // the append: the only time a root's writer is held
+                    {
+                        let mut tx = ws.start_transaction(FORKS).unwrap();
+                        tx.upsert_subtree(&block_key(height, fork, "objective"), &state).unwrap();
+                        tx.upsert_subtree(&block_key(height, fork, "history"), &history).unwrap();
+                        // (the model first: a reader that sees the commit finds its model)
+                        published.lock().unwrap().insert((height, fork), m.clone());
+                        tx.commit().unwrap();
+                    }
+                    // the builder goes on writing in the same session afterwards
                     let mut scratch = ws.start_write_transaction(ws.adopt(&state.clone().share())).unwrap();
                     for i in 0..200u32 {
                         scratch.upsert(format!("acct{i:04}").as_bytes(), b"scribbled over").unwrap();
                     }
                     drop(scratch);
-                    (fork, state.share(), history.share(), m)
+                    (fork, state.share(), m)
                 })
             })
             .collect();
         let built: Vec<_> = builders.into_iter().map(|b| b.join().unwrap()).collect();
-        // the short critical section: one transaction appends both forks' blocks
-        let mut tx = collector.start_transaction(FORKS).unwrap();
-        for (fork, state, history, _) in &built {
-            tx.upsert_subtree(&block_key(height, *fork, "objective"), &collector.adopt(state)).unwrap();
-            tx.upsert_subtree(&block_key(height, *fork, "history"), &collector.adopt(history)).unwrap();
-        }
         // the head alternates between the forks; old blocks are pruned
         let head_fork = if height % 2 == 0 { b'a' } else { b'b' };
-        tx.upsert(b"head", &block_key(height, head_fork, "")).unwrap();
-        if height > 4 {
-            for fork in [b'a', b'b'] {
-                for what in ["objective", "history"] {
-                    assert_eq!(tx.remove(&block_key(height - 5, fork, what)).unwrap(), 0);
-                }
-            }
-        }
         {
-            // (the models first: a reader that sees the commit finds its model)
-            let mut p = published.lock().unwrap();
-            for (fork, _, _, m) in &built {
-                p.insert((height, *fork), m.clone());
-            }
+            let mut tx = collector.start_transaction(FORKS).unwrap();
+            tx.upsert(b"head", &block_key(height, head_fork, "")).unwrap();
             if height > 4 {
+                for fork in [b'a', b'b'] {
+                    for what in ["objective", "history"] {
+                        assert_eq!(tx.remove(&block_key(height - 5, fork, what)).unwrap(), 0);
+                    }
+                }
+                let mut p = published.lock().unwrap();
                 p.remove(&(height - 5, b'a'));
                 p.remove(&(height - 5, b'b'));
             }
-            tx.commit_synced(SyncMode::None).unwrap();
+            tx.commit().unwrap();
         }
         // the head cache: the head's objective tree, as a top root of its own
         let head_state = built.iter().find(|b| b.0 == head_fork).unwrap().1.clone();
         collector.set_root(HEAD_CACHE, &collector.adopt(&head_state)).unwrap();
-        for (fork, _, _, m) in built {
+        for (fork, _, m) in built {
             models.insert((height, fork), m);
         }
         assert_eq!(

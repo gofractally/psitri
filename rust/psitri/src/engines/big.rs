@@ -2080,19 +2080,16 @@ impl WriteSession {
         })?;
         Ok((Tree::of(&self.core, held), version))
     }
-    /// Seals what this session has built: everything it has written since
-    /// its last sync (the trees of its detached editors included) becomes
-    /// read-only and, as `sync` says, durable. Nothing is published.
+    /// Syncs this session without publishing anything: everything it has
+    /// written since its last sync (the trees of its detached editors
+    /// included) becomes read-only and, as `sync` says, durable.
     ///
-    /// For a tree built by [`WriteSession::start_write_transaction`] that
-    /// ANOTHER session is going to store under a key and commit. That
-    /// commit flushes what its own session wrote, not what this one did: a
-    /// tree handed over without this would be referenced by a durable commit
-    /// while its own pages were never flushed, and a power loss could leave
-    /// the reference pointing at nothing. (A tree that a commit of this
-    /// session published is sealed by that commit, at the commit's level.)
-    /// Within one process the hand-over is safe without it: a tree someone
-    /// else holds is never changed in place.
+    /// NOT needed in the usual pattern, and not to be called there: a
+    /// session that builds a tree and then stores it itself (a transaction
+    /// on a root, `upsert_subtree`, `commit`) has it synced by that commit,
+    /// which syncs everything the session wrote. This exists only for a tree
+    /// that a DIFFERENT session is going to store and commit: that commit
+    /// vouches for what its own session wrote, not for the builder's.
     pub fn sync(&self, sync: SyncMode) -> Result<()> {
         self.core.with(|state| state.ws.sync_session(sync))
     }

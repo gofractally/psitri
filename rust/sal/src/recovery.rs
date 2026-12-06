@@ -1506,6 +1506,9 @@ mod tests {
     ///
     /// The last line is recorded here as what happens, not as what should:
     /// the truncation was written for stores where every commit flushes.
+    /// What should happen, and the rest of the power-loss work it belongs to
+    /// (durable roots named at open, a compacted segment held until a flush),
+    /// is gofractally/psibase#2432: deferred, not built.
     #[test]
     fn power_loss_with_one_root_flushed_and_another_only_ever_committed_with_none() {
         let (dir, alloc) = end_store("mixed-sync");

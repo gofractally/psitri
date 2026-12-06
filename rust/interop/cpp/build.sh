@@ -22,9 +22,19 @@ if [ -z "${UCC_INCLUDE:-}" ]; then
                "$tree/CMakeCache.txt" | grep -v '^$' | head -1 || true)
       [ -n "$src" ] && [ -d "$src/include" ] && UCC_INCLUDE=$src/include
    fi
+   # a copy CMake fetched into any build tree of this checkout
+   if [ -z "${UCC_INCLUDE:-}" ]; then
+      for d in "$root"/build/*/_deps/ucc-src/include "$root"/build/_deps/ucc-src/include; do
+         [ -f "$d/ucc/typed_int.hpp" ] && { UCC_INCLUDE=$d; break; }
+      done
+   fi
    : "${UCC_INCLUDE:=$HOME/gofractally/ucc/include}"
 fi
-[ -f "$UCC_INCLUDE/ucc/typed_int.hpp" ] || { echo "ucc headers not found in $UCC_INCLUDE" >&2; exit 1; }
+[ -f "$UCC_INCLUDE/ucc/typed_int.hpp" ] || {
+   echo "ucc headers not found in $UCC_INCLUDE" >&2
+   echo "set UCC_INCLUDE to a ucc include directory, or configure a CMake build tree under $root/build first (it fetches ucc into <tree>/_deps/ucc-src)" >&2
+   exit 1
+}
 mkdir -p "$out"
 CXX=${CXX:-c++}
 inc="-I$root/libraries/psitri_api/include -I$root/libraries/adb/include \

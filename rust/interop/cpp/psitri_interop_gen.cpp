@@ -250,6 +250,28 @@ namespace
       }
    }
 
+   // PSITRI_INTEROP_READ_CACHE=1: the writers open with the read cache on and a
+   // pinned cache of two segments, and with a difficulty at which every sampled
+   // read of a small object is a candidate, so that promotions and pinning
+   // happen in stores as small as the tests'. (The Rust tests' writers do the same.)
+   inline bool read_cache_rounds()
+   {
+      const char* v = std::getenv("PSITRI_INTEROP_READ_CACHE");
+      return v && *v && *v != '0';
+   }
+   inline void read_cache_config(engine::config& cfg)
+   {
+      if (!read_cache_rounds())
+         return;
+      cfg.enable_read_cache        = true;
+      cfg.max_pinned_cache_size_mb = 64;
+   }
+   inline void read_cache_opened(database& db)
+   {
+      if (read_cache_rounds())
+         db.underlying_allocator().set_read_cache_difficulty(0);
+   }
+
    struct store
    {
       fs::path                               dir;
@@ -259,7 +281,9 @@ namespace
       void open()
       {
          engine::config cfg;
+         read_cache_config(cfg);
          db = database::open(dir, psitri::open_mode::create_or_open, cfg);
+         read_cache_opened(*db);
          ws = db->start_write_session();
       }
       void close()
@@ -1009,7 +1033,9 @@ namespace
          // every commit to have synced: the store is opened as a durable one)
          if (recovery == sal::recovery_mode::power_loss)
             cfg.sync_mode = sal::sync_type::fsync;
+         read_cache_config(cfg);
          auto db = database::open(dir, psitri::open_mode::open_existing, cfg, recovery);
+         read_cache_opened(*db);
          if (db->recovery_performed() != recovery)
             throw std::runtime_error(std::string(name) + " did not run");
          {

@@ -12,17 +12,37 @@ pub struct Store {
     pub dir: PathBuf,
     db: Option<Database>,
 }
+/// `PSITRI_INTEROP_READ_CACHE=1`: the writers open with the read cache on and
+/// a pinned cache of two segments, at a difficulty at which every sampled
+/// read of a small object is a candidate (the generator's writers do the
+/// same), so that promotions and pinning happen in stores this small.
+pub fn read_cache_rounds() -> bool {
+    std::env::var("PSITRI_INTEROP_READ_CACHE").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+fn open_store(dir: &Path, mode: OpenMode) -> Database {
+    if !read_cache_rounds() {
+        return Database::open(dir, mode).unwrap();
+    }
+    let cfg = sal::RuntimeConfig {
+        enable_read_cache: 1,
+        max_pinned_cache_size_mb: 64,
+        ..sal_art_ref::default_config()
+    };
+    let db = Database::open_with_options(dir, mode, cfg, Default::default()).unwrap();
+    db.allocator().set_read_cache_difficulty(0);
+    db
+}
 impl Store {
     pub fn create(dir: &Path) -> Store {
         Store {
             dir: dir.to_path_buf(),
-            db: Some(Database::open(dir, OpenMode::CreateNew).unwrap()),
+            db: Some(open_store(dir, OpenMode::CreateNew)),
         }
     }
     pub fn open(dir: &Path) -> Store {
         Store {
             dir: dir.to_path_buf(),
-            db: Some(Database::open(dir, OpenMode::OpenExisting).unwrap()),
+            db: Some(open_store(dir, OpenMode::OpenExisting)),
         }
     }
     pub fn db(&mut self) -> &mut Database {
@@ -37,7 +57,7 @@ impl Store {
     }
     pub fn reopen(&mut self) {
         self.db.take().unwrap().close().unwrap();
-        self.db = Some(Database::open(&self.dir, OpenMode::OpenExisting).unwrap());
+        self.db = Some(open_store(&self.dir, OpenMode::OpenExisting));
     }
     pub fn close(mut self) {
         self.db.take().unwrap().close().unwrap();

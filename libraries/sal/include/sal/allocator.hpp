@@ -1062,6 +1062,14 @@ namespace sal
        */
       void set_read_cache_settings(const read_cache_settings& settings);
       read_cache_settings get_read_cache_settings() const noexcept;
+      /// Sets the read cache's difficulty (tests, and a tool that wants every
+      /// read, or none, to be a candidate); the controller moves it from there.
+      /// The Rust port has the same function.
+      void set_read_cache_difficulty(uint64_t difficulty) noexcept
+      {
+         _mapped_state->_cache_difficulty_state._cache_difficulty.store(
+             difficulty, std::memory_order_relaxed);
+      }
       /// The same in bytes of freed space, as sal::qualifies takes them
       /// (sal::compact_threshold_bytes of each).
       compact_thresholds compact_thresholds_now() const noexcept

@@ -535,3 +535,137 @@ TEST_CASE("a commit that writes nothing after its segment closed is recovered fr
    }
    fs::remove_all(image);
 }
+
+// The node's sync rule in a store that syncs (fsync or full): one root (the fork
+// database) is committed at the store's level, every other root (node-local data, a
+// cache of the head) only ever with sync_type::none. A commit with none writes its sync
+// header and its root record and flushes neither, so after a power loss either may be
+// missing, and the roots file, which the operating system writes back when it likes
+// and which the flushing commit of the OTHER root syncs whole, can name a commit of the
+// unflushed root whose object never reached the disk.
+//
+// What is required then: the store opens, the flushed root is at its last flushed
+// commit, and the unflushed root is at SOME commit that is whole (or empty): older
+// than the newest is accepted, a store that does not open is not.
+TEST_CASE("power loss with one root flushed and another only ever committed with none",
+          "[sal][sync][recovery][power_loss][mixed]")
+{
+   temp_store     dir("power_loss_mixed");
+   const fs::path image = dir.path.string() + "_image";
+   uint32_t       seg   = 0;
+   uint32_t       lost_from = 0;  // where the first object after the flushing commit starts
+   uint32_t       lost_to   = 0;  // the end of what was written after it
+   const fs::path roots_at_flush = dir.path.string() + "_roots_at_flush";
+   {
+      sal::allocator a(dir.path, config(), false);
+      a.register_type_ops<end_node>();
+      a.start_background_threads();
+      auto ses    = a.create_session();
+      auto commit = [&](uint32_t root, uint64_t magic, sal::sync_type st)
+      {
+         const auto adr = ses->alloc<end_node>(uint32_t(256), sal::alloc_hint{}, magic);
+         const auto loc = a.resolve(adr).second;
+         seg            = *loc.segment();
+         (void)ses->set_root(sal::root_object_number(root), sal::smart_ptr<end_node>(ses, adr), st);
+         return uint32_t(loc.segment_offset());
+      };
+      commit(1, 0x11, sal::sync_type::none);   // node-local, unflushed
+      commit(0, 0xA1, sal::sync_type::fsync);  // the block: flushes the file, syncs the roots file
+      fs::copy_file(dir.path / "roots", roots_at_flush, fs::copy_options::overwrite_existing);
+      lost_from = commit(1, 0x12, sal::sync_type::none);
+      lost_to   = commit(1, 0x13, sal::sync_type::none) + 384;
+      copy_store(dir.path, image);
+   }
+   const fs::path segs    = image / "segs";
+   const uint64_t in_file = uint64_t(seg) * SEG;
+   struct outcome
+   {
+      bool        opened = false;
+      std::string error;
+      uint64_t    root0 = 0, root1 = 0;
+      bool        intact0 = false, intact1 = false;
+   };
+   auto recover = [&](bool fail_on_unresolved)
+   {
+      outcome o;
+      try
+      {
+         sal::allocator                 a(image, config(), false);
+         sal::allocator::recovery_hooks hooks;
+         hooks.restart_threads         = false;
+         hooks.truncate_unsynced_tails = true;
+         hooks.fail_on_unresolved      = fail_on_unresolved;  // the Large Engine sets it
+         a.set_recovery_hooks(hooks);
+         a.register_type_ops<end_node>();
+         a.recover_from_power_loss();
+         auto ses  = a.create_session();
+         auto read = [&](uint32_t r, uint64_t& magic, bool& intact)
+         {
+            auto root = ses->get_root<end_node>(sal::root_object_number(r));
+            if (!root)
+               return;
+            const auto* node = static_cast<const end_node*>(a.resolve(root.address()).first);
+            magic            = node->magic;
+            intact           = node->body_intact();
+         };
+         read(0, o.root0, o.intact0);
+         read(1, o.root1, o.intact1);
+         o.opened = true;
+      }
+      catch (const std::exception& e)
+      {
+         o.error = e.what();
+      }
+      return o;
+   };
+   auto require_acceptable = [&](const char* what, const outcome& o)
+   {
+      INFO(what << ": " << (o.opened ? "opened" : o.error) << ", root 0 = " << std::hex << o.root0
+                << ", root 1 = " << o.root1);
+      std::printf("%-58s %s root0=%llx root1=%llx\n", what,
+                  o.opened ? "opened" : ("REFUSED: " + o.error).c_str(),
+                  (unsigned long long)o.root0, (unsigned long long)o.root1);
+      CHECK(o.opened);
+      if (!o.opened)
+         return;
+      CHECK(o.root0 == 0xA1);
+      CHECK(o.intact0);
+      CHECK((o.root1 == 0 || o.root1 == 0x11 || o.root1 == 0x12 || o.root1 == 0x13));
+      CHECK((o.root1 == 0 || o.intact1));
+   };
+   for (const bool strict : {false, true})
+   {
+      const std::string mode = strict ? " (fail_on_unresolved)" : "";
+      // nothing lost: every commit is whole in the file
+      copy_store(dir.path, image);
+      require_acceptable(("nothing lost" + mode).c_str(), recover(strict));
+      // everything after the flushing commit is lost, the roots file too
+      copy_store(dir.path, image);
+      fs::copy_file(roots_at_flush, image / "roots", fs::copy_options::overwrite_existing);
+      overwrite(segs, in_file + lost_from, std::vector<char>(lost_to - lost_from, 0));
+      require_acceptable(("data and roots file lost after the flush" + mode).c_str(), recover(strict));
+      // the data after the flushing commit is lost and the roots file is NOT: it names
+      // the newest commit of root 1, whose object is gone
+      copy_store(dir.path, image);
+      overwrite(segs, in_file + lost_from, std::vector<char>(lost_to - lost_from, 0));
+      const auto ahead = recover(strict);
+      if (!strict)
+         require_acceptable("data lost, roots file ahead of it", ahead);  // root 1 comes back empty
+      else
+      {
+         // KNOWN, and not what is required above: with fail_on_unresolved, which the
+         // Large Engine sets, the store does not open ("root 1 names an object that is
+         // not in any segment"). Power-loss recovery was written for stores in which
+         // every commit syncs. Recorded here as it is until the owner decides what a
+         // root that is only ever committed with none becomes after a power loss
+         // (empty, an older commit, or as now).
+         std::printf("%-58s %s\n", "data lost, roots file ahead of it (fail_on_unresolved)",
+                     ahead.opened ? "opened" : ("REFUSED: " + ahead.error).c_str());
+         CHECK_FALSE(ahead.opened);
+         CHECK(ahead.error.find("root 1 names an object that is not in any segment") !=
+               std::string::npos);
+      }
+   }
+   fs::remove_all(image);
+   fs::remove(roots_at_flush);
+}

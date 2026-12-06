@@ -1008,6 +1008,13 @@ impl Database {
     pub fn read_cache_totals(&self) -> Result<sal::CacheTotals> {
         self.core.with_sa(|db| Ok(db.read_cache_totals()))
     }
+    /// C++ `object_count()` / `total_allocated_objects()`: how many objects
+    /// the store holds (control blocks in use). What a test that nothing was
+    /// leaked goes by: the count after giving something up is the count
+    /// before it was made.
+    pub fn object_count(&self) -> Result<u64> {
+        self.core.with_sa(|db| Ok(db.allocator().control_blocks().total_allocations()))
+    }
     /// How many commits of this process flushed to the device since the store
     /// was opened (a commit synced `none` or `mprotect`/`msync_async`
     /// publishes without waiting for the device and is not counted).

@@ -406,3 +406,75 @@ fn a_speculative_run_starts_while_a_block_holds_the_root() {
     block.commit().unwrap();
     assert_eq!(committed(&db), Model::from([(b"height".to_vec(), b"2".to_vec())]));
 }
+
+#[test]
+fn every_blocks_tree_saved_under_another_root_stays_that_blocks_state() {
+    // The fork/snapshot shape: a chain root written block after block with
+    // no flush, the tree each commit hands back stored under
+    // "blocknum/objective" of a snapshot root, and, at the end, a switch
+    // back to an earlier block by setting the chain root to its saved tree.
+    let temp = Scratch::new("sub-snapshots");
+    const CHAIN: u32 = 0;
+    const SNAPSHOTS: u32 = 3;
+    const BLOCKS: u64 = 60;
+    let mut rng = Rng::new(77);
+    let mut model = Model::new();
+    let mut states: Vec<Model> = Vec::new();
+    let name = |block: u64| format!("{block:08}/objective").into_bytes();
+    let saved = |db: &big::Database, block: u64| -> Model {
+        let rs = db.start_read_session().unwrap();
+        let mut c = rs.create_cursor(SNAPSHOTS).unwrap();
+        assert!(c.lower_bound(&name(block)).unwrap() && c.key() == name(block).as_slice());
+        let mut sub = c.subtree_cursor().unwrap().expect("a saved tree");
+        let mut out = Model::new();
+        let mut more = sub.seek_begin().unwrap();
+        while more {
+            out.insert(sub.key().to_vec(), sub.value().unwrap().unwrap());
+            more = sub.next().unwrap();
+        }
+        out
+    };
+    {
+        let db = open(&temp, OpenMode::CreateOnly, SyncMode::None);
+        let ws = db.start_write_session().unwrap();
+        for block in 0..BLOCKS {
+            let mut tx = ws.start_transaction(CHAIN).unwrap();
+            write_some(&mut tx, &mut model, &mut rng, 400);
+            let tree = tx.commit_tree_synced(SyncMode::None).unwrap();
+            let mut snap = ws.start_transaction(SNAPSHOTS).unwrap();
+            snap.upsert_subtree(&name(block), &tree).unwrap();
+            snap.commit_synced(SyncMode::None).unwrap();
+            states.push(model.clone());
+        }
+        // every saved tree is its own block's state, after all the later writes
+        for block in 0..BLOCKS {
+            assert_eq!(saved(&db, block), states[block as usize], "block {block}");
+        }
+        // switch back to block 20 and build two blocks on it
+        let rs = db.start_read_session().unwrap();
+        let mut c = rs.create_cursor(SNAPSHOTS).unwrap();
+        assert!(c.lower_bound(&name(20)).unwrap());
+        let ancestor = c.subtree().unwrap().expect("a saved tree");
+        let ancestor = ws.adopt(&ancestor.share());
+        let mut tx = ws.start_transaction(CHAIN).unwrap();
+        drop(tx.primary().set_root(ancestor).unwrap());
+        let mut fork = states[20].clone();
+        assert_eq!(contents(&tx), fork);
+        write_some(&mut tx, &mut fork, &mut rng, 400);
+        tx.commit().unwrap();
+        assert_eq!(committed(&db), fork);
+        // the saved trees are untouched by the fork's writes, block 20's included
+        for block in [0, 19, 20, 21, BLOCKS - 1] {
+            assert_eq!(saved(&db, block), states[block as usize], "block {block} after the switch");
+        }
+        model = fork;
+        drop(rs);
+        drop(ws);
+        db.close().unwrap();
+    }
+    let db = open(&temp, OpenMode::OpenExisting, SyncMode::None);
+    assert_eq!(committed(&db), model);
+    for block in [0, 20, BLOCKS - 1] {
+        assert_eq!(saved(&db, block), states[block as usize], "block {block} after a reopen");
+    }
+}

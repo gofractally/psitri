@@ -374,3 +374,35 @@ fn a_speculative_run_reads_the_root_with_its_own_writes_and_leaves_nothing() {
     after.insert(b"b".to_vec(), b"changed".to_vec());
     assert_eq!(committed(&db), after, "nothing of a speculative run is left");
 }
+
+#[test]
+fn a_speculative_run_starts_while_a_block_holds_the_root() {
+    let temp = Scratch::new("sub-transient-during");
+    let db = open(&temp, OpenMode::CreateOnly, SyncMode::None);
+    let ws = db.start_write_session().unwrap();
+    {
+        let mut tx = ws.start_transaction(0).unwrap();
+        tx.upsert(b"height", b"1").unwrap();
+        tx.commit().unwrap();
+    }
+    // the block's transaction, open on this thread for the whole test
+    let mut block = ws.start_transaction(0).unwrap();
+    block.upsert(b"height", b"2").unwrap();
+    // another thread starts and finishes a speculative run meanwhile: it does
+    // not wait for the block, and it reads what was last committed
+    let seen = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let ws = db.start_write_session().unwrap();
+            let mut spec = ws.start_transient_transaction(0).unwrap();
+            spec.upsert(b"mine", b"x").unwrap();
+            (spec.get(b"height").unwrap(), spec.get(b"mine").unwrap())
+        })
+        .join()
+        .unwrap()
+    };
+    assert_eq!(seen.0.as_deref(), Some(b"1".as_slice()), "the last committed state, not the block's");
+    assert_eq!(seen.1.as_deref(), Some(b"x".as_slice()));
+    block.commit().unwrap();
+    assert_eq!(committed(&db), Model::from([(b"height".to_vec(), b"2".to_vec())]));
+}

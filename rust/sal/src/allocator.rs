@@ -1013,6 +1013,8 @@ impl Allocator {
                 }
                 self.segment(seg).set_alloc_pos(0);
                 self.meta_enter(seg, state::segment_meta::FREE);
+                // emptied: what was freed in it described its last use
+                self.meta_freed(seg).store(0, Relaxed);
                 p.free.insert(seg);
             }
             if n == 0 {
@@ -1211,6 +1213,10 @@ impl Allocator {
                 self.segment(seg).set_alloc_pos(0);
             }
             self.meta_enter(seg, m::FREE);
+            // (stored only where it changes something)
+            if self.meta_freed(seg).load(Relaxed) != 0 {
+                self.meta_freed(seg).store(0, Relaxed);
+            }
         }
         for q in [p::READY_PINNED, p::READY_UNPINNED] {
             h.atomic_u64(q + p::POLY_CONSUMER).store(0, Relaxed);

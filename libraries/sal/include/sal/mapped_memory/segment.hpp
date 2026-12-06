@@ -104,6 +104,11 @@ namespace sal
             assert(not(flags.load(std::memory_order_relaxed) & (active | queued)));
             assert(flags.load(std::memory_order_relaxed) & read_only);
             enter(free);
+            // Emptied: the count of what was freed in it described its last use.
+            // (A free segment that showed the old count, close to the whole
+            // segment, read as dead space in the health map until a session
+            // took it.)
+            _freed_space_LOCKED.store(0, std::memory_order_relaxed);
          }
          /// A segment the provider has just obtained storage for (a new one at the end
          /// of the file, or a free one whose blocks had been given back) comes to the
@@ -188,7 +193,14 @@ namespace sal
             const uint32_t state = flags.load(std::memory_order_relaxed) & ~uint32_t(pinned);
             return state == free || state == queued || state == 0;
          }
-         void returned_to_free() { enter(free); }
+         void returned_to_free()
+         {
+            enter(free);
+            // (stored only where it changes something: this runs for every free
+            // segment at every open)
+            if (_freed_space_LOCKED.load(std::memory_order_relaxed) != 0)
+               _freed_space_LOCKED.store(0, std::memory_order_relaxed);
+         }
          void recovered_free()
          {
             vage.store(0, std::memory_order_relaxed);

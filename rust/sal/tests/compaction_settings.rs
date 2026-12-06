@@ -879,6 +879,12 @@ fn health_and_the_compactor_agree_on_a_store_that_cannot_grow() {
         let stats = a.compact_now(WHOLLY_FREED_BYTES as u32).unwrap();
         assert_eq!((stats.segments, stats.bytes_moved), (2, 0));
         assert_eq!(a.health().segments_free, 2);
+        // an emptied segment's freed count is its last use's: gone with it
+        // (it showed as a wholly dead segment in the health map before)
+        let free: Vec<SegmentHealth> =
+            segments(&a).into_iter().filter(|s| s.flags & FREE != 0).collect();
+        assert_eq!(free.len(), 2);
+        assert!(free.iter().all(|s| s.freed == 0), "{free:?}");
         size = a.health().store_bytes;
         ses.finish().unwrap();
         close(a);

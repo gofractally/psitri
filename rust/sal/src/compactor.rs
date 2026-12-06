@@ -62,16 +62,20 @@ use std::time::Duration;
 /// before it closes the allocator, which needs it exclusively.
 pub struct BackgroundThreads {
     compactor: SegmentThread,
-    /// The read cache's sweep: only when the store was opened with the read
-    /// cache on.
+    /// The read cache's sweep (it waits while the read cache is off).
     decay: SegmentThread,
+    /// The release thread ([`crate::release`]).
+    release: SegmentThread,
 }
 impl BackgroundThreads {
     /// `stop_background_threads()`: returns when the threads have ended. False
     /// when one of them had panicked.
     pub fn stop(&mut self) -> bool {
         let decay = self.decay.stop();
-        self.compactor.stop() && decay
+        // the release thread before the compactor, as in C++ (it finishes the
+        // pass it is in; what stays queued is applied by the close)
+        let release = self.release.stop();
+        self.compactor.stop() && decay && release
     }
     /// Whether the compactor thread has ended (it ends only when stopped, or by
     /// a panic).
@@ -121,7 +125,15 @@ impl Allocator {
             move |thread| crate::read_cache::decay_loop(&alloc, thread),
         )
         .map_err(|e| Error::io(this.dir(), e))?;
-        Ok(BackgroundThreads { compactor, decay })
+        let alloc = Arc::clone(this);
+        let release = SegmentThread::start(
+            "release",
+            this.header_region(),
+            state::OFFSET_RELEASE_THREAD_STATE,
+            move |thread| crate::release::release_loop(&alloc, thread),
+        )
+        .map_err(|e| Error::io(this.dir(), e))?;
+        Ok(BackgroundThreads { compactor, decay, release })
     }
 
     /// Runs one promotion pass of the read cache on the calling thread

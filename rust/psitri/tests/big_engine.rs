@@ -502,7 +502,7 @@ fn trees_in_no_root_stored_under_keys_and_exchanged_for_roots() {
     // Everything given up: nothing is left allocated.
     let db = big::Database::open(&dir.join("db"), OpenMode::OpenExisting, &config(SyncMode::None)).unwrap();
     let ws = db.start_write_session().unwrap();
-    assert!(db.total_allocated_objects().unwrap() > 100);
+    assert!(settled_objects(&db) > 100);
     {
         let mut tx = ws.start_transaction(0).unwrap();
         assert_eq!(tx.remove_range_counted(b"", psitri::ABOVE_EVERY_KEY).unwrap(), 4);
@@ -510,7 +510,7 @@ fn trees_in_no_root_stored_under_keys_and_exchanged_for_roots() {
     }
     ws.set_root(1, &big::Tree::default()).unwrap();
     ws.set_root(2, &big::Tree::default()).unwrap();
-    assert_eq!(db.total_allocated_objects().unwrap(), 0);
+    assert_eq!(settled_objects(&db), 0);
 }
 
 // ── the node's reads through changes kept aside ────────────────────────────────
@@ -880,7 +880,7 @@ fn handles_follow_the_ownership_rules() {
     let db = big::Database::open(temp.path(), OpenMode::OpenExisting, &config(SyncMode::None)).unwrap();
     let ws = db.start_write_session().unwrap();
     assert_eq!(contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()).len(), 2);
-    let before = db.total_allocated_objects().unwrap();
+    let before = settled_objects(&db);
     // handles dropped in any order leave nothing behind
     {
         let t1 = ws.get_root(0).unwrap();
@@ -895,7 +895,7 @@ fn handles_follow_the_ownership_rules() {
         drop(t2);
         drop(c);
     }
-    assert_eq!(db.total_allocated_objects().unwrap(), before);
+    assert_eq!(settled_objects(&db), before);
 }
 
 #[test]

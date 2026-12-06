@@ -403,7 +403,8 @@ fn run(seed: u64, compactor: bool, secs: u64, max_ops: u64, readers: u64) -> Out
     let (model, ops, commits, aborts) = model;
     assert_eq!(
         db.allocator().session_count(),
-        u32::from(compactor),
+        // (the compactor's session and the release thread's)
+        2 * u32::from(compactor),
         "{what}: sessions left"
     );
 
@@ -468,6 +469,8 @@ fn run(seed: u64, compactor: bool, secs: u64, max_ops: u64, readers: u64) -> Out
         let n = tx.remove_range_counted(b"", ABOVE_EVERY_KEY).unwrap();
         assert_eq!(n, model.map.len() as u64, "{what}: keys removed at the end");
         tx.commit().unwrap();
+        // (what the writer left to the release thread is applied first)
+        assert!(db.wait_for_releases(std::time::Duration::from_secs(60)), "{what}: releases pending");
         assert_eq!(
             ws.total_allocated_objects(),
             0,

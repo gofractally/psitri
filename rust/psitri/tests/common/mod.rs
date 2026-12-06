@@ -252,3 +252,17 @@ pub fn open<E: TestEngine>(
 ) -> Result<DatabaseFor<E>, E::Error> {
     <DatabaseFor<E> as OpenableDatabase<OpenMode>>::open(path, mode, &E::config(sync))
 }
+
+/// The store's object count once every deferred release has been applied
+/// (the C++ tests' `wait_for_compactor` before an exact count): the release
+/// thread destroys what a releaser left it, so a count taken at once can be
+/// high.
+#[allow(dead_code)]
+pub fn settled_objects(db: &psitri::big::Database) -> u64 {
+    assert!(
+        db.wait_for_compactor(std::time::Duration::from_secs(60)).unwrap(),
+        "deferred releases still pending: {:?}",
+        db.release_stats().unwrap()
+    );
+    db.object_count().unwrap()
+}

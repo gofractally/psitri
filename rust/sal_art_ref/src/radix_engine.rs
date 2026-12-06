@@ -1182,6 +1182,20 @@ impl Database {
     pub fn set_mlock_pinned(&self, on: bool) {
         self.alloc.set_mlock_pinned(on)
     }
+    /// C++ `pending_releases()`: references that wait to be given up by the
+    /// release thread. 0: a count of the store's objects is exact.
+    pub fn pending_releases(&self) -> u64 {
+        self.alloc.pending_releases()
+    }
+    /// C++ `wait_for_compactor(timeout)` (which waits for the release thread,
+    /// not for the compactor): true when nothing is pending.
+    pub fn wait_for_releases(&self, timeout: std::time::Duration) -> bool {
+        self.alloc.wait_for_releases(timeout)
+    }
+    /// The deferred releases' counters.
+    pub fn release_stats(&self) -> sal::ReleaseStats {
+        self.alloc.release_stats()
+    }
     /// C++ `database::compact_thresholds()`: the thresholds in force, MiB:
     /// `(unpinned_mb, pinned_mb)`.
     pub fn compact_thresholds(&self) -> (u32, u32) {
@@ -1365,7 +1379,12 @@ impl<'a> ReadSession<'a> {
                 ));
             }
             let alloc: &'a Allocator = &self.db.alloc;
-            self.ses = Some(AllocatorSession::new(alloc)?);
+            let mut ses = AllocatorSession::new(alloc)?;
+            // C++ `read_session`: dropping a snapshot must never run the dead
+            // lineage's teardown on the reader's thread: every last reference
+            // this session gives up goes to the release thread
+            ses.set_defer_destroy(true);
+            self.ses = Some(ses);
         }
         Ok(self.ses.as_mut().expect("just made"))
     }

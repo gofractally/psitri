@@ -1979,6 +1979,64 @@ impl Allocator {
         rw.roots.sync(st == SyncType::Full)
     }
 
+    // ── deferred releases ───────────────────────────────────────────────────
+
+    pub(crate) fn release_state(&self) -> &crate::release::ReleaseState {
+        &self.health.release
+    }
+    pub(crate) fn release_queue(&self, session: u32) -> crate::mapped_memory::release_queue::ReleaseQueue<'_> {
+        crate::mapped_memory::release_queue::ReleaseQueue::of_session(&self.header, session)
+    }
+    /// Entries in the 64 release queues now.
+    pub(crate) fn release_queued_now(&self) -> u64 {
+        crate::health::queue_usage(
+            self.header,
+            state::session_data::RELEASE_QUEUE,
+            state::session_data::RELEASE_QUEUE_SIZE,
+        )
+    }
+    /// Whether a release thread is running (deferred releases are applied).
+    pub fn release_thread_running(&self) -> bool {
+        self.release_state().running.load(Relaxed)
+    }
+    /// C++ `post_release(adr)`: gives up one reference to `address` from a
+    /// thread that has no session (a shared tree dropped anywhere). Returns at
+    /// once: the release thread applies it. With no release thread running,
+    /// the reference waits until one is started or the store is closed, which
+    /// applies everything.
+    pub fn post_release(&self, address: PtrAddress) {
+        if !address.is_null() && !self.read_only() {
+            self.release_state().post(address);
+        }
+    }
+    /// C++ `total_pending_releases()`: references that wait to be given up
+    /// (queued, posted, or being destroyed by the release thread). 0: every
+    /// deferred release has been applied, and a count of the store's objects
+    /// is exact.
+    pub fn pending_releases(&self) -> u64 {
+        self.release_state().pending(|| self.release_queued_now())
+    }
+    /// The deferred releases' counters ([`crate::ReleaseStats`]).
+    pub fn release_stats(&self) -> crate::ReleaseStats {
+        self.release_state().stats(|| self.release_queued_now())
+    }
+    /// Waits until nothing is pending ([`Allocator::pending_releases`]) or
+    /// `timeout` has passed; true when nothing is. (What the C++ engines call
+    /// `wait_for_compactor`: it waits for the release thread, not for the
+    /// compactor.)
+    pub fn wait_for_releases(&self, timeout: std::time::Duration) -> bool {
+        let end = std::time::Instant::now() + timeout;
+        loop {
+            if self.pending_releases() == 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// How many commits of this process flushed to the device (a commit at a
     /// sync level below `msync_sync` publishes without flushing and is not
     /// counted). Since the store was opened.
@@ -2012,6 +2070,9 @@ impl Allocator {
                 "a session outlived its allocator's close".into(),
             ));
         }
+        // drain_releases_stopped: the threads are stopped; what is still
+        // queued or posted is applied here, so that a clean close leaks nothing
+        crate::release::drain_stopped(self)?;
         // No session is alive, so no read lock is held: everything the compactor
         // queued comes back before the free tail is cut.
         self.read_lock_queue().reset_all_session_locks();

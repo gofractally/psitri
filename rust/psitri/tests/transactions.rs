@@ -894,7 +894,7 @@ fn big_changes_are_applied_to_a_tree_in_no_root() {
         assert!(committed::<BigEngine>(&writer, root).is_empty());
     }
     drop(base);
-    assert_eq!(db.total_allocated_objects().unwrap(), 0);
+    assert_eq!(settled_objects(&db), 0);
 }
 
 fn view_contents(view: &View) -> BTreeMap<Vec<u8>, Vec<u8>> {

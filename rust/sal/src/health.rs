@@ -139,6 +139,22 @@ pub(crate) fn thresholds_in_force(header: MemRegion) -> crate::compactor::Compac
     }
 }
 
+/// Entries waiting in the 64 circular buffers that start at `first`, each of
+/// `size` bytes (its two positions follow its payload): relaxed loads of the
+/// positions, nothing else.
+pub(crate) fn queue_usage(header: MemRegion, first: usize, size: usize) -> u64 {
+    let (push, read) = state::session_data::positions(size - 2 * state::LINE);
+    (0..state::session_data::SESSION_CAP)
+        .map(|i| {
+            let at = first + i * size;
+            header
+                .atomic_u64(at + push)
+                .load(Relaxed)
+                .wrapping_sub(header.atomic_u64(at + read).load(Relaxed))
+        })
+        .sum()
+}
+
 /// C++ `sal::health_limit_kind`: which bound the store's limit is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]
@@ -230,6 +246,16 @@ pub struct StoreHealth {
     pub mlock_failures: u64,
     /// The read cache's promotion threshold now (the controller moves it).
     pub cache_difficulty: u64,
+    /// The read cache's totals since the store was created (bytes promoted,
+    /// by where from and where to; what was left where it was).
+    pub read_cache: crate::CacheTotals,
+    /// Addresses the sessions queued for promotion that the compactor has not
+    /// looked at yet (the 64 read-cache queues together).
+    pub read_cache_backlog: u64,
+    /// Deferred releases: what waits now, and the counters since this process
+    /// opened the store ([`crate::ReleaseStats`]). All zero on a store opened
+    /// read-only.
+    pub release: crate::ReleaseStats,
     /// Operations by kind ([`SessionOperation`]), summed over the 64 rows of
     /// `session_ops.bin`. Zeroed at open only. All 0 on a store opened
     /// read-only (it has no sessions).
@@ -333,6 +359,8 @@ pub(crate) struct HealthShared {
     no_room: AtomicBool,
     /// `max_database_size` as configured for this open.
     max_database_size: AtomicU64,
+    /// The deferred releases' shared state and counters ([`crate::release`]).
+    pub(crate) release: crate::release::ReleaseState,
 }
 // SAFETY: the regions are used only between `enter` and `leave` (or by the
 // allocator itself, which keeps them mapped), and only through atomics.
@@ -358,6 +386,7 @@ impl HealthShared {
             prior_shutdown: AtomicU8::new(PRIOR_UNKNOWN),
             max_database_size: AtomicU64::new(0),
             no_room: AtomicBool::new(false),
+            release: Default::default(),
         }
     }
     /// The limit as `evaluate_limits` just worked it out. Stored only when it
@@ -525,6 +554,13 @@ impl HealthShared {
         out.cache_difficulty = h
             .atomic_u64(state::cache_difficulty::CACHE_DIFFICULTY)
             .load(Relaxed);
+        out.read_cache =
+            crate::mapped_memory::cache_difficulty::CacheDifficulty::new(&self.header, state::OFFSET_CACHE_DIFFICULTY)
+                .totals();
+        out.read_cache_backlog = queue_usage(h, state::session_data::RCACHE_QUEUE, state::session_data::RCACHE_QUEUE_SIZE);
+        out.release = self.release.stats(|| {
+            queue_usage(h, state::session_data::RELEASE_QUEUE, state::session_data::RELEASE_QUEUE_SIZE)
+        });
         if self.session_ops.len() >= session_ops::BYTES {
             for session in 0..session_ops::SESSIONS {
                 let row = session_ops::ROWS + session * session_ops::ROW_BYTES;

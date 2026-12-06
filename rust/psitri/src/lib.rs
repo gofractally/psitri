@@ -137,6 +137,7 @@ pub use sal::SyncType as SyncMode;
 /// `open` for a store written by an incompatible version of the storage
 /// format; nothing was read from it or changed.
 pub use sal::Error;
+pub use sal::{CacheTotals, ReadCacheSettings, ReleaseStats, INLINE_DESTROY_BUDGET};
 
 /// Whether an error is `psitri::storage_full`.
 pub fn is_storage_full(error: &Error) -> bool {

@@ -75,6 +75,7 @@ pub mod mapping;
 pub mod numbers;
 pub mod pod;
 pub mod read_cache;
+pub mod release;
 pub mod recovery;
 mod segment_thread;
 pub mod shutdown_record;
@@ -103,6 +104,7 @@ pub use health::{
 pub use location::Location;
 pub use mapped_memory::cache_difficulty::CacheTotals;
 pub use read_cache::PromoteStats;
+pub use release::{ReleaseStats, INLINE_DESTROY_BUDGET};
 pub use numbers::{PtrAddress, NULL_PTR_ADDRESS};
 pub use recovery::{RecoveryHooks, RecoveryStats};
 

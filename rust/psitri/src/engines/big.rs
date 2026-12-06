@@ -525,6 +525,22 @@ impl DbCore {
     /// Gives back the reference in `slot` (the last copy of a tree was
     /// dropped), on this thread, through the auxiliary session.
     fn release(&self, slot: Slot) {
+        // C++ `shared_tree::drop` -> `post_release`: with a release thread
+        // running the reference is posted and this returns at once, whatever
+        // thread this is and whatever the tree's size.
+        let posted = self.with_sa(|db| {
+            let alloc = db.allocator();
+            if !alloc.release_thread_running() {
+                return Ok(false);
+            }
+            if let Some(root) = self.forget(slot) {
+                alloc.post_release(root);
+            }
+            Ok(true)
+        });
+        if matches!(posted, Ok(true)) {
+            return;
+        }
         if self.aux.entered_by_caller() {
             locked(&self.deferred).push(slot);
             return;
@@ -666,6 +682,10 @@ struct SessionCore {
     /// The engine's database when it is open read-only (there is no session
     /// then, and reads take no lock).
     reader_of: Option<Arc<sa::Database>>,
+    /// A read session's: a tree it drops is never destroyed on its thread
+    /// (C++ `read_session`'s `set_defer_destroy`): the reference goes to the
+    /// database, which posts it to the release thread.
+    reader: bool,
     gate: Gate,
     /// Transactions whose handles were dropped while their thread was inside
     /// the session (in a callback): aborted by the next call.
@@ -673,11 +693,12 @@ struct SessionCore {
 }
 
 impl SessionCore {
-    fn new(db: &Arc<DbCore>, state: SessionState) -> Result<Arc<SessionCore>> {
+    fn new(db: &Arc<DbCore>, state: SessionState, reader: bool) -> Result<Arc<SessionCore>> {
         let reader_of = if db.read_only { Some(db.sa()?) } else { None };
         let core = Arc::new(SessionCore {
             db: db.clone(),
             reader_of,
+            reader,
             gate: Gate::new(state),
             orphans: Mutex::new(Vec::new()),
         });
@@ -785,6 +806,9 @@ impl SessionCore {
     /// is free to do it now (nobody is inside it, and it has been started).
     /// False when it is not: the database's auxiliary session does it then.
     fn release_own(&self, slot: Slot) -> bool {
+        if self.reader {
+            return false; // the database posts it (or, with no release thread, gives it back)
+        }
         let Some(mut entered) = self.gate.try_enter() else {
             return false;
         };
@@ -918,7 +942,7 @@ impl Database {
         }
         let owned = OwnedSession::new(self.core.sa()?)?;
         Ok(WriteSession {
-            core: SessionCore::new(&self.core, SessionState::Open(owned))?,
+            core: SessionCore::new(&self.core, SessionState::Open(owned), false)?,
         })
     }
     /// C++ `start_read_session()`. The session takes one of the store's 64
@@ -928,7 +952,7 @@ impl Database {
             return Err(closed());
         }
         Ok(ReadSession {
-            core: SessionCore::new(&self.core, SessionState::Unstarted)?,
+            core: SessionCore::new(&self.core, SessionState::Unstarted, true)?,
         })
     }
     /// Closes the store now and reports what closing found: every session
@@ -1007,6 +1031,25 @@ impl Database {
     /// by where from and where to; what was left where it was).
     pub fn read_cache_totals(&self) -> Result<sal::CacheTotals> {
         self.core.with_sa(|db| Ok(db.read_cache_totals()))
+    }
+    /// C++ `pending_releases()`: references that wait to be given up by the
+    /// release thread (queued by sessions, posted by dropped trees, or being
+    /// destroyed). 0: every deferred release has been applied.
+    pub fn pending_releases(&self) -> Result<u64> {
+        self.core.with_sa(|db| Ok(db.pending_releases()))
+    }
+    /// C++ `wait_for_compactor(timeout)`: waits until nothing is pending
+    /// ([`Database::pending_releases`]); true when nothing is. The name is the
+    /// C++ engines'; it waits for the release thread, not for the compactor.
+    /// What a test settles on before it counts objects.
+    pub fn wait_for_compactor(&self, timeout: Duration) -> Result<bool> {
+        self.core.with_sa(|db| Ok(db.wait_for_releases(timeout)))
+    }
+    /// The deferred releases' counters since this process opened the store:
+    /// what was queued, posted, destroyed by the releasing thread and by the
+    /// release thread, and the release thread's passes and busy time.
+    pub fn release_stats(&self) -> Result<sal::ReleaseStats> {
+        self.core.with_sa(|db| Ok(db.release_stats()))
     }
     /// C++ `object_count()` / `total_allocated_objects()`: how many objects
     /// the store holds (control blocks in use). What a test that nothing was

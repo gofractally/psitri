@@ -13,9 +13,8 @@
 //!   restores the subtrees that were open".
 //!
 //! Where the C++ asserts on `object_count()` (nothing leaked, something
-//! freed), so does this, with `Database::object_count`. The C++ waits for its
-//! release thread before it counts; the Rust engine destroys on the releasing
-//! thread, so the count is exact at once.
+//! freed), so does this, with `Database::object_count`, after waiting for the
+//! release thread as the C++ does (`wait_for_compactor`).
 mod common;
 use common::*;
 
@@ -130,7 +129,7 @@ fn transactions_savepoints_multi_root() {
     }
 
     // abort discards a stored subtree with no leak
-    let before = db.object_count().unwrap();
+    let before = settled_objects(&db);
     {
         let sub = built(&ws, 200);
         let mut tx = ws.start_transaction(2).unwrap();
@@ -139,7 +138,7 @@ fn transactions_savepoints_multi_root() {
         tx.abort().unwrap(); // must release the whole subtree
     }
     assert_eq!(count_keys(&root(2)), 0);
-    assert_eq!(db.object_count().unwrap(), before, "the aborted subtree is fully released");
+    assert_eq!(settled_objects(&db), before, "the aborted subtree is fully released");
 }
 
 #[test]
@@ -175,7 +174,7 @@ fn many_subtrees_across_tier_transitions_no_double_free() {
     let mut tx = ws.start_transaction(0).unwrap();
     drop(tx.primary().set_root(big::Tree::default()).unwrap());
     tx.commit().unwrap();
-    assert_eq!(db.object_count().unwrap(), 0);
+    assert_eq!(settled_objects(&db), 0);
 }
 
 #[test]
@@ -313,13 +312,13 @@ fn first_class_subtree_values() {
     }
     drop(root);
     // (4) the subtree overwritten by a byte value: the old subtree is freed
-    let before = db.object_count().unwrap();
+    let before = settled_objects(&db);
     commit(&mut |tx| tx.upsert(b"mid", b"now-bytes").unwrap());
     let root = ws.get_root(0).unwrap();
     assert!(subtree(&root, b"mid").is_none());
     assert_eq!(get(&root, b"mid").as_deref(), Some(b"now-bytes".as_slice()));
     drop(root);
-    assert!(db.object_count().unwrap() < before, "the subtree's root and leaves are released");
+    assert!(settled_objects(&db) < before, "the subtree's root and leaves are released");
     // (5) a byte key made a subtree, then removed: that frees the subtree too
     commit(&mut |tx| {
         let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
@@ -327,12 +326,12 @@ fn first_class_subtree_values() {
         tx.upsert_subtree(b"alpha", &edit.get_tree().unwrap()).unwrap();
     });
     assert!(subtree(&ws.get_root(0).unwrap(), b"alpha").is_some());
-    let before = db.object_count().unwrap();
+    let before = settled_objects(&db);
     commit(&mut |tx| assert_eq!(tx.remove(b"alpha").unwrap(), 0));
     let root = ws.get_root(0).unwrap();
     assert!(subtree(&root, b"alpha").is_none() && get(&root, b"alpha").is_none());
     drop(root);
-    assert!(db.object_count().unwrap() < before, "removing the key freed the subtree");
+    assert!(settled_objects(&db) < before, "removing the key freed the subtree");
 }
 
 #[test]
@@ -420,7 +419,7 @@ fn a_subtree_whose_attach_is_refused_is_not_leaked() {
         tx.upsert(b"base", b"v").unwrap();
         tx.commit().unwrap();
     }
-    let baseline = db.object_count().unwrap();
+    let baseline = settled_objects(&db);
     let too_long = vec![b'k'; 2000];
     let big_tree = |ws: &big::WriteSession| {
         let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
@@ -436,7 +435,7 @@ fn a_subtree_whose_attach_is_refused_is_not_leaked() {
         assert!(tx.upsert_subtree(&too_long, &tree).is_err());
         tx.abort().unwrap();
     }
-    assert_eq!(db.object_count().unwrap(), baseline);
+    assert_eq!(settled_objects(&db), baseline);
     {
         // an opened child that cannot be written back at commit
         let mut tx = ws.start_transaction(0).unwrap();
@@ -446,7 +445,7 @@ fn a_subtree_whose_attach_is_refused_is_not_leaked() {
         }
         assert!(tx.commit().is_err());
     }
-    assert_eq!(db.object_count().unwrap(), baseline);
+    assert_eq!(settled_objects(&db), baseline);
     // and a plain write afterwards is a plain write
     let mut tx = ws.start_transaction(0).unwrap();
     tx.upsert(b"after", b"bytes").unwrap();
@@ -522,7 +521,7 @@ fn frames_and_editors_given_up_leak_nothing() {
         }
         tx.commit().unwrap();
     }
-    let baseline = db.object_count().unwrap();
+    let baseline = settled_objects(&db);
     let mut rng = Rng::new(99);
     for round in 0..40 {
         let mut tx = ws.start_transaction(0).unwrap();
@@ -556,11 +555,11 @@ fn frames_and_editors_given_up_leak_nothing() {
         } else {
             drop(tx);
         }
-        assert_eq!(db.object_count().unwrap(), baseline, "round {round}");
+        assert_eq!(settled_objects(&db), baseline, "round {round}");
     }
     // and everything given up leaves nothing at all
     let mut tx = ws.start_transaction(0).unwrap();
     drop(tx.primary().set_root(big::Tree::default()).unwrap());
     tx.commit().unwrap();
-    assert_eq!(db.object_count().unwrap(), 0);
+    assert_eq!(settled_objects(&db), 0);
 }

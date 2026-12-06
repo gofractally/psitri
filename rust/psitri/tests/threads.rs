@@ -77,7 +77,7 @@ fn the_handles_cross_threads_as_the_node_moves_them() {
     // The shared tree: copied here, read on two other threads at once, each
     // through a read session of its own; the last copy is dropped on a thread
     // that has no session at all.
-    let before = db.total_allocated_objects().unwrap();
+    let before = settled_objects(&db);
     assert!(before > 0);
     std::thread::scope(|scope| {
         for _ in 0..2 {
@@ -98,9 +98,9 @@ fn the_handles_cross_threads_as_the_node_moves_them() {
     let mut tx = ws.start_transaction(0).unwrap();
     tx.remove(b"made on").unwrap();
     tx.commit().unwrap();
-    assert_eq!(db.total_allocated_objects().unwrap(), before);
+    assert_eq!(settled_objects(&db), before);
     std::thread::spawn(move || drop(shared)).join().unwrap();
-    assert_eq!(db.total_allocated_objects().unwrap(), 0);
+    assert_eq!(settled_objects(&db), 0);
 
     // A read session made here and used on another thread; a tree and a
     // cursor of one thread's session read on another (they take turns on the
@@ -814,7 +814,7 @@ fn writers_readers_and_the_compactor() {
             tx.primary().set_root(big::Tree::default()).unwrap();
             tx.commit().unwrap();
         }
-        assert_eq!(db.total_allocated_objects().unwrap(), 0, "seed {seed}");
+        assert_eq!(settled_objects(&db), 0, "seed {seed}");
         db.close().unwrap();
         let empty: BTreeMap<u32, Model> =
             [TOP, LOCAL, OWNED].into_iter().map(|r| (r, Model::new())).collect();

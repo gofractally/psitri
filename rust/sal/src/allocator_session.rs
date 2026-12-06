@@ -166,6 +166,10 @@ pub struct AllocatorSession<'a> {
     /// `_background`: the compactor's session. Its reads are not a user's
     /// and are not sampled for the read cache.
     background: bool,
+    /// `_defer_destroy`: every last reference this session gives up goes to
+    /// the release thread (a reader's session: dropping a snapshot must not
+    /// run the dead lineage's teardown on the reader's thread).
+    defer_destroy: bool,
     ended: bool,
 }
 
@@ -199,6 +203,7 @@ impl<'a> AllocatorSession<'a> {
             clock_uses: 0,
             cache: crate::read_cache::SessionCache::new(session_num),
             background: false,
+            defer_destroy: false,
             ended: false,
         })
     }
@@ -702,64 +707,160 @@ impl<'a> AllocatorSession<'a> {
         self.sega.iref().used()
     }
 
+    /// `set_defer_destroy(true)`: see the field.
+    pub fn set_defer_destroy(&mut self, defer: bool) {
+        self.defer_destroy = defer;
+    }
+    /// A session of a background thread (the compactor's, the release
+    /// thread's): its reads are not sampled for the read cache.
+    pub(crate) fn set_background(&mut self) {
+        self.background = true;
+    }
+
     /// `release(adr)`: gives up one reference. The last one destroys the object:
     /// the engine's [`crate::ObjectTypeOps::destroy`] gives up what the object
     /// owned (which may destroy more), its bytes are counted as freed in its
     /// segment, and its control block is returned.
     ///
-    /// The last reference is dropped only with the read lock held (as in C++):
-    /// the compactor treats a count of zero as already freed and leaves the
-    /// object behind when it empties the segment, after which the segment may be
-    /// reused while the destroy still reads the object from it.
-    ///
-    /// The C++ unwinds the cascade by recursion with a budget and hands what is
-    /// over the budget to its release thread; here it is a loop over a work list,
-    /// finished before this returns, on the thread that released.
+    /// As in C++ (see [`crate::release`] for the rules): a shared reference is
+    /// one decrement; the count reaches zero only with the read lock held;
+    /// this thread destroys at most [`crate::release::INLINE_DESTROY_BUDGET`]
+    /// objects and queues the roots of what is left for the release thread;
+    /// a session marked [`AllocatorSession::set_defer_destroy`] queues even
+    /// the first. With no release thread running, or a full queue, the
+    /// object is destroyed here.
     pub fn release(&mut self, address: PtrAddress) -> Result<()> {
         // Others still own it: one decrement and done.
-        if self
-            .cb(address)?
-            .release_if_shared()
-            .map_err(|e| ref_error(address, e))?
-        {
+        let cb = self.cb(address)?;
+        if cb.release_if_shared().map_err(|e| ref_error(address, e))? {
             return Ok(());
+        }
+        // This thread holds the ONLY reference: nobody else can take one, and
+        // the count stays 1 until this thread changes it.
+        let spill = self.sega.release_state().running.load(Relaxed);
+        if self.defer_destroy && spill && !cb.load().is_custom() {
+            // handed on as it is: the queue entry owns the reference
+            if self.sega.release_queue(self.session_num).try_push(address) {
+                self.sega.release_state().note_queued();
+                return Ok(());
+            }
+            self.sega.release_state().note_queue_full();
         }
         let was_locked = self.locked.get();
         self.ensure_locked();
         let mut pending = core::mem::take(&mut self.pending);
         pending.clear();
         pending.push(address);
-        let r = self.release_cascade(&mut pending);
+        // (what a background thread's session destroys is counted as the
+        // background's: the release thread applying a posted reference)
+        let background = self.background;
+        let r = self.release_cascade(&mut pending, spill, background);
         self.pending = pending;
         if !was_locked {
             self.release_read_lock();
         }
         r
     }
-    fn release_cascade(&mut self, pending: &mut Vec<PtrAddress>) -> Result<()> {
-        while let Some(address) = pending.pop() {
-            let cb = self.cb(address)?;
-            // others still own it: one decrement and done
-            if cb.release_if_shared().map_err(|e| ref_error(address, e))? {
-                continue;
+    /// `final_release(adr)`: the consumer's side of a queue entry, which owns
+    /// one reference to `address`. Takes the read lock (the caller gives it
+    /// back after each entry). Errors are counted, not returned: there is no
+    /// caller to tell, and what is left unreleased is found by a recovery.
+    pub(crate) fn final_release(&mut self, address: PtrAddress) {
+        self.ensure_locked();
+        let stats = self.sega.release_state();
+        let Ok(cb) = self.cb(address) else {
+            stats.note_without_location();
+            return;
+        };
+        let pre = cb.load();
+        let (last, word) = match cb.release() {
+            Ok(r) => r,
+            Err(_) => {
+                stats.note_without_location();
+                return;
             }
-            let pre = cb.load();
-            let (_, word) = cb.release().map_err(|e| ref_error(address, e))?;
-            if pre.is_custom() {
-                // a custom control block: no object behind it
-                self.sega.control_blocks().free(address)?;
-                continue;
-            }
-            // The count is zero: nothing can resolve the address any more, and the
-            // bytes are this cascade's until the control block is freed.
-            let loc = word.loc();
+        };
+        if !last {
+            // (not expected: a queued reference was the only one)
+            stats.note_still_shared();
+            return;
+        }
+        if pre.is_custom() {
+            let _ = self.sega.control_blocks().free(address);
+            return;
+        }
+        let loc = word.loc();
+        let mut pending = core::mem::take(&mut self.pending);
+        pending.clear();
+        let destroyed = (|| -> Result<()> {
             let obj = self.sega.object_at(address, loc.absolute_address())?;
             let size = obj.size() as u32;
-            self.destroy_object(address, loc, pending)?;
+            self.destroy_object(address, loc, &mut pending)?;
             self.sega.add_freed_space(loc.segment(), size);
-            self.sega.control_blocks().free(address)?;
+            self.sega.control_blocks().free(address)
+        })();
+        match destroyed {
+            Ok(()) => stats.note_destroyed(1, true),
+            Err(_) => stats.note_without_location(),
         }
-        Ok(())
+        // its children: a budget of their own, the rest to this session's queue
+        let spill = stats.running.load(Relaxed);
+        let _ = self.release_cascade(&mut pending, spill, true);
+        self.pending = pending;
+    }
+    /// Gives up the references in `pending` (and what their objects owned,
+    /// and so on) with the read lock held: at most
+    /// [`crate::release::INLINE_DESTROY_BUDGET`] objects are destroyed here
+    /// when `spill` (a release thread runs); the root of each dead subtree
+    /// past that is queued with its reference, unless the queue is full.
+    fn release_cascade(
+        &mut self,
+        pending: &mut Vec<PtrAddress>,
+        spill: bool,
+        background: bool,
+    ) -> Result<()> {
+        let mut budget = crate::release::INLINE_DESTROY_BUDGET;
+        let mut destroyed = 0u64;
+        let result = (|| -> Result<()> {
+            while let Some(address) = pending.pop() {
+                let cb = self.cb(address)?;
+                // others still own it: one decrement and done
+                if cb.release_if_shared().map_err(|e| ref_error(address, e))? {
+                    continue;
+                }
+                let pre = cb.load();
+                if pre.is_custom() {
+                    // a custom control block: no object behind it
+                    cb.release().map_err(|e| ref_error(address, e))?;
+                    self.sega.control_blocks().free(address)?;
+                    continue;
+                }
+                if spill && budget == 0 {
+                    // out of budget: the reference is handed on untouched
+                    if self.sega.release_queue(self.session_num).try_push(address) {
+                        self.sega.release_state().note_queued();
+                        continue;
+                    }
+                    // (full: destroyed here, on the work list, whatever its size)
+                    self.sega.release_state().note_queue_full();
+                }
+                budget = budget.saturating_sub(1);
+                // The read lock is held: the bytes cannot be recycled from now
+                // on. The word returned carries the object's CURRENT location,
+                // wherever the compactor moved it while it was referenced.
+                let (_, word) = cb.release().map_err(|e| ref_error(address, e))?;
+                let loc = word.loc();
+                let obj = self.sega.object_at(address, loc.absolute_address())?;
+                let size = obj.size() as u32;
+                self.destroy_object(address, loc, pending)?;
+                self.sega.add_freed_space(loc.segment(), size);
+                self.sega.control_blocks().free(address)?;
+                destroyed += 1;
+            }
+            Ok(())
+        })();
+        self.sega.release_state().note_destroyed(destroyed, background);
+        result
     }
     fn destroy_object(
         &mut self,

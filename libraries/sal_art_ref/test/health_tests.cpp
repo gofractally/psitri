@@ -438,6 +438,16 @@ TEST_CASE("health: compaction thresholds set through the database, and the figur
       CHECK(db->health().compact_unpinned_threshold_bytes == sal::segment_size - 64);
       CHECK(db->health().compact_pinned_threshold_bytes == 0);
 
+      // the read cache's settings, likewise from another thread
+      const auto cache_was = db->read_cache_settings();
+      std::thread([&] { db->set_read_cache_settings({!cache_was.enabled, 600, 64}); }).join();
+      CHECK(db->read_cache_settings() ==
+            sal::allocator::read_cache_settings{!cache_was.enabled, 600, 64});
+      CHECK_THROWS_AS(db->set_read_cache_settings({true, 0, 64}), std::invalid_argument);
+      CHECK(db->read_cache_settings().window_sec == 600);
+      db->set_read_cache_settings(cache_was);
+      CHECK(db->read_cache_settings() == cache_was);
+
       // every commit that has something new syncs once
       auto ws = db->start_write_session();
       for (unsigned i = 0; i < 5; ++i)

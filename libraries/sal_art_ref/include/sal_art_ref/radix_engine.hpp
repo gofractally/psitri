@@ -8312,6 +8312,22 @@ namespace sal_art_ref::radix
       {
          return _engine.underlying_allocator().get_compact_thresholds();
       }
+      /// Change the read cache's settings of an open store: whether reads are sampled
+      /// for promotion, the window (seconds, not 0) the pinned cache's budget is spread
+      /// over and after which a read's mark is cleared, and the pinned cache's size in
+      /// MiB (32 per pinned segment). Any thread, while the store is read, written and
+      /// compacted; a change starts the promotion controller again. A window of 0:
+      /// std::invalid_argument, nothing changed. See
+      /// sal::allocator::set_read_cache_settings.
+      void set_read_cache_settings(const sal::allocator::read_cache_settings& settings)
+      {
+         _engine.underlying_allocator().set_read_cache_settings(settings);
+      }
+      /// The read cache's settings in force.
+      sal::allocator::read_cache_settings read_cache_settings() noexcept
+      {
+         return _engine.underlying_allocator().get_read_cache_settings();
+      }
       void sync(sal::sync_type st = sal::sync_type::msync_sync) { _engine.sync(st); }
       /// Whether the store at `dir` was closed by its last read-write owner, without
       /// opening it. False means a read-only open will refuse it and the next

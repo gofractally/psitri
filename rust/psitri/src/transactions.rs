@@ -309,6 +309,11 @@ impl<S: SharedSnapshot> TransientTransaction<S> {
     pub fn changed_keys(&self) -> u32 {
         self.ops.store().size()
     }
+    /// The bytes of the keys and values this transaction holds aside (what a
+    /// limit on the size of a speculative run goes by).
+    pub fn changed_bytes(&self) -> u64 {
+        self.ops.store().bytes()
+    }
 
     /// Throw away every change and start again on the same snapshot.
     pub fn reset(&mut self) {

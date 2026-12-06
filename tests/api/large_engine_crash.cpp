@@ -6212,6 +6212,90 @@ TEST_CASE("large engine: a write refused inside is marked whatever an earlier wr
    REQUIRE(failure == "");
 }
 
+// A frame of a detached editor (write_transaction::sub_transaction()) holds the tree as
+// it was, whole: a write refused inside the frame may leave the working tree half
+// changed, and aborting the frame gives exactly that tree up. The editor is usable
+// again. A write that had failed before the frame was made still condemns the editor.
+TEST_CASE("large engine: aborting a detached editor's frame takes a write refused inside it "
+          "with it",
+          "[large-crash][full][frame]")
+{
+   temporary_directory dir;
+   const auto failure = in_child([&] {
+      auto db = database::open(dir.path, psitri::open_mode::create_or_open,
+                               full_config(int64_t(4) << 30));
+      auto ws = db->start_write_session();
+      auto refuse_next = [&](auto&& write)
+      {
+         fault::installed hook;
+         fault::countdown = 0;  // the next allocation: inside the write, after it was admitted
+         bool refused     = false;
+         try
+         {
+            write();
+         }
+         catch (const psitri::storage_full&)
+         {
+            refused = true;
+         }
+         fault::countdown = -1;
+         return refused;
+      };
+      {
+         auto edit = ws->start_write_transaction(ws->create_temporary_tree());
+         for (int i = 0; i < 300; ++i)
+            edit.upsert("before/" + std::to_string(i), std::string(40, 'b'));
+         {
+            auto frame = edit.sub_transaction();
+            frame.upsert("in-frame", "given up");
+            check(refuse_next([&] { frame.upsert("before/7", std::string(900, 'r')); }),
+                  "the allocation was not refused");
+            check(edit.must_abort(), "a write refused inside a frame did not mark the editor");
+            frame.abort();
+         }
+         check(!edit.must_abort(), "aborting the frame did not clear the refusal");
+         edit.upsert("after", "kept");
+         auto built = edit.get_tree();  // throws if the editor were still condemned
+         check(built.get("after") == std::optional<std::string>{"kept"}, "the write after is missing");
+         check(!built.get("in-frame"), "a write of the aborted frame stayed");
+         for (int i = 0; i < 300; ++i)
+            check(built.get("before/" + std::to_string(i)) ==
+                      std::optional<std::string>{std::string(40, 'b')},
+                  "a value from before the frame is damaged");
+         auto tx = ws->start_transaction(0);
+         tx.upsert_subtree("built", std::move(built));
+         tx.commit();
+      }
+      {
+         auto edit = ws->start_write_transaction(ws->create_temporary_tree());
+         for (int i = 0; i < 300; ++i)
+            edit.upsert("before/" + std::to_string(i), std::string(40, 'b'));
+         check(refuse_next([&] { edit.upsert("before/7", std::string(900, 'r')); }),
+               "the second allocation was not refused");
+         {
+            auto frame = edit.sub_transaction();
+            frame.upsert("in-frame", "given up");
+            frame.abort();
+         }
+         check(edit.must_abort(), "a frame cleared a refusal from before it was made");
+         bool handed = true;
+         try
+         {
+            edit.get_tree();
+         }
+         catch (const psitri::storage_full&)
+         {
+            handed = false;
+         }
+         check(!handed, "a condemned editor handed its tree off");
+      }
+      g_failed_inside_expected = 2;
+      ws.reset();
+      audit_clean(*db, "after frames over refused writes");
+   });
+   REQUIRE(failure == "");
+}
+
 TEST_CASE("large engine: a write refused at any of its allocations leaves the transaction as "
           "it was and leaks nothing",
           "[large-crash][fault]")

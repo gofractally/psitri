@@ -6052,13 +6052,101 @@ namespace sal_art_ref::radix
          // changed (see radix_tree::mutate_root): that tree is dropped.
          tree get_tree()
          {
-            if (_t && _t->failed_inside() != _failed_at_start)
+            if (must_abort())
             {
                _wt = tree{};
                _t->throw_failed_inside("the detached tree has been dropped");
             }
             return std::move(_wt);
          }
+         /// Whether a write through this writer failed after its descent had begun, since
+         /// this editor was made or since the last frame that was aborted over the failure:
+         /// get_tree() will then refuse. Aborting the frame the write was made in clears it.
+         bool must_abort() const noexcept { return _t && _t->failed_inside() != _failed_at_start; }
+
+        private:
+         // The savepoint holds a reference to the tree as it is: the next write finds its
+         // root shared and copies everything it changes, so the saved tree stays whole
+         // whatever happens to the working one, a write that fails inside included.
+         struct savepoint
+         {
+            tree saved;
+            bool failed = false;  // a write had already failed inside when it was taken
+         };
+         savepoint save() const { return savepoint{_wt, must_abort()}; }
+         void      restore(savepoint&& sp) noexcept
+         {
+            _wt    = std::move(sp.saved);
+            _wt._t = _t;
+            // The tree a failed write may have left half changed is the one just given up.
+            // A failure from before the savepoint still condemns the editor.
+            if (!sp.failed)
+               _failed_at_start = _t->failed_inside();
+         }
+
+        public:
+         /// A savepoint of this editor's tree, as transaction::sub_transaction() is of a
+         /// root's transaction: writes go on through the editor (or through the frame, which
+         /// forwards them); frame::commit() keeps them, frame::abort() (or the frame's
+         /// destructor) puts the tree back as it was. Frames nest, and end innermost first.
+         /// This is what a block built on a detached tree uses for each of its transactions.
+         /// The editor must outlive the frame and must not be moved while one is open.
+         class frame
+         {
+          private:
+            friend class write_transaction;
+            write_transaction*         _wt = nullptr;
+            write_transaction::savepoint _sp;
+            bool                       _active = false;
+            frame(write_transaction* wt, write_transaction::savepoint sp)
+                : _wt(wt), _sp(std::move(sp)), _active(true)
+            {
+            }
+
+           public:
+            frame(frame&& o) noexcept : _wt(o._wt), _sp(std::move(o._sp)), _active(o._active)
+            {
+               o._active = false;
+            }
+            frame(const frame&)            = delete;
+            frame& operator=(const frame&) = delete;
+            ~frame() { if (_active) abort(); }
+            void upsert(key_view k, value_view v) { _wt->upsert(k, v); }
+            void upsert_typed(key_view k, uint16_t typenum, value_view token) { _wt->upsert_typed(k, typenum, token); }
+            void upsert_subtree(key_view k, tree&& sub) { _wt->upsert_subtree(k, std::move(sub)); }
+            void upsert_subtree(key_view k, const tree& sub) { _wt->upsert_subtree(k, sub); }
+            int  remove(key_view k) { return _wt->remove(k); }
+            uint64_t remove_range_counted(key_view lower, key_view upper)
+            {
+               return _wt->remove_range_counted(lower, upper);
+            }
+            cursor snapshot_cursor() const { return _wt->snapshot_cursor(); }
+            bool   is_subtree(key_view k) const { return _wt->is_subtree(k); }
+            tree   get_subtree(key_view k) const { return _wt->get_subtree(k); }
+            template <class T = std::string, std::integral Offset = uint64_t>
+            std::optional<T> get(key_view k, Offset offset = 0, uint64_t length = adb::read_all) const { return _wt->template get<T>(k, offset, length); }
+            template <class F>
+               requires adb::detail::value_callback<F>
+            bool get(key_view k, F&& fn, uint64_t offset = 0, uint64_t length = adb::read_all) const { return _wt->get(k, std::forward<F>(fn), offset, length); }
+            template <class F>
+               requires adb::detail::value_callback<F>
+            point_result get_point(key_view k, F&& fn) const { return _wt->get_point(k, std::forward<F>(fn)); }
+            bool  must_abort() const noexcept { return _wt->must_abort(); }
+            frame sub_transaction() { return _wt->sub_transaction(); }
+            void  commit() noexcept  // keep what was written; the savepoint's reference goes
+            {
+               _sp     = {};
+               _active = false;
+            }
+            void abort() noexcept
+            {
+               if (!_active)
+                  return;
+               _wt->restore(std::move(_sp));
+               _active = false;
+            }
+         };
+         frame sub_transaction() { return frame(this, save()); }
       };
 
       // ── psitri-compatible engine entry points (database/write_session delegate here) ──

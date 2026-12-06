@@ -24,6 +24,13 @@ if(Catch2_FOUND)
     set_target_properties(root-writer-stress-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     add_test(NAME root-writer-stress-tests COMMAND root-writer-stress-tests)
 
+    # Blocks built on detached trees with a frame per transaction, appended to a
+    # fork database by the session that built them.
+    add_executable(detached-blocks-tests api/detached_blocks.cpp)
+    target_link_libraries(detached-blocks-tests PRIVATE psitri::api Catch2::Catch2WithMain)
+    set_target_properties(detached-blocks-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    add_test(NAME detached-blocks-tests COMMAND detached-blocks-tests)
+
     # Small Engine operating limits: process kill, space reuse, storage ceiling.
     add_executable(small-engine-tests api/small_engine.cpp)
     target_link_libraries(small-engine-tests PRIVATE psitri::api psitri::small Catch2::Catch2WithMain)

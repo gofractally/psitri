@@ -387,11 +387,16 @@ mod tests {
     }
     impl Store {
         fn new(name: &str, enabled: bool, window_sec: u64) -> Store {
+            Store::with_budget(name, enabled, window_sec, RuntimeConfig::default().max_pinned_cache_size_mb)
+        }
+        /// A store whose pinned cache is `pinned_mb` (32 per segment).
+        fn with_budget(name: &str, enabled: bool, window_sec: u64, pinned_mb: u64) -> Store {
             let dir = std::env::temp_dir().join(format!("sal-read-cache-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let cfg = RuntimeConfig {
                 enable_read_cache: enabled as u8,
                 read_cache_window_sec: window_sec,
+                max_pinned_cache_size_mb: pinned_mb,
                 ..RuntimeConfig::default()
             };
             let alloc = Allocator::open_read_write(&dir, cfg, OpenMode::CreateNew, Box::new(Plain)).unwrap();
@@ -482,13 +487,20 @@ mod tests {
 
     #[test]
     fn a_queued_object_is_moved_and_counted() {
-        let store = Store::new("moved", true, 18_000);
+        // room for one pinned segment: the segment the objects were written
+        // to stops being pinned when the next one is handed out
+        let store = Store::with_budget("moved", true, 18_000, 32);
         let alloc = store.alloc();
         alloc.set_read_cache_difficulty(0);
         let addresses = store.objects(10);
         let hot = addresses[4];
         let before = store.word(hot).loc();
         let source = before.segment();
+        assert_eq!(alloc.pinned_segments(), vec![source], "what a writer is given is pinned");
+        store.objects(1);
+        let pinned = alloc.pinned_segments();
+        assert_eq!(pinned.len(), 1, "the budget is one segment");
+        assert_ne!(pinned, vec![source], "the older one gave way");
         let freed_before = alloc.segment_freed_space(source);
         let copied_before = alloc.compactor_bytes_copied();
         {
@@ -511,11 +523,9 @@ mod tests {
             let obj = ses.resolve(hot).unwrap();
             assert!(obj.bytes()[AllocHeader::SIZE..].iter().all(|b| *b == 4));
             // (That read made it pending again: `active` stays set through a
-            // promotion, so one more sampled read queues it. Whether it is
-            // then copied again is the pinned segments' business: an object
-            // that is already in a hot segment young enough to stay is
-            // counted and not moved. Here it is taken off the queue so that
-            // the last assertion sees an empty one.)
+            // promotion, so one more sampled read queues it. It is taken off
+            // the queue here so that the last assertion sees an empty one;
+            // what becomes of such an object is the next test.)
             assert_eq!(alloc.read_cache_backlog(), 1);
             let mut drop = [PtrAddress(0); 4];
             assert_eq!(alloc.rcache_queue(ses.session_num()).pop(&mut drop), 1);
@@ -525,20 +535,49 @@ mod tests {
                 assert!(ses.resolve(*address).unwrap().bytes()[AllocHeader::SIZE..].iter().all(|b| *b == i as u8));
             }
         }
-        // counted: moved into a segment that is not pinned (nothing is, yet)
+        // counted: from a segment that is not pinned into one that is
+        let destination = after.loc().segment();
+        assert!(alloc.pinned_segments().contains(&destination));
         let totals = alloc.read_cache_totals();
         assert_eq!(
             totals,
             CacheTotals {
                 policy_satisfied_bytes: 128,
                 promoted_bytes: 128,
-                promoted_to_cold_promotions: 1,
-                promoted_to_cold_bytes: 128,
+                cold_to_hot_promotions: 1,
+                cold_to_hot_promoted_bytes: 128,
                 ..CacheTotals::default()
             }
         );
         // a pass with nothing queued moves nothing
         assert_eq!(alloc.promote_read_cache_now().unwrap(), PromoteStats::default());
+    }
+
+    #[test]
+    fn a_hot_object_in_a_young_pinned_segment_is_counted_and_not_moved() {
+        // (the C++ test "compactor skips young hot objects")
+        let store = Store::new("young-hot", true, 18_000);
+        let alloc = store.alloc();
+        alloc.set_read_cache_difficulty(0);
+        let addresses = store.objects(4);
+        let hot = addresses[1];
+        let before = store.word(hot).loc();
+        assert!(alloc.pinned_segments().contains(&before.segment()));
+        {
+            let ses = AllocatorSession::new(alloc).unwrap();
+            ses.resolve(hot).unwrap();
+            ses.resolve(hot).unwrap();
+        }
+        assert_eq!(alloc.read_cache_backlog(), 1);
+        let copied_before = alloc.compactor_bytes_copied();
+        let stats = alloc.promote_read_cache_now().unwrap();
+        assert_eq!((stats.taken, stats.moved), (1, 0));
+        assert_eq!(alloc.read_cache_backlog(), 0);
+        assert_eq!(store.word(hot).loc(), before, "it stays where it is");
+        assert_eq!(alloc.compactor_bytes_copied(), copied_before, "nothing was written for it");
+        let totals = alloc.read_cache_totals();
+        assert_eq!((totals.young_hot_skips, totals.young_hot_skipped_bytes), (1, 128));
+        assert_eq!(totals.promoted_bytes, 0);
     }
 
     #[test]

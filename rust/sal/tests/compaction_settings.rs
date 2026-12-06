@@ -55,8 +55,8 @@ impl Drop for Scratch {
     }
 }
 
-/// Nothing is pinned by this port; with no pinned cache configured the
-/// unpinned threshold is the one its compactor goes by.
+/// No pinned cache: nothing is pinned, and the unpinned threshold is the one
+/// every segment goes by.
 fn config(unpinned_mb: u8, pinned_mb: u8) -> RuntimeConfig {
     RuntimeConfig {
         max_pinned_cache_size_mb: 0,
@@ -274,15 +274,6 @@ fn qualifies_cases() {
     assert_eq!(MAX_COMPACT_THRESHOLD_MB as u64, SEGMENT_SIZE / MIB);
     // above the range (only a configuration given at open can hold it): never reached
     assert_eq!(compact_threshold_bytes(255), 255 * MIB);
-    // this port: one of the two for every segment, by whether a pinned cache is configured
-    assert_eq!(
-        sal::effective_thresholds(16, 4, false),
-        CompactThresholds { unpinned_bytes: 16 * MIB, pinned_bytes: 16 * MIB, cannot_grow_bytes: 0 }
-    );
-    assert_eq!(
-        sal::effective_thresholds(16, 4, true),
-        CompactThresholds { unpinned_bytes: 4 * MIB, pinned_bytes: 4 * MIB, cannot_grow_bytes: 0 }
-    );
 }
 
 #[test]

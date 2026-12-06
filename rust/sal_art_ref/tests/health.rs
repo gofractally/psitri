@@ -31,16 +31,15 @@ fn key(i: u32) -> [u8; 12] {
     k[4..].copy_from_slice(format!("{i:08}").as_bytes());
     k
 }
-/// What the compactor thread of this port would take of `map`: segments that
-/// are read-only and in no other state, with freed space at or over its
-/// threshold (the pinned one when a pinned cache is configured, else the
-/// unpinned one; see `sal::compactor`).
+/// What the compactor thread would take of `map`: segments that are
+/// read-only and in no other state, with freed space at or over the
+/// threshold of their kind (pinned or not, by the flag).
 fn compactable(cfg: &sal::RuntimeConfig, map: &[SegmentHealth]) -> usize {
-    let thresholds = sal::effective_thresholds(
-        cfg.compact_unpinned_unused_threshold_mb as u32,
-        cfg.compact_pinned_unused_threshold_mb as u32,
-        cfg.max_pinned_cache_size_mb != 0,
-    );
+    let thresholds = sal::CompactThresholds {
+        unpinned_bytes: sal::compact_threshold_bytes(cfg.compact_unpinned_unused_threshold_mb as u32),
+        pinned_bytes: sal::compact_threshold_bytes(cfg.compact_pinned_unused_threshold_mb as u32),
+        cannot_grow_bytes: 0,
+    };
     map.iter()
         .enumerate()
         .filter(|(seg, s)| sal::qualifies(*seg as u32, s.freed, s.flags, 0, &thresholds))
@@ -127,7 +126,10 @@ fn segments_by_state_reclaimable_bytes_and_bytes_written() {
     assert!(full.limit_bytes >= full.store_bytes);
     assert!(!full.cannot_grow);
     assert_eq!(full.sessions, 0); // the write session has ended
-    assert_eq!(full.segments_pinned, 0);
+    // pinned: what the provider handed out while a pinned cache is configured
+    // (a placement, by the flag); nothing is locked into memory unless asked
+    let pinned_cache = sal_art_ref::default_config().max_pinned_cache_size_mb != 0;
+    assert_eq!(full.segments_pinned != 0, pinned_cache);
     assert_eq!(full.mlock_failures, 0);
     assert_eq!(full, reader.sample().unwrap()); // the handle and the database: one source
 
@@ -144,6 +146,10 @@ fn segments_by_state_reclaimable_bytes_and_bytes_written() {
     assert_eq!(
         map[..n].iter().filter(|s| s.flags & FLAG_ACTIVE != 0).count() as u32,
         full.segments_active
+    );
+    assert_eq!(
+        map[..n].iter().filter(|s| s.flags & 2 != 0).count() as u32,
+        full.segments_pinned
     );
     assert_eq!(db.health_segments(&mut map[..1]), 1);
     assert_eq!(db.health_segments(&mut []), 0);
@@ -368,9 +374,9 @@ fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
             assert_eq!((r.freed, r.vage), (c.freed, c.vage), "{what}: segment {seg}");
         }
     }
-    // What each compactor would take differs by design (the C++ goes by each
-    // segment's pinned flag, this port by whether a pinned cache is
-    // configured): each count is that implementation's rule over its map.
+    // What each compactor would take: the same rule, each over its own map
+    // (which segments are pinned is each implementation's own history: the
+    // C++ pins only what it could lock into memory).
     assert_eq!(rust.segments_compactable as usize, compactable(&cfg, &rust_map), "{what}");
     // (the C++ rule is `sal::qualifies` with both configured thresholds)
     let cpp_thresholds = sal::CompactThresholds {

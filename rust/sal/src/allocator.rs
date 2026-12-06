@@ -20,9 +20,10 @@
 //! Of the C++ background threads there is the compactor. There is no segment
 //! provider thread (a session that needs a segment takes a free one, or grows the
 //! file, under the provider mutex; recycled segments are taken off the read-lock
-//! queue at the same moment), no release thread (the last reference to an object
-//! destroys it at once, on the releasing thread) and no read-bit decay (nothing
-//! is promoted to a pinned cache; nothing is `mlock`ed).
+//! queue at the same moment, and the segment handed out is pinned there while a
+//! pinned cache is configured) and no release thread (the last reference to an
+//! object destroys it at once, on the releasing thread). The read cache's sweep
+//! runs when the read cache is on ([`crate::read_cache`]).
 //!
 //! Files of a store directory (C++ `allocator::allocator`):
 //!
@@ -254,6 +255,10 @@ struct ReadWrite {
     /// an object, so kept here beside what a read loads anyway and not read
     /// out of the mapped configuration each time.
     read_cache_on: AtomicBool,
+    /// Whether pinned segments are also locked into memory (`mlock`). Off
+    /// unless [`Allocator::set_mlock_pinned`] turns it on: a pinned segment
+    /// is first of all where new and hot objects are put together.
+    mlock_pinned: AtomicBool,
     /// `_last_reservation_error`: its errno.
     last_reservation_error: core::sync::atomic::AtomicI32,
     closed: bool,
@@ -272,6 +277,10 @@ pub(crate) struct Provider {
     /// (`claim_segments`) and have not taken them yet. Nobody else takes a free
     /// segment while no more are free than are promised.
     promised: u64,
+    /// The pinned segments (`segment_provider::mlock_segments`): the working
+    /// copy of the set the mapped header holds, changed only together with it
+    /// and with the segments' `pinned` flags ([`Allocator::set_pinned_locked`]).
+    pinned: BTreeSet<u32>,
 }
 
 enum Files {
@@ -509,6 +518,19 @@ pub(crate) fn now_usec() -> u64 {
     unsafe { libc::clock_gettime(clock, &mut ts) };
     ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
 }
+/// `block_allocator::mlock_limit_bytes`: how much this process may lock into
+/// memory (`RLIMIT_MEMLOCK`); `u64::MAX` when it is not limited or not known.
+pub(crate) fn mlock_limit_bytes() -> u64 {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `limit` is a valid `rlimit` to write to.
+    if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0
+        || limit.rlim_cur == libc::RLIM_INFINITY
+    {
+        return u64::MAX;
+    }
+    limit.rlim_cur as u64
+}
+
 pub(crate) fn now_msec() -> u64 {
     now_usec() / 1000
 }
@@ -713,6 +735,7 @@ impl Allocator {
                 compaction: Mutex::new(()),
                 grow_refused: AtomicBool::new(false),
                 read_cache_on: AtomicBool::new(cfg.enable_read_cache != 0),
+                mlock_pinned: AtomicBool::new(false),
                 last_reservation_error: core::sync::atomic::AtomicI32::new(0),
                 closed: false,
             })),
@@ -985,16 +1008,168 @@ impl Allocator {
     /// segments, so that what it emptied is reusable before a writer needs it.
     pub(crate) fn recycle_segments(&self) -> Result<()> {
         let mut p = self.provider();
+        self.unpin_excess_locked(&mut p);
         self.provider_process_recycled_segments(&mut p)
+    }
+
+    /// How many segments may be pinned: the pinned cache's budget
+    /// (`max_pinned_cache_size_mb`, loaded each time: it can be changed while
+    /// the store is open) in segments; while pinned segments are locked into
+    /// memory, no more than the process may lock (`RLIMIT_MEMLOCK`).
+    pub(crate) fn pinned_segment_limit(&self) -> usize {
+        use crate::config::RuntimeConfig as C;
+        let mut mb = self
+            .header
+            .atomic_u64(state::OFFSET_CONFIG + offset_of!(C, max_pinned_cache_size_mb))
+            .load(Relaxed);
+        if self.rw().mlock_pinned.load(Relaxed) {
+            mb = mb.min(mlock_limit_bytes() / MB);
+        }
+        (mb / (SEGMENT_SIZE / MB)).min(crate::config::MAX_SEGMENT_COUNT) as usize
+    }
+    fn segment_ptr(&self, seg: u32) -> *mut libc::c_void {
+        // (in bounds: `seg` is a segment of the file)
+        self.segs.ptr().wrapping_add(seg as usize * SEGMENT_SIZE as usize) as *mut libc::c_void
+    }
+    /// `update_segment_pinned_state`: the one place a segment enters or leaves
+    /// the pinned set. The header's map, the segment's flag and the working
+    /// copy change together, under the provider's lock.
+    fn set_pinned_locked(&self, p: &mut Provider, seg: u32, pinned: bool) {
+        use state::segment_meta::PINNED;
+        let map = crate::mapped_memory::pinned_map::PinnedMap::new(self.header);
+        if pinned {
+            map.set(seg);
+            p.pinned.insert(seg);
+            self.meta_flags(seg).fetch_or(PINNED, Relaxed);
+        } else {
+            map.reset(seg);
+            p.pinned.remove(&seg);
+            self.meta_flags(seg).fetch_and(!PINNED, Relaxed);
+        }
+    }
+    fn provider_counter(&self, index: usize) -> &AtomicU64 {
+        self.header.atomic_u64(state::provider::COUNTERS + index * 8)
+    }
+    /// `mlock` of a segment, counted (`successful_mlock_regions`,
+    /// `failed_mlock_regions`). True when it is locked.
+    fn lock_segment(&self, seg: u32) -> bool {
+        // SAFETY: the range is one whole segment of the mapping.
+        let ok = unsafe { libc::mlock(self.segment_ptr(seg), SEGMENT_SIZE as usize) } == 0;
+        self.provider_counter(if ok { 0 } else { 1 }).fetch_add(1, Relaxed);
+        ok
+    }
+    /// `munlock`, counted (`successful_munlock_regions`, `failed_munlock_regions`).
+    fn unlock_segment(&self, seg: u32) {
+        // SAFETY: as `lock_segment`.
+        let ok = unsafe { libc::munlock(self.segment_ptr(seg), SEGMENT_SIZE as usize) } == 0;
+        self.provider_counter(if ok { 2 } else { 3 }).fetch_add(1, Relaxed);
+    }
+    /// The pinning half of `provider_prepare_segment`: a segment about to be
+    /// handed to a session is pinned while a pinned cache is configured (every
+    /// session, the compactor's too, allocates into pinned segments: what is
+    /// new or was just found hot lies together), and the oldest pinned segment
+    /// gives way when that makes one too many.
+    fn pin_for_use_locked(&self, p: &mut Provider, seg: u32) {
+        let limit = self.pinned_segment_limit();
+        let locking = self.rw().mlock_pinned.load(Relaxed);
+        if limit > 0 {
+            if !p.pinned.contains(&seg) {
+                if locking && !self.lock_segment(seg) {
+                    return; // not locked: not pinned (the C++ rule)
+                }
+                self.set_pinned_locked(p, seg, true);
+                self.unpin_excess_locked(p);
+            }
+        } else if p.pinned.contains(&seg) {
+            if locking {
+                self.unlock_segment(seg);
+            }
+            self.set_pinned_locked(p, seg, false);
+        }
+    }
+    /// `provider_munlock_excess_segments`: while more segments are pinned than
+    /// the budget allows, the one whose data is oldest (the smallest virtual
+    /// age; a segment still being written has none and is passed over) stops
+    /// being pinned. Its objects are not moved: what of them is still read is
+    /// promoted again, into a younger pinned segment. With no budget at all,
+    /// nothing stays pinned.
+    fn unpin_excess_locked(&self, p: &mut Provider) {
+        let limit = self.pinned_segment_limit();
+        while p.pinned.len() > limit {
+            let oldest = p
+                .pinned
+                .iter()
+                .map(|&seg| (self.segment_vage(seg), seg))
+                .filter(|&(vage, _)| vage != 0 || limit == 0)
+                .min();
+            let Some((_, seg)) = oldest else {
+                return;
+            };
+            if self.rw().mlock_pinned.load(Relaxed) {
+                self.unlock_segment(seg);
+            }
+            self.set_pinned_locked(p, seg, false);
+            // no longer kept together in memory: read node by node, not in runs
+            // SAFETY: the range is one whole segment of the mapping.
+            unsafe { libc::madvise(self.segment_ptr(seg), SEGMENT_SIZE as usize, libc::MADV_RANDOM) };
+        }
+    }
+    /// Whether pinned segments are locked into memory (`mlock`) as well as
+    /// being where new and hot objects are placed. Off when a store is opened.
+    /// Turning it on locks the segments pinned now (one that cannot be locked
+    /// stops being pinned and is counted in `mlock_failures`); turning it off
+    /// unlocks them and leaves them pinned.
+    pub fn set_mlock_pinned(&self, on: bool) {
+        if self.read_only() {
+            return;
+        }
+        let mut p = self.provider();
+        if self.rw().mlock_pinned.swap(on, Relaxed) == on {
+            return;
+        }
+        let pinned: Vec<u32> = p.pinned.iter().copied().collect();
+        for seg in pinned {
+            if !on {
+                self.unlock_segment(seg);
+            } else if !self.lock_segment(seg) {
+                self.set_pinned_locked(&mut p, seg, false);
+            }
+        }
+        // (the limit may have become the process's lock limit)
+        self.unpin_excess_locked(&mut p);
+    }
+    /// Recovery emptied the header's pinned map and rewrote every segment's
+    /// state word: the working copy follows.
+    pub(crate) fn forget_pinned(&self) {
+        if !self.read_only() {
+            self.provider().pinned.clear();
+        }
+    }
+    /// Whether pinned segments are locked into memory.
+    pub fn mlock_pinned(&self) -> bool {
+        !self.read_only() && self.rw().mlock_pinned.load(Relaxed)
+    }
+    /// The pinned segments, ascending.
+    pub fn pinned_segments(&self) -> Vec<u32> {
+        if self.read_only() {
+            let count = self.segment_count() as u32;
+            return crate::mapped_memory::pinned_map::PinnedMap::new(self.header)
+                .members_below(count);
+        }
+        self.provider().pinned.iter().copied().collect()
     }
 
     /// `repair_provider_state`: which segments are free. A segment is free when its
     /// bit of the free map is set, or when its state word says free, queued or
     /// nothing and its footer says nothing is allocated in it. Each gets an empty
-    /// footer and the state `free`; the ready queues and both maps are then
-    /// emptied (this port keeps the free set in process memory, and pins nothing),
-    /// which leaves exactly what the next `repair_provider_state`, here or in C++,
-    /// rebuilds the same set from.
+    /// footer and the state `free`; the ready queues and the free map are then
+    /// emptied (this port keeps the free set in process memory), which leaves
+    /// exactly what the next `repair_provider_state`, here or in C++, rebuilds
+    /// the same set from. The pinned set is kept: the map's members that are
+    /// segments of the file stay pinned, the map's upper levels and count are
+    /// rebuilt, and every segment's `pinned` flag is made to say what the map
+    /// says. (Nothing is locked into memory by an open: see
+    /// [`Allocator::set_mlock_pinned`].)
     pub(crate) fn repair_provider_state(&mut self) {
         use state::provider as p;
         use state::segment_meta as m;
@@ -1026,12 +1201,23 @@ impl Allocator {
             h.atomic_u64(q + p::POLY_BITMAP).store(0, Release);
         }
         h.fill(p::FREE_SEGMENTS, p::BITMAP_SIZE, 0);
-        h.fill(p::MLOCK_SEGMENTS, p::BITMAP_SIZE, 0);
+        let map = crate::mapped_memory::pinned_map::PinnedMap::new(h);
+        let pinned: BTreeSet<u32> = map.members_below(count).into_iter().collect();
+        map.replace(pinned.iter().copied());
         for seg in 0..count {
-            self.meta_flags(seg).fetch_and(!m::PINNED, Relaxed);
+            let flag = self.meta_flags(seg);
+            let has = flag.load(Relaxed) & m::PINNED != 0;
+            // (stored only where it changes something)
+            if pinned.contains(&seg) && !has {
+                flag.fetch_or(m::PINNED, Relaxed);
+            } else if !pinned.contains(&seg) && has {
+                flag.fetch_and(!m::PINNED, Relaxed);
+            }
         }
         let mut p = self.provider();
         p.free = free;
+        p.pinned = pinned;
+        self.unpin_excess_locked(&mut p);
         // Segments an earlier owner's compactor emptied and queued: no session of
         // this process holds a lock yet, so all of them come back.
         let _ = self.provider_process_recycled_segments(&mut p);
@@ -1157,9 +1343,7 @@ impl Allocator {
     /// between passes), as a health sample does. The two bytes are independent:
     /// a pass may see the new value of one and the old of the other.
     ///
-    /// This port's compactor applies ONE of the two to every segment (see
-    /// [`crate::compactor::effective_thresholds`]): the unpinned one unless a
-    /// pinned cache is configured.
+    /// Each applies to the segments of its kind, by the `pinned` flag.
     pub fn set_compact_thresholds(&self, unpinned_mb: u32, pinned_mb: u32) -> Result<()> {
         use crate::config::{RuntimeConfig as C, MAX_COMPACT_THRESHOLD_MB as MOST};
         if self.read_only() {
@@ -1419,8 +1603,10 @@ impl Allocator {
         }
     }
 
-    /// `provider_prepare_segment` and `get_new_segment`: takes the free segment of
-    /// the lowest number and hands it out empty, sequenced, in the state `active`.
+    /// `provider_prepare_segment` and `get_new_segment`: takes a free segment (one
+    /// that is pinned already, else the one of the lowest number), pins it while
+    /// a pinned cache is configured, and hands it out empty, sequenced, in the
+    /// state `active`.
     /// `None` when no segment is free (the session's admission makes them exist).
     ///
     /// `promised`: the session holds a promise for the segment (`claim_segments`).
@@ -1433,12 +1619,25 @@ impl Allocator {
             if !promised && p.free.len() as u64 <= p.promised {
                 return Ok(None);
             }
-            let Some(seg) = p.free.pop_first() else {
-                return Ok(None);
+            // `provider_take_segment`: a free segment that is pinned already
+            // first (its pages are the ones in memory), else the lowest free one
+            let seg = p.pinned.iter().copied().find(|seg| p.free.contains(seg));
+            let seg = match seg {
+                Some(seg) => {
+                    p.free.remove(&seg);
+                    seg
+                }
+                None => match p.free.pop_first() {
+                    Some(seg) => seg,
+                    None => return Ok(None),
+                },
             };
             if promised {
                 p.promised = p.promised.saturating_sub(1);
             }
+            // nothing of the segment's last use says how old its new data is
+            self.meta_vage(seg).store(0, Relaxed);
+            self.pin_for_use_locked(&mut p, seg);
             seg
         };
         // From here the segment is this caller's alone: it is in no set, and its
@@ -1730,6 +1929,13 @@ impl Allocator {
                 keep -= 1;
             }
             p.free.retain(|&s| s < keep);
+            let cut: Vec<u32> = p.pinned.range(keep..).copied().collect();
+            for seg in cut {
+                if self.rw().mlock_pinned.load(Relaxed) {
+                    self.unlock_segment(seg);
+                }
+                self.set_pinned_locked(&mut p, seg, false);
+            }
         }
         if (keep as u64) < self.segment_count() {
             self.rw_mut().segs.truncate(keep)?;

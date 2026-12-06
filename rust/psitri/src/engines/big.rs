@@ -150,9 +150,9 @@ impl KvEngine for BigEngine {
 /// | `sync_mode` | what a commit does to be durable ([`EngineConfig::set_sync_mode`]) |
 /// | `checksum_on_commit` | each commit's sync header carries a checksum of what it synced; a power-loss recovery checks it |
 /// | `max_database_size`, `min_free_disk_space` | the two bounds of [`Database::usage`]; a write that would pass either is refused with [`StorageFull`] |
-/// | `compact_pinned_unused_threshold_mb`, `compact_unpinned_unused_threshold_mb` | how much dead space makes the compactor move a segment's live objects: the first when `max_pinned_cache_size_mb` is not 0, the second when it is 0 (the C++ pins nothing then) |
+/// | `compact_pinned_unused_threshold_mb`, `compact_unpinned_unused_threshold_mb` | how much dead space makes the compactor move a segment's live objects: the first for a pinned segment, the second for the others (with `max_pinned_cache_size_mb` 0 nothing is pinned) |
 /// | `checksum_on_compact`, `update_checksum_on_compact`, `validate_checksum_on_compact` | the compactor's checksums, as in C++ |
-/// | `max_pinned_cache_size_mb`, `enable_read_cache`, `read_cache_window_sec` | stored in the header for a C++ owner; nothing is `mlock`ed or promoted to a read cache here, apart from the choice of threshold above |
+/// | `max_pinned_cache_size_mb`, `enable_read_cache`, `read_cache_window_sec` | the pinned cache: how many MiB of segments are pinned (where new and hot objects are placed together), whether reads are sampled for promotion into them, and over what window; pinned segments are locked into memory only when asked |
 /// | `write_protect_on_commit` | every sync write-protects what it commits (and pads to the OS page for it), whatever the sync level; off by default, as in C++ |
 /// | `update_checksum_on_upsert`, `update_checksum_on_modify` | stored; read by neither implementation |
 #[derive(Clone, Copy, Debug)]
@@ -980,8 +980,7 @@ impl Database {
     }
     /// C++ `database::set_compact_thresholds`: changes the compaction thresholds
     /// of the open store, in MiB of freed space: a segment is compacted from
-    /// `unpinned_mb` on (from `pinned_mb` on when a pinned cache is configured;
-    /// this port pins nothing and applies one of the two to every segment).
+    /// `unpinned_mb` on, a pinned one from `pinned_mb` on.
     /// 0..=32 (the segment size; 32: only a segment that is wholly freed). Out
     /// of range: [`Error::InvalidArgument`], nothing changed. Any thread, while
     /// the compactor runs; in force from the compactor's next pass and in the

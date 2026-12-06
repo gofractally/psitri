@@ -128,17 +128,15 @@ pub(crate) fn configured_thresholds_mb(header: MemRegion) -> (u32, u32) {
             .load(Relaxed) as u32,
     )
 }
-/// What this port's compactor goes by now
-/// ([`crate::compactor::effective_thresholds`] of the mapped configuration).
+/// What the compactor goes by now: the configured threshold of each kind (a
+/// segment's `pinned` flag says which applies to it).
 pub(crate) fn thresholds_in_force(header: MemRegion) -> crate::compactor::CompactThresholds {
-    use crate::config::RuntimeConfig as C;
-    use core::mem::offset_of;
     let (unpinned, pinned) = configured_thresholds_mb(header);
-    // (written at open only)
-    let pinned_cache = header
-        .atomic_u64(state::OFFSET_CONFIG + offset_of!(C, max_pinned_cache_size_mb))
-        .load(Relaxed);
-    crate::compactor::effective_thresholds(unpinned, pinned, pinned_cache != 0)
+    crate::compactor::CompactThresholds {
+        unpinned_bytes: crate::compactor::compact_threshold_bytes(unpinned),
+        pinned_bytes: crate::compactor::compact_threshold_bytes(pinned),
+        cannot_grow_bytes: 0,
+    }
 }
 
 /// C++ `sal::health_limit_kind`: which bound the store's limit is.
@@ -194,7 +192,8 @@ pub struct StoreHealth {
     /// provider's lock. 0 unless a C++ owner left some. The C++ keeps one
     /// per active write session, at least one: gofractally/psitri#52.)
     pub segments_queued: u32,
-    /// Flag `pinned`. This port pins nothing: 0.
+    /// Flag `pinned`: segments the provider marked for new and hot objects
+    /// (at most the pinned cache's budget of them).
     pub segments_pinned: u32,
     /// Segments the compactor would take now: read-only and in no other state
     /// (`may_compact`), with freed space at or over the threshold the
@@ -226,10 +225,10 @@ pub struct StoreHealth {
     /// open only, never when its number is given to a new session: the sum
     /// does not decrease while the store is open.
     pub bytes_written: u64,
-    /// Failed mlock calls of the segment provider. This port locks nothing: 0.
+    /// Failed mlock calls of the segment provider (none are made unless
+    /// [`crate::Allocator::set_mlock_pinned`] is on).
     pub mlock_failures: u64,
-    /// The promotion threshold as the header holds it. This port promotes
-    /// nothing, so it stays what the header was created with.
+    /// The read cache's promotion threshold now (the controller moves it).
     pub cache_difficulty: u64,
     /// Operations by kind ([`SessionOperation`]), summed over the 64 rows of
     /// `session_ops.bin`. Zeroed at open only. All 0 on a store opened
@@ -244,9 +243,8 @@ pub struct StoreHealth {
     /// `compact_unpinned_threshold_bytes`, `compact_pinned_threshold_bytes`).
     /// A configured value of N MiB is N * 2^20, except the largest (the
     /// segment size), which is [`crate::compactor::WHOLLY_FREED_BYTES`]: only a
-    /// segment with nothing live in it. This port's compactor applies one of
-    /// the two to every segment (the unpinned one unless a pinned cache is
-    /// configured), and `segments_compactable` is counted by that one.
+    /// segment with nothing live in it. Each applies to the segments of its
+    /// kind, by the `pinned` flag.
     pub compact_unpinned_threshold_bytes: u64,
     pub compact_pinned_threshold_bytes: u64,
     /// The address space asked of the system for the segment file at this

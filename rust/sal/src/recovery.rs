@@ -522,6 +522,7 @@ impl Allocator {
         let h = self.header_region();
         h.fill(p::MLOCK_SEGMENTS, p::BITMAP_SIZE, 0);
         h.fill(p::FREE_SEGMENTS, p::BITMAP_SIZE, 0);
+        self.forget_pinned();
         for q in [p::READY_PINNED, p::READY_UNPINNED] {
             h.atomic_u64(q + p::POLY_CONSUMER).store(0, Relaxed);
             h.atomic_u64(q + p::POLY_PRODUCER).store(0, Relaxed);

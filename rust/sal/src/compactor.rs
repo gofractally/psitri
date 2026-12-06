@@ -35,15 +35,10 @@
 //!
 //! # What is different from the C++
 //!
-//! * Nothing is `mlock`ed here, so there are no pinned segments. The C++ decides
-//!   by that flag which threshold a segment must reach to be worth moving
-//!   (`compact_pinned_unused_threshold_mb`, 4 MiB by default, for pinned ones;
-//!   `compact_unpinned_unused_threshold_mb`, 16 MiB, for the others), and its
-//!   writers allocate into pinned segments by default. This compactor applies the
-//!   pinned threshold to every segment: it is what a C++ owner applies to what
-//!   its writers wrote, and it is what keeps a store written here about as large
-//!   as the same store written there.
-//! * Nothing is promoted to a read cache (`compactor_promote_rcache_data`).
+//! * A pinned segment is one the provider marked when it handed it out (see
+//!   `Allocator::pin_for_use_locked`); it is locked into memory only when
+//!   `Allocator::set_mlock_pinned` says so, where the C++ always locks. The two
+//!   thresholds apply by the flag, as in the C++.
 //! * A compaction gives up no references (the C++ `pending_release_list` is for
 //!   typed values, whose hooks this port does not have).
 
@@ -196,16 +191,21 @@ fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
         // The read cache, when it is on: what the sessions queued is moved
         // before and after a compaction, as in the C++ loop. Off: nothing of
         // it is done.
-        let mut worked = false;
-        if alloc.read_cache_on() {
-            worked |= crate::read_cache::promote_rcache_data(alloc, &mut ses, &mut promoted).unwrap_or(false);
-        }
         // (an error: no room to copy into, or the file could not be extended:
         // the compactor waits, it does not stop)
-        worked |= compact_pass(alloc, &mut ses, thread, &mut stats).unwrap_or(false);
-        if alloc.read_cache_on() {
-            worked |= crate::read_cache::promote_rcache_data(alloc, &mut ses, &mut promoted).unwrap_or(false);
-        }
+        let cache = alloc.read_cache_on();
+        let mut worked = false;
+        let mut promote = |ses: &mut AllocatorSession<'_>| {
+            cache
+                && crate::read_cache::promote_rcache_data(alloc, ses, &mut promoted).unwrap_or(false)
+        };
+        worked |= promote(&mut ses);
+        worked |= compact_threshold_pass(alloc, &mut ses, thread, &mut stats, true).unwrap_or(false);
+        worked |= promote(&mut ses);
+        worked |= compact_threshold_pass(alloc, &mut ses, thread, &mut stats, false).unwrap_or(false);
+        let before = stats.segments;
+        let _ = compact_deadest_segments(alloc, &mut ses, thread, &mut stats);
+        worked |= stats.segments != before;
         let _ = alloc.recycle_segments();
         if !worked && !thread.yield_for(Duration::from_millis(1)) {
             break;
@@ -310,64 +310,44 @@ pub const fn qualifies(
             || (thresholds.cannot_grow_bytes != 0 && freed as u64 >= thresholds.cannot_grow_bytes))
 }
 
-/// The thresholds this port's compactor goes by, from the configured ones
-/// (`unpinned_mb`, `pinned_mb`) and whether a pinned cache is configured.
-///
-/// The C++ applies the pinned threshold to segments it has `mlock`ed and the
-/// unpinned one to the rest, and pins nothing when the pinned cache is
-/// configured to 0 MiB (what the psibase node does). Nothing is pinned here,
-/// so the configuration decides for all segments, whatever their flag says:
-/// the pinned threshold when a pinned cache is configured (the C++ writers
-/// then allocate into pinned segments), the unpinned one when it is not. Both
-/// members of the result are that one value.
-pub const fn effective_thresholds(
-    unpinned_mb: u32,
-    pinned_mb: u32,
-    pinned_cache_configured: bool,
-) -> CompactThresholds {
-    let bytes = compact_threshold_bytes(if pinned_cache_configured {
-        pinned_mb
-    } else {
-        unpinned_mb
-    });
-    CompactThresholds {
-        unpinned_bytes: bytes,
-        pinned_bytes: bytes,
-        cannot_grow_bytes: 0,
-    }
-}
-
-/// One pass: `compact_pinned_segment` (see the module documentation for why its
-/// threshold) and `compact_deadest_segments`. True when a segment was compacted.
-fn compact_pass(
+/// `compact_pinned_segment` (`pinned`, the 16 youngest that qualify) or
+/// `compact_unpinned_segment` (the 8 youngest of the others): the segments of
+/// one kind whose dead space is at or over that kind's threshold are
+/// compacted when, between them, they give back at least one whole segment.
+/// True when a segment was compacted.
+fn compact_threshold_pass(
     alloc: &Allocator,
     ses: &mut AllocatorSession<'_>,
     thread: &ThreadControl,
     stats: &mut CompactStats,
+    pinned: bool,
 ) -> Result<bool> {
-    const N: usize = 16;
+    let n: usize = if pinned { 16 } else { 8 };
     // The thresholds as they are now: loaded from the mapped configuration at
     // each pass, never kept between passes (`Allocator::set_compact_thresholds`).
     let thresholds = alloc.compact_thresholds_now().for_threshold_pass();
     let now_ms = crate::allocator::now_msec();
     let total = alloc.segment_count() as u32;
-    // the N youngest (by virtual age) of the segments that qualify
-    let mut qualifying: Vec<(u32, u64)> = Vec::with_capacity(N + 1);
+    // the n youngest (by virtual age) of the segments that qualify
+    let mut qualifying: Vec<(u32, u64)> = Vec::with_capacity(n + 1);
     let mut potential_free_space = 0u64;
     for seg in 0..total {
         // (acquire: the state word hands the segment over; see `may_compact`)
         let flags = alloc.meta_flags(seg).load(core::sync::atomic::Ordering::Acquire);
+        if (flags & state::segment_meta::PINNED != 0) != pinned {
+            continue;
+        }
         let freed = alloc.segment_freed_space(seg);
         if !qualifies(seg, freed, flags, now_ms, &thresholds) {
             continue;
         }
         let freed = freed as u64;
-        // insert_sorted_pair: descending by age, at most N
+        // insert_sorted_pair: descending by age, at most n
         let vage = alloc.meta_vage(seg).load(Relaxed);
-        if qualifying.len() < N || vage > qualifying[qualifying.len() - 1].1 {
+        if qualifying.len() < n || vage > qualifying[qualifying.len() - 1].1 {
             let at = qualifying.partition_point(|&(_, v)| v >= vage);
             qualifying.insert(at, (seg, vage));
-            qualifying.truncate(N);
+            qualifying.truncate(n);
             potential_free_space += freed;
         }
     }
@@ -380,7 +360,6 @@ fn compact_pass(
             compact_segment(alloc, ses, seg, Some(thread), stats)?;
         }
     }
-    compact_deadest_segments(alloc, ses, thread, stats)?;
     Ok(stats.segments != before)
 }
 

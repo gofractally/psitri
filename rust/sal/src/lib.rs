@@ -88,7 +88,7 @@ pub use allocator_session::{AllocatorSession, RootWriter};
 #[doc(hidden)]
 pub use block_allocator::testing_refuse_address_space_above;
 pub use compactor::{
-    compact_threshold_bytes, effective_thresholds, qualifies, BackgroundThreads, CompactStats,
+    compact_threshold_bytes, qualifies, BackgroundThreads, CompactStats,
     CompactThresholds, DEADEST_MIN_FREED_BYTES, WHOLLY_FREED_BYTES,
 };
 pub use config::{RuntimeConfig, SyncType};

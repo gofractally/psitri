@@ -132,6 +132,9 @@ impl Allocator {
         if !self.read_cache_on() {
             return Ok(stats);
         }
+        // as the compactor's loop does between passes: emptied segments come
+        // back, and pinned segments over the budget stop being pinned
+        self.recycle_segments()?;
         let mut ses = AllocatorSession::new(self)?;
         let result = crate::read_cache::promote_rcache_data(self, &mut ses, &mut stats);
         let finished = ses.finish();

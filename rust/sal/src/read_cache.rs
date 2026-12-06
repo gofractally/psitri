@@ -664,6 +664,107 @@ mod tests {
     }
 
     #[test]
+    fn a_hot_set_scattered_over_segments_ends_up_together_and_is_then_left_alone() {
+        use std::collections::BTreeSet;
+        // one pinned segment's budget; four segments of 4 KiB objects
+        let store = Store::with_budget("skew", true, 18_000, 32);
+        let alloc = store.alloc();
+        alloc.set_read_cache_difficulty(0);
+        const SIZE: u32 = 4000; // (with its header: within what the cache takes, 4096)
+        const COUNT: u32 = 4 * 8192;
+        let addresses: Vec<PtrAddress> = {
+            let mut ses = AllocatorSession::new(alloc).unwrap();
+            let all = (0..COUNT)
+                .map(|i| {
+                    ses.alloc(HeaderType(5), SIZE as usize, &[], |bytes, _| bytes[AllocHeader::SIZE..].fill(i as u8))
+                        .unwrap()
+                })
+                .collect();
+            ses.sync(SyncType::None, &[]).unwrap();
+            ses.finish().unwrap();
+            all
+        };
+        // every 163rd object is hot: about 200 of them, in every segment
+        let hot: Vec<PtrAddress> = addresses.iter().copied().step_by(163).collect();
+        let segments_of = |set: &[PtrAddress]| -> BTreeSet<u32> {
+            set.iter().map(|a| store.word(*a).loc().segment()).collect()
+        };
+        let before = segments_of(&hot);
+        assert!(before.len() >= 4, "scattered: {before:?}");
+        let cold_before: Vec<_> = addresses.iter().map(|a| store.word(*a).loc()).collect();
+
+        // (An object of 32 cache lines wins one draw in 32 at difficulty 0:
+        // the larger the object, the more reads it takes. Read until each
+        // has won twice.)
+        let read_until_all_are_queued = || {
+            // (the controller answers a burst of promotions over this small
+            // budget by raising the difficulty: set back, so that the test
+            // is about where objects go, not how often they are chosen)
+            alloc.set_read_cache_difficulty(0);
+            let ses = AllocatorSession::new(alloc).unwrap();
+            for _ in 0..5000 {
+                for a in &hot {
+                    ses.resolve(*a).unwrap();
+                }
+                if hot.iter().all(|a| store.word(*a).pending_cache()) {
+                    return;
+                }
+            }
+            panic!("not every hot object was queued");
+        };
+        read_until_all_are_queued();
+        assert_eq!(alloc.read_cache_backlog(), hot.len() as u64);
+        let stats = alloc.promote_read_cache_now().unwrap();
+        assert_eq!(stats.taken, hot.len() as u64);
+        // Together: what was moved lies in one segment, a pinned one. (What
+        // was already in the newest pinned segment when the pass began may
+        // have stayed there: one more segment at most.)
+        let after = segments_of(&hot);
+        assert!(after.len() <= 2, "together: {after:?}");
+        let moved: Vec<PtrAddress> = hot
+            .iter()
+            .copied()
+            .filter(|a| !before.contains(&store.word(*a).loc().segment()))
+            .collect();
+        assert!(moved.len() as u64 >= hot.len() as u64 * 3 / 4, "{} of {}", moved.len(), hot.len());
+        assert_eq!(moved.len() as u64, stats.moved);
+        let destination = segments_of(&moved);
+        assert_eq!(destination.len(), 1);
+        assert!(alloc.pinned_segments().contains(destination.iter().next().unwrap()));
+        // nothing else moved
+        let hot_set: BTreeSet<u32> = hot.iter().map(|a| a.0).collect();
+        for (a, was) in addresses.iter().zip(&cold_before) {
+            if !hot_set.contains(&a.0) {
+                assert_eq!(store.word(*a).loc(), *was);
+            }
+        }
+        // every object still reads as what was written
+        {
+            let ses = AllocatorSession::new(alloc).unwrap();
+            for (i, a) in addresses.iter().enumerate().step_by(163) {
+                assert!(ses.resolve(*a).unwrap().bytes()[AllocHeader::SIZE..].iter().all(|b| *b == i as u8));
+            }
+        }
+        // Read again and again: what is in the young pinned segment is
+        // counted and left where it is. Nothing more is written for it.
+        let copied = alloc.compactor_bytes_copied();
+        for _ in 0..3 {
+            read_until_all_are_queued();
+            alloc.promote_read_cache_now().unwrap();
+        }
+        let again: Vec<_> = moved.iter().map(|a| store.word(*a).loc().segment()).collect();
+        assert!(again.iter().all(|s| destination.contains(s)));
+        let rewritten = alloc.compactor_bytes_copied() - copied;
+        // (only the few that had stayed in the writer's last segment, once
+        // that segment stopped being pinned, may still be moved)
+        assert!(
+            rewritten <= (hot.len() - moved.len()) as u64 * SIZE as u64,
+            "{rewritten} bytes written again"
+        );
+        assert!(alloc.read_cache_totals().young_hot_skips >= moved.len() as u64);
+    }
+
+    #[test]
     fn disabled_is_off() {
         let store = Store::new("disabled", false, 18_000);
         let alloc = store.alloc();

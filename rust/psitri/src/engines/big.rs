@@ -990,6 +990,32 @@ impl Database {
         self.core
             .with_sa(|db| db.set_compact_thresholds(unpinned_mb, pinned_mb))
     }
+    /// Changes the read cache's settings of the open store: whether reads are
+    /// sampled for promotion, the window (seconds, not 0) the pinned cache's
+    /// budget is spread over and after which a read's mark is cleared, and
+    /// the pinned cache's size in MiB (32 per pinned segment). Any thread,
+    /// while the store is read, written and compacted; a change starts the
+    /// promotion controller again. See [`sal::Allocator::set_read_cache_settings`].
+    pub fn set_read_cache_settings(&self, settings: sal::ReadCacheSettings) -> Result<()> {
+        self.core.with_sa(|db| db.set_read_cache_settings(settings))
+    }
+    /// The read cache's settings in force.
+    pub fn read_cache_settings(&self) -> Result<sal::ReadCacheSettings> {
+        self.core.with_sa(|db| Ok(db.read_cache_settings()))
+    }
+    /// The read cache's totals since the store was created (bytes promoted,
+    /// by where from and where to; what was left where it was).
+    pub fn read_cache_totals(&self) -> Result<sal::CacheTotals> {
+        self.core.with_sa(|db| Ok(db.read_cache_totals()))
+    }
+    /// Whether pinned segments are also locked into memory (`mlock`); off at
+    /// open. See [`sal::Allocator::set_mlock_pinned`].
+    pub fn set_mlock_pinned(&self, on: bool) -> Result<()> {
+        self.core.with_sa(|db| {
+            db.set_mlock_pinned(on);
+            Ok(())
+        })
+    }
     /// C++ `database::compact_thresholds()`: the thresholds in force, MiB:
     /// `(unpinned_mb, pinned_mb)`.
     pub fn compact_thresholds(&self) -> Result<(u32, u32)> {

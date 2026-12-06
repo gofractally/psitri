@@ -1159,6 +1159,25 @@ impl Database {
     pub fn set_compact_thresholds(&self, unpinned_mb: u32, pinned_mb: u32) -> sal::Result<()> {
         self.alloc.set_compact_thresholds(unpinned_mb, pinned_mb)
     }
+    /// Changes the read cache's settings of the open store (whether reads are
+    /// sampled, the window, the pinned cache's size). See
+    /// [`sal::Allocator::set_read_cache_settings`].
+    pub fn set_read_cache_settings(&self, settings: sal::ReadCacheSettings) -> sal::Result<()> {
+        self.alloc.set_read_cache_settings(settings)
+    }
+    /// The read cache's settings in force.
+    pub fn read_cache_settings(&self) -> sal::ReadCacheSettings {
+        self.alloc.read_cache_settings()
+    }
+    /// The read cache's totals since the store was created.
+    pub fn read_cache_totals(&self) -> sal::CacheTotals {
+        self.alloc.read_cache_totals()
+    }
+    /// Whether pinned segments are also locked into memory (off at open).
+    /// See [`sal::Allocator::set_mlock_pinned`].
+    pub fn set_mlock_pinned(&self, on: bool) {
+        self.alloc.set_mlock_pinned(on)
+    }
     /// C++ `database::compact_thresholds()`: the thresholds in force, MiB:
     /// `(unpinned_mb, pinned_mb)`.
     pub fn compact_thresholds(&self) -> (u32, u32) {

@@ -275,6 +275,9 @@ struct ReadWrite {
     /// The read cache's settings were changed: the compactor, which owns the
     /// controller's interval, starts it again from the initial difficulty.
     cache_restart: AtomicBool,
+    /// Commits that flushed the roots (and, at `fsync` and above, the
+    /// segments) to the device: [`Allocator::commit_flushes`].
+    commit_flushes: AtomicU64,
     /// `_last_reservation_error`: its errno.
     last_reservation_error: core::sync::atomic::AtomicI32,
     closed: bool,
@@ -753,6 +756,7 @@ impl Allocator {
                 read_cache_on: AtomicBool::new(cfg.enable_read_cache != 0),
                 mlock_pinned: AtomicBool::new(false),
                 cache_restart: AtomicBool::new(false),
+                commit_flushes: AtomicU64::new(0),
                 last_reservation_error: core::sync::atomic::AtomicI32::new(0),
                 closed: false,
             })),
@@ -1968,10 +1972,21 @@ impl Allocator {
             return Ok(());
         }
         let rw = self.rw();
+        rw.commit_flushes.fetch_add(1, Relaxed);
         if st >= SyncType::Fsync {
             rw.segs.fsync(false)?;
         }
         rw.roots.sync(st == SyncType::Full)
+    }
+
+    /// How many commits of this process flushed to the device (a commit at a
+    /// sync level below `msync_sync` publishes without flushing and is not
+    /// counted). Since the store was opened.
+    pub fn commit_flushes(&self) -> u64 {
+        if self.read_only() {
+            return 0;
+        }
+        self.rw().commit_flushes.load(Relaxed)
     }
 
     /// Closes the store as `allocator::~allocator` does with its threads stopped:

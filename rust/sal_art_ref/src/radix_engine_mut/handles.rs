@@ -81,6 +81,17 @@ fn must_abort() -> Error {
     )
 }
 
+/// A savepoint of a transaction's working tree
+/// ([`WriteSession::save_detached`]). It owns one reference to that tree,
+/// which [`WriteSession::rollback_detached`] hands back to the transaction and
+/// [`WriteSession::release_savepoint`] gives up: one of the two must be
+/// called, or the tree is kept until the store is next recovered.
+#[must_use]
+pub struct DetachedSavepoint {
+    root: PtrAddress,
+    failed_inside: bool,
+}
+
 impl<'db> WriteSession<'db> {
     /// A reader of the store's objects with this session's read lock held
     /// (taken now if it was not), until [`WriteSession::release_read_lock`].
@@ -192,6 +203,16 @@ impl<'db> WriteSession<'db> {
     }
     /// C++ `commit()` of a root's transaction; returns the commit's number.
     pub fn commit_detached(&mut self, tx: DetachedTransaction<'db>) -> Result<u64> {
+        let sync = self.sync;
+        self.commit_detached_synced(tx, sync)
+    }
+    /// [`WriteSession::commit_detached`], synced as `sync` says and not as the
+    /// database's `sync_mode` does.
+    pub fn commit_detached_synced(
+        &mut self,
+        tx: DetachedTransaction<'db>,
+        sync: sal::SyncType,
+    ) -> Result<u64> {
         let Some(index) = tx.index else {
             // (the working tree is given up: an editor is ended with `into_root`)
             self.release_root(tx.root)?;
@@ -207,7 +228,36 @@ impl<'db> WriteSession<'db> {
             failed_inside: tx.failed_inside,
             done: false,
         }
-        .commit_versioned()
+        .commit_versioned_synced(sync)
+    }
+
+    /// C++ `tree_handle::save()`, for `transaction::sub_transaction()`: a
+    /// savepoint of the transaction's working tree. It holds a reference to
+    /// the tree as it is now, so that nothing written afterwards changes it
+    /// (the next write copies what it changes), and remembers whether a write
+    /// had already failed inside the transaction.
+    pub fn save_detached(&mut self, tx: &DetachedTransaction<'db>) -> Result<DetachedSavepoint> {
+        self.retain_root(tx.root)?;
+        Ok(DetachedSavepoint { root: tx.root, failed_inside: tx.failed_inside })
+    }
+    /// C++ `tree_handle::restore(savepoint)` (a frame's `abort()`): the
+    /// working tree is again the one the savepoint holds; what was written
+    /// since is given up. A write that failed after the savepoint was taken no
+    /// longer condemns the transaction: the tree it left half changed is the
+    /// one given up.
+    pub fn rollback_detached(
+        &mut self,
+        tx: &mut DetachedTransaction<'db>,
+        savepoint: DetachedSavepoint,
+    ) -> Result<()> {
+        let written = std::mem::replace(&mut tx.root, savepoint.root);
+        tx.failed_inside = savepoint.failed_inside;
+        self.release_root(written)
+    }
+    /// A frame's `commit()`: the savepoint is given up and what was written
+    /// since stays in the transaction.
+    pub fn release_savepoint(&mut self, savepoint: DetachedSavepoint) -> Result<()> {
+        self.release_root(savepoint.root)
     }
     /// C++ `abort()`: gives the working tree up, then the root's write lock.
     pub fn abort_detached(&mut self, tx: DetachedTransaction<'db>) -> Result<()> {

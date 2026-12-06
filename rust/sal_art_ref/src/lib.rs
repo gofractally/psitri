@@ -99,7 +99,7 @@ pub use radix_engine::{
     value_slice, Cursor, Database, ReadSession, Snapshot, Tree, TreeStats, Value, READ_ALL,
 };
 pub use radix_engine_mut::{
-    default_config, DetachedTransaction, OpenOptions, RecoveryMode, SubtreeWriter, Transaction,
+    default_config, DetachedSavepoint, DetachedTransaction, OpenOptions, RecoveryMode, SubtreeWriter, Transaction,
     WriteSession, ABOVE_EVERY_KEY,
 };
 pub use radix_type_ids::RadixKind;

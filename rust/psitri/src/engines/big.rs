@@ -1008,6 +1008,12 @@ impl Database {
     pub fn read_cache_totals(&self) -> Result<sal::CacheTotals> {
         self.core.with_sa(|db| Ok(db.read_cache_totals()))
     }
+    /// How many commits of this process flushed to the device since the store
+    /// was opened (a commit synced `none` or `mprotect`/`msync_async`
+    /// publishes without waiting for the device and is not counted).
+    pub fn commit_flushes(&self) -> Result<u64> {
+        self.core.with_sa(|db| Ok(db.allocator().commit_flushes()))
+    }
     /// Addresses the sessions queued for promotion that the compactor has not
     /// looked at yet (an instantaneous figure).
     pub fn read_cache_backlog(&self) -> Result<u64> {
@@ -2283,6 +2289,51 @@ fn edit_set_root(session: &Arc<SessionCore>, slot: usize, tree: Tree) -> Result<
 
 // ── the engine's own transaction ───────────────────────────────────────────────
 
+/// C++ `big_engine::frame`: a savepoint of a [`Transaction`]
+/// ([`Transaction::sub_transaction`]). It is the transaction for as long as
+/// it lives (every method of the transaction is called through it), and ends
+/// with [`Frame::commit`] or [`Frame::abort`]; dropped, it aborts.
+pub struct Frame<'t> {
+    tx: &'t mut Transaction,
+    saved: Option<sa::DetachedSavepoint>,
+}
+impl Frame<'_> {
+    /// Keeps what was written since the frame was made in the transaction.
+    /// Nothing is published: the transaction's own commit does that.
+    pub fn commit(mut self) -> Result<()> {
+        match self.saved.take() {
+            Some(saved) => self.tx.end_frame(saved, true),
+            None => Ok(()),
+        }
+    }
+    /// Gives up what was written since the frame was made: the transaction's
+    /// working tree is as it was then.
+    pub fn abort(mut self) -> Result<()> {
+        match self.saved.take() {
+            Some(saved) => self.tx.end_frame(saved, false),
+            None => Ok(()),
+        }
+    }
+}
+impl std::ops::Deref for Frame<'_> {
+    type Target = Transaction;
+    fn deref(&self) -> &Transaction {
+        self.tx
+    }
+}
+impl std::ops::DerefMut for Frame<'_> {
+    fn deref_mut(&mut self) -> &mut Transaction {
+        self.tx
+    }
+}
+impl Drop for Frame<'_> {
+    fn drop(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            let _ = self.tx.end_frame(saved, false);
+        }
+    }
+}
+
 struct HeldRoot {
     index: u32,
     slot: usize,
@@ -2472,7 +2523,22 @@ impl Transaction {
     /// [`Transaction::commit`], returning the number of the commit that
     /// published the root the transaction was started on: what
     /// `get_root_versioned` reports for the tree it published.
-    pub fn commit_versioned(mut self) -> Result<u64> {
+    pub fn commit_versioned(self) -> Result<u64> {
+        self.commit_impl(None)
+    }
+    /// [`Transaction::commit`] with the sync of this one commit given by the
+    /// caller in place of the database's `sync_mode`. `SyncMode::None`
+    /// publishes with no flush: the commit is visible at once and becomes
+    /// durable with the next commit that flushes. With further roots open,
+    /// each is published with the same `sync`.
+    pub fn commit_synced(self, sync: SyncMode) -> Result<()> {
+        self.commit_impl(Some(sync)).map(|_| ())
+    }
+    /// [`Transaction::commit_synced`], returning the commit's number.
+    pub fn commit_versioned_synced(self, sync: SyncMode) -> Result<u64> {
+        self.commit_impl(Some(sync))
+    }
+    fn commit_impl(mut self, sync: Option<SyncMode>) -> Result<u64> {
         if self.roots.is_empty() {
             return Err(ended());
         }
@@ -2495,7 +2561,10 @@ impl Transaction {
                     .and_then(Option::take)
                     .ok_or_else(ended)?;
                 if publish {
-                    state.ws.commit_detached(tx)
+                    match sync {
+                        Some(sync) => state.ws.commit_detached_synced(tx, sync),
+                        None => state.ws.commit_detached(tx),
+                    }
                 } else {
                     // a root after one that failed is not published
                     state.ws.abort_detached(tx).map(|()| 0)
@@ -2519,6 +2588,38 @@ impl Transaction {
         }
         self.session.db.root_writer_ended();
         first.map(|()| version)
+    }
+    /// C++ `sub_transaction()`: a savepoint over the root the transaction was
+    /// started on. What is written through the frame is written in the
+    /// transaction; [`Frame::commit`] keeps it there, [`Frame::abort`] (or
+    /// dropping the frame) puts the working tree back as it was when the
+    /// frame was made. Frames nest: a frame makes frames, to any depth, and
+    /// each costs one reference to the working tree, no copy.
+    ///
+    /// A write that fails inside a frame after it had begun no longer condemns
+    /// the transaction once the frame is aborted (what it left half changed is
+    /// what the abort gives up). Roots opened with `open_root` are not
+    /// covered, as in C++.
+    pub fn sub_transaction(&mut self) -> Result<Frame<'_>> {
+        let slot = self.primary_slot()?;
+        let saved = self.session.with(|state| {
+            let State { ws, txs } = state;
+            let tx = txs.get_mut(slot).and_then(Option::as_mut).ok_or_else(ended)?;
+            ws.save_detached(tx)
+        })?;
+        Ok(Frame { tx: self, saved: Some(saved) })
+    }
+    fn end_frame(&mut self, saved: sa::DetachedSavepoint, keep: bool) -> Result<()> {
+        let slot = self.primary_slot();
+        self.session.with(|state| {
+            let State { ws, txs } = state;
+            let tx = slot.ok().and_then(|slot| txs.get_mut(slot)).and_then(Option::as_mut);
+            match tx {
+                Some(tx) if !keep => ws.rollback_detached(tx, saved),
+                // kept, or the transaction has ended (its tree is gone with it)
+                _ => ws.release_savepoint(saved),
+            }
+        })
     }
     /// C++ `abort()`: gives the working trees up; the roots are as they were.
     pub fn abort(mut self) -> Result<()> {

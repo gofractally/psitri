@@ -63,7 +63,7 @@ use std::sync::Arc;
 
 // Additions for the public interface (rust/psitri); see the module's own text.
 mod handles;
-pub use handles::DetachedTransaction;
+pub use handles::{DetachedSavepoint, DetachedTransaction};
 
 /// `radix_tree::write_path_budget`: what one write may allocate besides its
 /// value. A bound, not an estimate (see the C++ for the arithmetic).
@@ -791,7 +791,15 @@ impl<'s, 'db> Transaction<'s, 'db> {
     /// [`Transaction::commit`], returning the number of the commit: what
     /// [`crate::ReadSession::snapshot_versioned`] reports for a snapshot of the
     /// root this commit published.
-    pub fn commit_versioned(mut self) -> Result<u64> {
+    pub fn commit_versioned(self) -> Result<u64> {
+        let sync = self.ws.sync;
+        self.commit_versioned_synced(sync)
+    }
+    /// [`Transaction::commit_versioned`] synced as `sync` says and not as the
+    /// database's `sync_mode` does: `SyncType::None` publishes the root with
+    /// no flush at all (it becomes durable with the next commit that
+    /// flushes).
+    pub fn commit_versioned_synced(mut self, sync: SyncType) -> Result<u64> {
         if self.failed_inside {
             return Err(Error::InvalidArgument(
                 "a write of this transaction failed after it had begun; it can only be aborted"
@@ -805,7 +813,7 @@ impl<'s, 'db> Transaction<'s, 'db> {
         let (old, version) = self
             .ws
             .ses
-            .transaction_commit(writer, self.root, self.ws.sync)?;
+            .transaction_commit(writer, self.root, sync)?;
         let released = if old.is_null() {
             Ok(())
         } else {

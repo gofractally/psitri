@@ -3956,23 +3956,39 @@ namespace sal
    {
       return_metadata(returned);
       const int64_t per_write = int64_t(metadata_slots_per_write);
-      for (int attempt = 0; attempt < 2; ++attempt)
+      for (;;)
       {
+         const auto zones = std::pair(_ptr_alloc.num_allocated_zones(), _iref.num_allocated_zones());
          for (uint32_t writes = 128; writes; writes /= 2)
          {
-            const int64_t need  = int64_t(writes) * per_write;
-            const int64_t free  = int64_t(std::min(_ptr_alloc.free_slots(), _iref.free_slots()));
-            const int64_t taken = _meta_reserved.fetch_add(need, std::memory_order_acq_rel);
-            if (free - taken >= need)
-               return writes;
-            _meta_reserved.fetch_sub(need, std::memory_order_release);
+            const int64_t need = int64_t(writes) * per_write;
+            const int64_t free = int64_t(std::min(_ptr_alloc.free_slots(), _iref.free_slots()));
+            // Set aside only what is there: adding first and taking it back when it
+            // was too much shows the sessions asking at the same moment each other's
+            // attempts as slots set aside, and each of them is refused with room for
+            // all.
+            int64_t taken = _meta_reserved.load(std::memory_order_acquire);
+            while (free - taken >= need)
+               if (_meta_reserved.compare_exchange_weak(taken, taken + need,
+                                                        std::memory_order_acq_rel,
+                                                        std::memory_order_acquire))
+                  return writes;
          }
-         // not even one write's worth: a zone more, where it is short, and once more
+         // Not even one write's worth: a zone more, where it is short, and again. Many
+         // sessions come here together and the zone one of them adds is granted to
+         // the first that ask, so this is given up only when no zone could be added:
+         // not by this session, and not by another since it looked.
          const int64_t set_aside = _meta_reserved.load(std::memory_order_acquire) + per_write;
-         if (int64_t(_ptr_alloc.free_slots()) < set_aside)
-            _ptr_alloc.try_add_zone();
-         if (int64_t(_iref.free_slots()) < set_aside)
-            _iref.try_add_zone();
+         const bool    ptr_short = int64_t(_ptr_alloc.free_slots()) < set_aside;
+         const bool    ref_short = int64_t(_iref.free_slots()) < set_aside;
+         bool          refused   = false;
+         if (ptr_short && !_ptr_alloc.try_add_zone())
+            refused = true;
+         if (ref_short && !_iref.try_add_zone())
+            refused = true;
+         if (refused &&
+             zones == std::pair(_ptr_alloc.num_allocated_zones(), _iref.num_allocated_zones()))
+            break;
       }
       SAL_CRASH_POINT("segment:metadata_refused");
       const int  err = std::max(_ptr_alloc.growth_refused_error(), _iref.growth_refused_error());

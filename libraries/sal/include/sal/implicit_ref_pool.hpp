@@ -100,6 +100,7 @@ namespace sal
       uint64_t used() const { return _a.used(); }
       uint64_t free_slots() const noexcept { return _a.free_slots(); }
       bool     try_add_zone() { return _a.try_add_zone(); }
+      uint32_t num_allocated_zones() const { return _a.num_allocated_zones(); }
       int      growth_refused_error() const noexcept { return _a.growth_refused_error(); }
       void     testing_fail_zone_growth(uint32_t count, int error)
       {

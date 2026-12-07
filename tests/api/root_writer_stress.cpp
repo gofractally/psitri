@@ -757,3 +757,66 @@ TEST_CASE("Single-key publications of a dense root agree with a model", "[model]
    }
    std::filesystem::remove_all(dir);
 }
+
+// Every write session asks the store for control blocks and share counters before its
+// first write, many writes' worth at once. Sessions that start together ask together:
+// what the zones hold is soon set aside, the zone one of them adds is granted to the
+// first that ask again, and the rest must not be told that the store is full.
+TEST_CASE("Many write sessions make their first write at the same moment", "[sessions]")
+{
+   const unsigned sessions = env("PSITRI_FIRST_WRITE_SESSIONS", 40);
+   const unsigned rounds   = env("PSITRI_FIRST_WRITE_ROUNDS", 3);
+   for (unsigned round = 0; round < rounds; ++round)
+   {
+      const auto dir = std::filesystem::temp_directory_path() /
+                       ("psitri_first_write_" + std::to_string(::getpid()));
+      std::filesystem::remove_all(dir);
+      {
+         engine::config cfg;
+         cfg.max_pinned_cache_size_mb = 0;
+         auto db = engine::database::open(dir, psitri::open_mode::create_only, cfg);
+         std::vector<std::string> errors(sessions);
+         std::atomic<unsigned>    ready{0};
+         std::atomic<bool>        go{false};
+         {
+            std::vector<std::thread> threads;
+            for (unsigned t = 0; t < sessions; ++t)
+               threads.emplace_back(
+                   [&, t]
+                   {
+                      try
+                      {
+                         auto ws = db->start_write_session();
+                         ++ready;
+                         while (!go.load())
+                            std::this_thread::yield();
+                         auto tx = ws->start_transaction(1 + t);
+                         tx.upsert("key", std::to_string(t));
+                         tx.commit();
+                      }
+                      catch (const std::exception& e)
+                      {
+                         ++ready;
+                         errors[t] = e.what();
+                      }
+                   });
+            while (ready.load() < sessions)
+               std::this_thread::yield();
+            go = true;
+            for (auto& thread : threads)
+               thread.join();
+         }
+         auto rs = db->start_read_session();
+         for (unsigned t = 0; t < sessions; ++t)
+         {
+            INFO("session " << t);
+            CHECK(errors[t] == "");
+            auto c = rs->create_cursor(1 + t);
+            std::optional<std::string> got;
+            c.get("key", [&](std::string_view v) { got.emplace(v); });
+            CHECK(got == std::optional(std::to_string(t)));
+         }
+      }
+      std::filesystem::remove_all(dir);
+   }
+}

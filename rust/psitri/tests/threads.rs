@@ -823,3 +823,64 @@ fn writers_readers_and_the_compactor() {
         }
     }
 }
+
+// ── write sessions that start together ─────────────────────────────────────────
+
+/// The C++ `tests/api/root_writer_stress.cpp`, "write sessions that start
+/// together are all granted their first write" (the engine's
+/// `allocator::grant_metadata`, fixed there in 7c82bb90: sessions that asked
+/// for their first grant of control blocks at the same moment were told that
+/// the store was full, on an empty disk). Here: forty threads, each with a
+/// write session of its own, wait at a barrier and then each make their
+/// first write, to a root of their own, on a new store; three stores. None
+/// may be refused, and every root has its row afterwards.
+#[test]
+fn write_sessions_that_start_together_all_get_their_first_write() {
+    const THREADS: usize = 40;
+    for round in 0..3 {
+        let temp = Scratch::new(&format!("threads-first-write-{round}"));
+        let db = big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
+        let barrier = Barrier::new(THREADS);
+        let refused: Vec<String> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|index| {
+                    let (db, barrier) = (&db, &barrier);
+                    scope.spawn(move || -> Result<(), String> {
+                        // The session is made before the barrier whatever
+                        // comes of it: a thread that did not wait would
+                        // leave the others waiting.
+                        let session = db.start_write_session();
+                        barrier.wait();
+                        let session = session.map_err(|e| format!("thread {index}: no session: {e}"))?;
+                        let mut tx = session
+                            .start_transaction(index as u32)
+                            .map_err(|e| format!("thread {index}: no transaction: {e}"))?;
+                        tx.upsert(b"first", format!("write of {index}").as_bytes())
+                            .map_err(|e| format!("thread {index}: upsert: {e}"))?;
+                        tx.commit().map_err(|e| format!("thread {index}: commit: {e}"))?;
+                        Ok(())
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .filter_map(|thread| thread.join().expect("a writer panicked").err())
+                .collect()
+        });
+        assert!(
+            refused.is_empty(),
+            "round {round}: {} of {THREADS} sessions were refused their first write: {:?}",
+            refused.len(),
+            &refused[..refused.len().min(3)]
+        );
+        let reader = db.start_read_session().unwrap();
+        for index in 0..THREADS {
+            let root = reader.get_root(index as u32).unwrap();
+            assert_eq!(
+                root.get(b"first").unwrap().as_deref(),
+                Some(format!("write of {index}").as_bytes()),
+                "round {round}, root {index}"
+            );
+        }
+    }
+}

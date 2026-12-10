@@ -55,12 +55,14 @@ namespace art
 
             offset_t new_off = make_setlist(a, n, new_prefix);
             auto*    new_hdr = a.template as<node_header>(new_off);
-            new_hdr->value_off = old_hdr->value_off;
-            new_hdr->set_cow_seq(old_hdr->cow_seq());
 
-            // Re-read old pointers (arena alloc above may invalidate)
+            // Re-read old pointers (arena alloc above may invalidate) before
+            // anything is read through them
             old_hdr = a.template as<node_header>(old_off);
             old_sv  = setlist_view{old_hdr};
+
+            new_hdr->value_off = old_hdr->value_off;
+            new_hdr->set_cow_seq(old_hdr->cow_seq());
 
             // Copy keys and children into the new (recentered) layout
             setlist_view new_sv{new_hdr};

@@ -1,4 +1,5 @@
 #include <art/art_map.hpp>
+#include <art/heap_arena.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
 #include <atomic>
@@ -1690,4 +1691,49 @@ TEST_CASE("art_map COW no overhead without bump", "[art_map][cow]")
    // (only inner nodes might allocate new leaves for value changes,
    //  but upsert overwrites existing leaf values in place)
    REQUIRE(after_overwrite == after_insert);
+}
+
+// A setlist that gets its 129th child becomes a node256, and the maker of
+// the node256 is handed the setlist's prefix, which lies in the arena. The
+// makers copy such a prefix out before they allocate; it may be longer than
+// their stack buffer (512 bytes).
+TEST_CASE("art_map: a node with a long prefix grows past 128 children", "[art_map][long-prefix]")
+{
+   auto run = [](auto& m, std::size_t shared)
+   {
+      std::string key(shared, 'k');
+      key.push_back('\0');
+      for (unsigned i = 0; i < 256; ++i)
+      {
+         key.back() = static_cast<char>(i);
+         m.upsert(key, uint64_t{i} + 1);
+      }
+      REQUIRE(m.size() == 256);
+      for (unsigned i = 0; i < 256; ++i)
+      {
+         key.back() = static_cast<char>(i);
+         auto* v    = m.get(key);
+         REQUIRE(v != nullptr);
+         REQUIRE(*v == uint64_t{i} + 1);
+      }
+      // The prefix is the one that was put in, to its last byte
+      for (std::size_t at : {std::size_t{0}, shared / 2, shared - 1})
+      {
+         std::string other = key;
+         other[at]         = 'x';
+         REQUIRE(m.get(other) == nullptr);
+      }
+   };
+   for (std::size_t shared : {100u, 511u, 512u, 513u, 600u, 1000u})
+   {
+      INFO("shared bytes: " << shared);
+      {
+         art_map<uint64_t> m;
+         run(m, shared);
+      }
+      {
+         art_map<uint64_t, heap_arena> m(1u << 12);
+         run(m, shared);
+      }
+   }
 }

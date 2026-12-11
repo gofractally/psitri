@@ -330,13 +330,18 @@ namespace art
 
    // ── Allocation helpers ────────────────────────────────────────────────────
 
-   /// Save prefix to stack buffer if it points into the arena.
+   /// The bytes of a prefix, safe to read after the next allocation. A
+   /// prefix that lies in the arena is copied out first (an allocation may
+   /// move a heap arena): to `buf` when it fits, to `spill` when it does
+   /// not. A prefix may be as long as partial_len can say (65,535 bytes),
+   /// so the stack buffer alone cannot hold every prefix.
    /// Returns the (possibly relocated) data pointer.
    template <typename Arena>
    const char* save_prefix_if_arena(const Arena&     a,
                                     std::string_view prefix,
                                     char*            buf,
-                                    uint32_t         buf_size) noexcept
+                                    uint32_t         buf_size,
+                                    std::string&     spill)
    {
       // Prefix length must fit in uint16_t (node_header::partial_len).
       // A value exceeding this indicates memory corruption.
@@ -345,8 +350,11 @@ namespace art
       const char* p = prefix.data();
       if (p >= a.base() && p < a.base() + a.bytes_used() && !prefix.empty())
       {
-         assert(prefix.size() <= buf_size);
-         (void)buf_size;
+         if (prefix.size() > buf_size)
+         {
+            spill.assign(p, prefix.size());
+            return spill.data();
+         }
          std::memcpy(buf, p, prefix.size());
          return buf;
       }
@@ -376,7 +384,8 @@ namespace art
    offset_t make_setlist(Arena& a, uint8_t num_children, std::string_view prefix)
    {
       char         pfx_buf[512];
-      const char*  pfx_data = save_prefix_if_arena(a, prefix, pfx_buf, sizeof(pfx_buf));
+      std::string  pfx_spill;
+      const char*  pfx_data = save_prefix_if_arena(a, prefix, pfx_buf, sizeof(pfx_buf), pfx_spill);
       uint16_t     pfx_len  = prefix.size();
 
       uint32_t size = setlist_alloc_size(num_children, pfx_len);
@@ -425,7 +434,8 @@ namespace art
    offset_t make_node256(Arena& a, std::string_view prefix)
    {
       char         pfx_buf[512];
-      const char*  pfx_data = save_prefix_if_arena(a, prefix, pfx_buf, sizeof(pfx_buf));
+      std::string  pfx_spill;
+      const char*  pfx_data = save_prefix_if_arena(a, prefix, pfx_buf, sizeof(pfx_buf), pfx_spill);
       uint16_t     pfx_len  = prefix.size();
 
       uint32_t size = node256_alloc_size(pfx_len);

@@ -594,22 +594,32 @@ namespace art
                 (hdr->type == node_type::setlist || node256_first_child(hdr) >= 256);
       }
 
-      /// Try to collapse a node that has a single child and no key of its own
-      /// into that child (path compression).
-      /// Returns the replacement offset, or cur if no collapse needed.
-      ///
-      /// erase calls this wherever it takes a child or the node's own key
-      /// away, for a setlist and for a node256 alike, so that no node stays in
-      /// the tree with one child and no key: the next erase below it would
-      /// leave it with nothing, and a node with nothing below it ends a walk
-      /// where it stands and has an empty slot for a put to go through.
+      /// The child of a node that goes away, with the node's prefix, the
+      /// child's byte and the child's own prefix joined into one. Rare, and
+      /// the one part of a collapse that needs room for a whole key: out of
+      /// line, so that an erase that joins nothing does not pay for the room.
       template <typename Arena>
-      inline offset_t try_collapse(Arena& a, offset_t cur)
+      [[gnu::noinline, gnu::cold]] offset_t join_with_child(Arena&           a,
+                                                            std::string_view parent_prefix,
+                                                            uint8_t          child_byte,
+                                                            offset_t         only_child)
       {
-         auto* hdr = a.template as<node_header>(cur);
-         if (hdr->num_children != 1 || hdr->value_off != null_offset)
-            return cur;
+         std::string_view cp         = get_prefix(a, only_child);
+         uint32_t         merged_len = parent_prefix.size() + 1 + cp.size();
+         char             merged[65536];  // not initialised; no longer than a key
+         static_assert(max_key_size <= sizeof(merged));
+         std::memcpy(merged, parent_prefix.data(), parent_prefix.size());
+         merged[parent_prefix.size()] = child_byte;
+         std::memcpy(merged + parent_prefix.size() + 1, cp.data(), cp.size());
+         return clone_with_prefix(a, only_child, {merged, merged_len});
+      }
 
+      /// What takes the place of a node that has one child and no key of its
+      /// own: the child as it is if it is a leaf, else the child with the two
+      /// prefixes joined.
+      template <typename Arena>
+      inline offset_t collapse_one_child(Arena& a, node_header* hdr)
+      {
          offset_t         only_child;
          uint8_t          child_byte;
          std::string_view pp;
@@ -630,16 +640,28 @@ namespace art
 
          if (is_leaf(only_child))
             return only_child;
+         return join_with_child(a, pp, child_byte, only_child);
+      }
 
-         // Merge prefixes: parent_prefix + child_byte + child_prefix
-         std::string_view cp = get_prefix(a, only_child);
-         uint32_t         merged_len = pp.size() + 1 + cp.size();
-         char             merged[65536];  // not initialised; no longer than a key
-         static_assert(max_key_size <= sizeof(merged));
-         std::memcpy(merged, pp.data(), pp.size());
-         merged[pp.size()] = child_byte;
-         std::memcpy(merged + pp.size() + 1, cp.data(), cp.size());
-         return clone_with_prefix(a, only_child, {merged, merged_len});
+      /// Try to collapse a node that has a single child and no key of its own
+      /// into that child (path compression).
+      /// Returns the replacement offset, or cur if no collapse needed.
+      ///
+      /// erase calls this wherever it takes a child or the node's own key
+      /// away, for a setlist and for a node256 alike, so that no node stays in
+      /// the tree with one child and no key: the next erase below it would
+      /// leave it with nothing, and a node with nothing below it ends a walk
+      /// where it stands and has an empty slot for a put to go through.
+      ///
+      /// Nearly every erase leaves a node that is not to be collapsed, so that
+      /// answer is given in line, where erase stands; the rest is a call.
+      template <typename Arena>
+      [[gnu::always_inline]] inline offset_t try_collapse(Arena& a, offset_t cur)
+      {
+         auto* hdr = a.template as<node_header>(cur);
+         if (hdr->num_children != 1 || hdr->value_off != null_offset)
+            return cur;
+         return collapse_one_child(a, hdr);
       }
    }  // namespace detail
 

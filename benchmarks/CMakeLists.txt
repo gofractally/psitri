@@ -177,3 +177,11 @@ add_executable(op-count-cost-bench op_count_cost_bench.cpp)
 target_link_libraries(op-count-cost-bench PRIVATE psitri::big)
 target_compile_options(op-count-cost-bench PRIVATE -O3 -DNDEBUG)
 set_target_properties(op-count-cost-bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# psitri::delta_store (art_map over heap_arena) per-operation costs, the C++
+# side of rust/psitri/examples/bench_delta_store.rs.
+add_executable(delta-store-bench delta_store_bench.cpp)
+target_link_libraries(delta-store-bench PRIVATE psitri::transactions)
+target_compile_options(delta-store-bench PRIVATE -O3 -DNDEBUG)
+set_target_properties(delta-store-bench PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

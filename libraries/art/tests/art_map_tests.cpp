@@ -2018,3 +2018,97 @@ TEST_CASE("art_map: a deep path through nodes of 256 slots", "[art_map][depth]")
       }
    require_same(m, expected, probes);
 }
+
+// ── The longest prefix ──────────────────────────────────────────────────────
+//
+// A node holds the bytes that the keys below it share. Where a node is made
+// with a prefix that lies in the arena (a setlist that gets its 129th child
+// and becomes a node256; a key put through a view of a key the map holds)
+// the prefix is copied out before the allocation can move it, and 512 bytes
+// was once all the room it was copied into.
+
+namespace
+{
+   void children_under_a_prefix(std::size_t shared)
+   {
+      CAPTURE(shared);
+      const std::string prefix(shared, 'p');
+
+      art_map<uint64_t>        m;
+      depth_model              expected;
+      std::vector<std::string> probes{prefix, prefix.substr(0, shared / 2), prefix + '\xff', "q", ""};
+      const auto               put = [&](const std::string& key, uint64_t value)
+      {
+         m.upsert(key, value);
+         expected[key] = value;
+         probes.push_back(key);
+      };
+
+      // The keys part after the prefix: the 129th makes a node256 of the setlist
+      for (int c = 0; c < 128; ++c)
+         put(prefix + char(c), c);
+      require_same(m, expected, probes);
+      put(prefix + char(128), 128);
+      require_same(m, expected, probes);
+      for (int c = 129; c < 256; ++c)
+         put(prefix + char(c), c);
+      put(prefix, 1000);  // the prefix is a key too
+      require_same(m, expected, probes);
+
+      // A key that parts half way down the prefix: the node is split and keeps
+      // the rest of its prefix; taken away again, the two parts are joined
+      const std::string half = prefix.substr(0, shared / 2) + "!";
+      put(half, 2000);
+      require_same(m, expected, probes);
+      REQUIRE(m.erase(half));
+      expected.erase(half);
+      require_same(m, expected, probes);
+
+      // Under a snapshot the node is copied, prefix and all
+      m.bump_cow_seq();
+      put(prefix + char(7), 3000);
+      put(half, 4000);
+      require_same(m, expected, probes);
+   }
+}  // namespace
+
+TEST_CASE("art_map: 129 children under a prefix of 511, 512, 513, 1,000 and 4,000 bytes", "[art_map][prefix]")
+{
+   children_under_a_prefix(
+       GENERATE(std::size_t(511), std::size_t(512), std::size_t(513), std::size_t(1000), std::size_t(4000)));
+}
+
+TEST_CASE("art_map: a key put through a view of a key the map holds", "[art_map][prefix]")
+{
+   const std::size_t shared =
+       GENERATE(std::size_t(100), std::size_t(512), std::size_t(513), std::size_t(1000), std::size_t(4000));
+   CAPTURE(shared);
+
+   art_map<uint64_t> m;  // its arena stays where it is: a view into it holds
+   depth_model       expected;
+   const std::string longest = std::string(shared, 'k') + "x";
+   m.upsert(longest, 1);
+   expected[longest] = 1;
+
+   // The first `shared` bytes of the key in the leaf: the node made above the
+   // leaf has them for its prefix, and they are in the arena
+   const std::string_view held = m.lower_bound(longest).key();
+   REQUIRE(held == longest);
+   m.upsert(held.substr(0, shared), 2);
+   expected[longest.substr(0, shared)] = 2;
+
+   REQUIRE(m.size() == expected.size());
+   for (const auto& [key, value] : expected)
+   {
+      REQUIRE(m.get(key) != nullptr);
+      REQUIRE(*m.get(key) == value);
+   }
+   auto it = m.begin();
+   for (const auto& [key, value] : expected)
+   {
+      REQUIRE(it != m.end());
+      REQUIRE(it.key() == key);
+      ++it;
+   }
+   REQUIRE(it == m.end());
+}

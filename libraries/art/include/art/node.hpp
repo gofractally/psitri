@@ -330,28 +330,44 @@ namespace art
 
    // ── Allocation helpers ────────────────────────────────────────────────────
 
-   /// Save prefix to stack buffer if it points into the arena.
-   /// Returns the (possibly relocated) data pointer.
+   /// The prefix of a node that is about to be allocated. The allocation may
+   /// move the arena, so a prefix that lies in the arena is copied out of it
+   /// first: into the bytes in place here, which are not initialised, when it
+   /// fits them, and to the heap when it does not (a prefix is as long as the
+   /// keys below the node share: as long as a key).
    template <typename Arena>
-   const char* save_prefix_if_arena(const Arena&     a,
-                                    std::string_view prefix,
-                                    char*            buf,
-                                    uint32_t         buf_size) noexcept
+   class saved_prefix
    {
-      // Prefix length must fit in uint16_t (node_header::partial_len).
-      // A value exceeding this indicates memory corruption.
-      assert(prefix.size() <= 0xFFFF);
+     public:
+      static constexpr uint32_t in_place = 512;
 
-      const char* p = prefix.data();
-      if (p >= a.base() && p < a.base() + a.bytes_used() && !prefix.empty())
+      saved_prefix(const Arena& a, std::string_view prefix) noexcept : _data(prefix.data())
       {
-         assert(prefix.size() <= buf_size);
-         (void)buf_size;
-         std::memcpy(buf, p, prefix.size());
-         return buf;
+         // Prefix length must fit in uint16_t (node_header::partial_len).
+         // A value exceeding this indicates memory corruption.
+         assert(prefix.size() <= 0xFFFF);
+
+         if (prefix.empty() || _data < a.base() || _data >= a.base() + a.bytes_used())
+            return;
+         char* to = _buf;
+         if (prefix.size() > in_place) [[unlikely]]
+            to = _heap = new char[prefix.size()];
+         std::memcpy(to, _data, prefix.size());
+         _data = to;
       }
-      return p;
-   }
+
+      ~saved_prefix() { delete[] _heap; }
+
+      saved_prefix(const saved_prefix&)            = delete;
+      saved_prefix& operator=(const saved_prefix&) = delete;
+
+      const char* data() const noexcept { return _data; }
+
+     private:
+      const char* _data;
+      char*       _heap = nullptr;
+      char        _buf[in_place];
+   };
 
    /// Allocate a leaf in the arena, copy key and value. Returns tagged offset.
    template <typename Value, typename Arena>
@@ -375,8 +391,8 @@ namespace art
    template <typename Arena>
    offset_t make_setlist(Arena& a, uint8_t num_children, std::string_view prefix)
    {
-      char         pfx_buf[512];
-      const char*  pfx_data = save_prefix_if_arena(a, prefix, pfx_buf, sizeof(pfx_buf));
+      saved_prefix saved(a, prefix);
+      const char*  pfx_data = saved.data();
       uint16_t     pfx_len  = prefix.size();
 
       uint32_t size = setlist_alloc_size(num_children, pfx_len);
@@ -424,8 +440,8 @@ namespace art
    template <typename Arena>
    offset_t make_node256(Arena& a, std::string_view prefix)
    {
-      char         pfx_buf[512];
-      const char*  pfx_data = save_prefix_if_arena(a, prefix, pfx_buf, sizeof(pfx_buf));
+      saved_prefix saved(a, prefix);
+      const char*  pfx_data = saved.data();
       uint16_t     pfx_len  = prefix.size();
 
       uint32_t size = node256_alloc_size(pfx_len);

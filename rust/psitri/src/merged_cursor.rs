@@ -409,6 +409,11 @@ impl<Base: MergeableCursor> MergeableCursor for MergedCursor<Base> {
         if lower.is_empty() || self.at != Position::OnKey {
             return MergedCursor::prev(self);
         }
+        if self.key.is_empty() {
+            // nothing is before the empty key (and `last` would read an
+            // empty upper end as no bound: the last key of all)
+            return Ok(self.nothing(Position::BeforeFirst));
+        }
         let key = std::mem::take(&mut self.key);
         MergedCursor::last(self, lower, &key)
     }

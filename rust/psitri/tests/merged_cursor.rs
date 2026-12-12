@@ -777,3 +777,41 @@ fn a_search_of_a_range_through_two_merges_does_not_step_outside_it() {
         }
     }
 }
+
+/// A step back from the empty key, with a lower end: nothing is before it.
+/// (Not the last key of all, which is what `last` with an empty upper end
+/// finds.) Directly, and as the step an upper merge makes its base take.
+#[test]
+fn a_step_back_from_the_empty_key_finds_nothing() {
+    let mut base = Model::new();
+    base.insert(Vec::new(), b"the empty key".to_vec());
+    base.insert(b"m".to_vec(), b"row".to_vec());
+    base.insert(b"z".to_vec(), b"row".to_vec());
+    let lower = DeltaStore::new().freeze();
+    let mut cursor = MergedCursor::new(lower.clone(), ListCursor::new(&base));
+    assert!(cursor.seek_begin().unwrap() && cursor.key().is_empty());
+    assert!(!MergeableCursor::prev_from(&mut cursor, b"a").unwrap());
+    let mut cursor = MergedCursor::new(lower.clone(), ListCursor::new(&base));
+    assert!(cursor.seek_begin().unwrap());
+    assert!(!MergeableCursor::prev_from(&mut cursor, b"").unwrap());
+    // through two: the upper merge has an entry at the empty key
+    for removed in [true, false] {
+        let mut upper = DeltaStore::new();
+        if removed {
+            upper.erase(b"");
+        } else {
+            upper.put(b"", b"again").unwrap();
+        }
+        let upper = upper.freeze();
+        let make = || MergedCursor::new(upper.clone(), MergedCursor::new(lower.clone(), ListCursor::new(&base)));
+        let mut cursor = make();
+        assert_eq!(cursor.last(b"", b"m").unwrap(), !removed);
+        if !removed {
+            assert!(cursor.key().is_empty());
+            assert!(!cursor.prev().unwrap());
+        }
+        let mut cursor = make();
+        assert!(cursor.last(b"", b"").unwrap());
+        assert_eq!(cursor.key(), b"z");
+    }
+}

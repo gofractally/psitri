@@ -63,6 +63,12 @@ namespace adb
    //
    // A cursor that looks at keys one by one on its way (a merge that steps over
    // removed keys) looks at none outside the range.
+   //
+   // The far bound (`upper` of first, `lower` of last) is compared with the key
+   // found, after the cursor has moved: it must not be a view of the cursor's
+   // own key(), which a tree cursor keeps only until it moves. (As with any
+   // search key that is read after the move. psitri::merged_cursor keeps its
+   // key apart and takes such a view for either bound.)
    template <class C>
    concept ranged_cursor = mergeable_cursor<C> && requires(C c, std::string_view k) {
       { c.first(k, k) } -> std::convertible_to<bool>;
@@ -72,6 +78,12 @@ namespace adb
    // The two searches for any mergeable cursor: its own when it has them, and
    // otherwise a search from one end and a comparison with the other, which is
    // all that a cursor whose searches go straight to their key needs.
+   //
+   // A cursor that is itself a merge and has no first and last of its own is
+   // answered rightly by these and no more: its search from one end steps over
+   // its removed keys wherever they are, past the other end too. (As this is
+   // written: the dwal's merge cursor, the cursors of its byte_engine that
+   // stand on it, and delta_art's tiered cursor.)
    template <mergeable_cursor C>
    bool first_in(C& c, std::string_view lower, std::string_view upper)
    {

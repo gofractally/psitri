@@ -282,6 +282,7 @@ namespace psitri
       /// (`upper` not empty and lower >= upper) is not searched. From a key
       /// found the cursor reads and steps as after any search, out of the range
       /// too; after a search that found nothing its place is not defined.
+      /// Either bound may be a view of this cursor's own key().
       bool first(std::string_view lower, std::string_view upper)
       {
          if (!upper.empty() && lower >= upper)
@@ -314,7 +315,10 @@ namespace psitri
       bool next()
       {
          if (_where == position::after_last)
+         {
+            _skipped = 0;  // a step that went over nothing
             return false;
+         }
          if (_where == position::before_first)
             return seek_begin();
          if (!_forward || _moved || _bounded)
@@ -328,7 +332,10 @@ namespace psitri
       bool prev()
       {
          if (_where == position::before_first)
+         {
+            _skipped = 0;
             return false;
+         }
          if (_where == position::after_last)
             return seek_last();
          if (_forward || _moved || _bounded)
@@ -345,6 +352,10 @@ namespace psitri
       /// cost beyond a search of the base. A removal counts whether or not the
       /// base has the key (a key put and removed in the delta is one the base
       /// never had, and is stepped over all the same).
+      ///
+      /// To be read right after the search or the step. A read of the value
+      /// that follows a point read (get) puts the cursor on its key again,
+      /// which is a search of its own and counts anew.
       std::uint32_t skipped() const noexcept { return _skipped; }
 
       /// The step of a search of a range, for a merge over this one: from the
@@ -367,6 +378,13 @@ namespace psitri
       {
          if (lower.empty() || _where != position::on_key)
             return prev();
+         // No key is before the empty key (which as an upper bound would be
+         // no bound at all)
+         if (_key.empty())
+         {
+            _skipped = 0;
+            return nothing(position::before_first);
+         }
          return last(lower, std::string(_key));
       }
 

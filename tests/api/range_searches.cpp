@@ -669,6 +669,15 @@ TEST_CASE("Ranges: a search of a range does not step over the removals outside i
       REQUIRE(cursor.skipped() == 2 * rows);
       REQUIRE(!cursor.last("c", "c"));
       REQUIRE(cursor.skipped() == 0);
+      // a step from an end goes over nothing, and says so
+      REQUIRE(!cursor.lower_bound("b"));
+      REQUIRE(cursor.skipped() == rows);
+      REQUIRE(!cursor.next());
+      REQUIRE(cursor.skipped() == 0);
+      REQUIRE(!cursor.upper_bound("c"));
+      REQUIRE(cursor.skipped() == rows);
+      REQUIRE(!cursor.prev());
+      REQUIRE(cursor.skipped() == 0);
 
       // whether or not the base has the key: these it never had
       psitri::delta_store never;
@@ -848,6 +857,55 @@ TEST_CASE("Ranges: a search of a range through two merges does not step outside 
 
 // The base may have been told to stop short of keys it has: a step from a key
 // found in a range must not take the base's word for where the keys end.
+TEST_CASE("Ranges: no key is before the empty key, for the step of a range too", "[api][range-searches]")
+{
+   // prev_from(lower) from a key is last(lower, key), and the empty key as an
+   // upper bound would be no bound: the search would find the last key of all.
+   model in_base{{"", "the empty key"}, {"m", "a key"}};
+   model empty;
+   psitri::delta_store in_delta;
+   in_delta.put("", "the empty key");
+   in_delta.put("m", "a key");
+   psitri::delta_store nothing;
+   nothing.put("z", "x");
+   nothing.erase("z");
+   const auto check = [](auto cursor)
+   {
+      REQUIRE(cursor.seek_begin());
+      REQUIRE(cursor.key().empty());
+      REQUIRE(!cursor.prev_from("a"));
+      REQUIRE(cursor.seek_begin());
+      REQUIRE(!adb::prev_from(cursor, "a"));
+      REQUIRE(cursor.seek_begin());
+      REQUIRE(!cursor.prev_from(""));
+      REQUIRE(cursor.seek_begin());
+      REQUIRE(!cursor.prev());
+      // and forwards from it, which has a key to find
+      REQUIRE(cursor.seek_begin());
+      REQUIRE(!cursor.next_before("m"));
+      REQUIRE(cursor.seek_begin());
+      REQUIRE(cursor.next_before("n"));
+      REQUIRE(cursor.key() == "m");
+      REQUIRE(cursor.prev_from("a") == false);
+      REQUIRE(cursor.upper_bound("m"));
+      REQUIRE(cursor.prev_from(""));
+      REQUIRE(cursor.key().empty());
+   };
+   SECTION("the keys are the delta's")
+   {
+      check(psitri::merged_cursor<list_cursor>(in_delta.freeze(), list_cursor(empty)));
+   }
+   SECTION("the keys are the base's")
+   {
+      check(psitri::merged_cursor<list_cursor>(nothing.freeze(), list_cursor(in_base)));
+   }
+   SECTION("through two merges")
+   {
+      using lower = psitri::merged_cursor<list_cursor>;
+      check(psitri::merged_cursor<lower>(nothing.freeze(), lower(in_delta.freeze(), list_cursor(empty))));
+   }
+}
+
 TEST_CASE("Ranges: a step from a key found in a range finds the keys beyond it", "[api][range-searches]")
 {
    model               base{{"a1", "base"}, {"b1", "base"}, {"c1", "base"}, {"c2", "base"}};

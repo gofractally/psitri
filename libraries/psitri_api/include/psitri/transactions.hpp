@@ -527,7 +527,12 @@ namespace psitri
          {
             if (!_d_live && !_b_live)
                return nothing(position::after_last);
-            const bool delta_first = _d_live && (!_b_live || _d.key() <= _base.key());
+            // The delta's candidate against the base's, compared once: below
+            // zero when the delta's is first, zero at a tie
+            const int  order = !_b_live   ? -1
+                               : !_d_live ? 1
+                                          : std::string_view(_d.key()).compare(_base.key());
+            const bool delta_first = order <= 0;
             if (_bounded &&
                 (delta_first ? std::string_view(_d.key()) : std::string_view(_base.key())) >= upper)
                return nothing(position::after_last);
@@ -535,7 +540,7 @@ namespace psitri
             {
                // within the range: a base that is a merge has removals of
                // its own beyond it
-               if (_b_live && _d.key() == _base.key())
+               if (order == 0)
                   _b_live = adb::next_before(_base, upper);
                if (_d.value().removed)
                {
@@ -566,13 +571,17 @@ namespace psitri
          {
             if (!_d_live && !_b_live)
                return nothing(position::before_first);
-            const bool delta_last = _d_live && (!_b_live || _d.key() >= _base.key());
+            // (above zero when the delta's candidate is last, zero at a tie)
+            const int  order = !_b_live   ? 1
+                               : !_d_live ? -1
+                                          : std::string_view(_d.key()).compare(_base.key());
+            const bool delta_last = order >= 0;
             if (_bounded &&
                 (delta_last ? std::string_view(_d.key()) : std::string_view(_base.key())) < lower)
                return nothing(position::before_first);
             if (delta_last)
             {
-               if (_b_live && _d.key() == _base.key())
+               if (order == 0)
                   _b_live = adb::prev_from(_base, lower);
                if (_d.value().removed)
                {

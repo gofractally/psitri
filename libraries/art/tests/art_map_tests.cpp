@@ -1,7 +1,9 @@
 #include <art/art_map.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <map>
 #include <random>
 #include <string>
@@ -1690,4 +1692,329 @@ TEST_CASE("art_map COW no overhead without bump", "[art_map][cow]")
    // (only inner nodes might allocate new leaves for value changes,
    //  but upsert overwrites existing leaf values in place)
    REQUIRE(after_overwrite == after_insert);
+}
+
+// ── Depth ───────────────────────────────────────────────────────────────────
+//
+// A set of keys that branches at every byte: a^i b for every i < n, and a^n.
+// It is n levels deep, whatever order its keys are put in. (128 levels was once
+// all the room there was for the path of an upsert, of an erase and of an
+// iterator, and none of the three looked whether it had any left.)
+
+namespace
+{
+   using depth_model = std::map<std::string, uint64_t>;
+
+   // Shortest first: b, ab, aab, ..., a^(n-1) b, and then a^n
+   std::vector<std::string> branching_keys(std::size_t n)
+   {
+      std::vector<std::string> keys;
+      for (std::size_t i = 0; i < n; ++i)
+         keys.push_back(std::string(i, 'a') + 'b');
+      keys.push_back(std::string(n, 'a'));
+      return keys;
+   }
+
+   // Every key of the set, and every key between two of them: a^i for i <= n + 1
+   std::vector<std::string> branching_probes(std::size_t n)
+   {
+      auto probes = branching_keys(n);
+      for (std::size_t i = 0; i <= n + 1; ++i)
+         probes.push_back(std::string(i, 'a'));
+      probes.push_back(std::string(n / 2, 'a') + "ab");
+      probes.push_back("c");
+      return probes;
+   }
+
+   // Point reads, both bounds at every probe with a step each way from them,
+   // and a walk each way: all as the model has them.
+   void require_same(art_map<uint64_t>& m, const depth_model& expected, const std::vector<std::string>& probes)
+   {
+      REQUIRE(m.size() == expected.size());
+      std::size_t wrong = 0;
+      for (const auto& probe : probes)
+      {
+         auto  found = expected.find(probe);
+         auto* value = m.get(probe);
+         wrong += (value != nullptr) != (found != expected.end());
+         wrong += value && *value != found->second;
+         wrong += (m.find(probe) != m.end()) != (found != expected.end());
+
+         auto at     = expected.lower_bound(probe);
+         auto at_art = m.lower_bound(probe);
+         if (at == expected.end())
+            wrong += at_art != m.end();
+         else
+         {
+            wrong += at_art == m.end() || at_art.key() != at->first || at_art.value() != at->second;
+            if (at_art != m.end())
+            {
+               auto next = at_art;  // a copy, wherever the path of the original is
+               ++next;
+               auto after = std::next(at);
+               wrong += after == expected.end() ? next != m.end()
+                                                : next == m.end() || next.key() != after->first;
+               auto prev = at_art;
+               --prev;
+               wrong += at == expected.begin() ? prev != m.end()
+                                               : prev == m.end() || prev.key() != std::prev(at)->first;
+               wrong += at_art.key() != at->first;  // the original has not moved
+            }
+         }
+         auto above     = expected.upper_bound(probe);
+         auto above_art = m.upper_bound(probe);
+         wrong += above == expected.end() ? above_art != m.end()
+                                          : above_art == m.end() || above_art.key() != above->first;
+      }
+      REQUIRE(wrong == 0);
+
+      auto it = m.begin();
+      for (const auto& [key, value] : expected)
+      {
+         REQUIRE(it != m.end());
+         REQUIRE(it.key() == key);
+         REQUIRE(it.value() == value);
+         ++it;
+      }
+      REQUIRE(it == m.end());
+      for (auto back = expected.rbegin(); back != expected.rend(); ++back)
+      {
+         --it;
+         REQUIRE(it != m.end());
+         REQUIRE(it.key() == back->first);
+      }
+      --it;
+      REQUIRE(it == m.end());
+   }
+}  // namespace
+
+TEST_CASE("art_map: keys that branch at every byte, 128, 129 and 1,024 levels deep", "[art_map][depth]")
+{
+   const std::size_t n     = GENERATE(std::size_t(128), std::size_t(129), std::size_t(1024));
+   const int         order = GENERATE(0, 1, 2);
+   CAPTURE(n, order);
+
+   auto keys = branching_keys(n);
+   if (order == 1)
+      std::reverse(keys.begin(), keys.end());  // the deepest first
+   else if (order == 2)
+      std::shuffle(keys.begin(), keys.end(), std::mt19937(unsigned(n)));
+   const auto probes = branching_probes(n);
+
+   art_map<uint64_t> m;
+   depth_model       expected;
+
+   // put
+   for (std::size_t i = 0; i < keys.size(); ++i)
+   {
+      m.upsert(keys[i], i);
+      expected[keys[i]] = i;
+   }
+   require_same(m, expected, probes);
+
+   // put again
+   for (std::size_t i = 0; i < keys.size(); ++i)
+   {
+      m.upsert(keys[i], 1000 + i);
+      expected[keys[i]] = 1000 + i;
+   }
+   require_same(m, expected, probes);
+
+   // removal over it: the deepest key, a key that is not there, and then every third
+   const std::string deepest(n, 'a');
+   REQUIRE(m.erase(deepest));
+   REQUIRE(!m.erase(deepest));
+   REQUIRE(!m.erase(deepest + "a"));
+   expected.erase(deepest);
+   require_same(m, expected, probes);
+   for (std::size_t i = 0; i < keys.size(); i += 3)
+      REQUIRE(m.erase(keys[i]) == (expected.erase(keys[i]) == 1));
+   require_same(m, expected, probes);
+
+   // and put back, under a snapshot: every node on the way down is copied
+   m.bump_cow_seq();
+   for (std::size_t i = 0; i < keys.size(); ++i)
+   {
+      m.upsert(keys[i], 2000 + i);
+      expected[keys[i]] = 2000 + i;
+   }
+   require_same(m, expected, probes);
+   m.bump_cow_seq();
+   for (std::size_t i = 1; i < keys.size(); i += 2)
+      REQUIRE(m.erase(keys[i]) == (expected.erase(keys[i]) == 1));
+   require_same(m, expected, probes);
+
+   // to nothing
+   for (const auto& key : keys)
+      REQUIRE(m.erase(key) == (expected.erase(key) == 1));
+   REQUIRE(m.empty());
+   REQUIRE(m.begin() == m.end());
+}
+
+TEST_CASE("art_map: an iterator on a path deeper than it holds in place", "[art_map][depth]")
+{
+   using iterator = art_map<uint64_t>::iterator;
+   const std::size_t n = GENERATE(std::size_t(iterator::inline_depth - 1), std::size_t(iterator::inline_depth),
+                                  std::size_t(iterator::inline_depth + 1), std::size_t(700));
+   CAPTURE(n);
+
+   art_map<uint64_t> m;
+   depth_model       expected;
+   for (const auto& key : branching_keys(n))
+   {
+      m.upsert(key, key.size());
+      expected[key] = key.size();
+   }
+   const std::string deepest(n, 'a');  // the first key of all
+   const std::string shallowest = "b"; // the last
+
+   const auto same_from = [&](iterator it, depth_model::const_iterator at)
+   {
+      // forwards to the end, and back to the beginning
+      for (; at != expected.end(); ++at, ++it)
+      {
+         REQUIRE(it != m.end());
+         REQUIRE(it.key() == at->first);
+      }
+      REQUIRE(it == m.end());
+      while (at != expected.begin())
+      {
+         --at;
+         --it;
+         REQUIRE(it != m.end());
+         REQUIRE(it.key() == at->first);
+      }
+   };
+
+   auto deep    = m.find(deepest);
+   auto shallow = m.find(shallowest);
+   REQUIRE(deep.key() == deepest);
+   REQUIRE(shallow.key() == shallowest);
+
+   SECTION("a copy is a path of its own")
+   {
+      iterator copy = deep;
+      ++copy;
+      REQUIRE(deep.key() == deepest);
+      same_from(copy, std::next(expected.begin()));
+      same_from(deep, expected.begin());
+   }
+   SECTION("a deep path assigned over a shallow one, and a shallow one over a deep one")
+   {
+      iterator a = shallow;
+      a          = deep;
+      same_from(a, expected.begin());
+      iterator b = deep;
+      b          = shallow;
+      same_from(b, std::prev(expected.end()));
+      b = deep;  // and deep again, into the room it kept or gets anew
+      same_from(b, expected.begin());
+      iterator& itself = b;
+      b                = itself;
+      same_from(b, expected.begin());
+      same_from(deep, expected.begin());
+      same_from(shallow, std::prev(expected.end()));
+   }
+   SECTION("moved")
+   {
+      iterator from = deep;
+      iterator to   = std::move(from);
+      same_from(to, expected.begin());
+      from = shallow;  // what was moved from can be assigned again
+      same_from(from, std::prev(expected.end()));
+      to = std::move(from);
+      same_from(to, std::prev(expected.end()));
+      iterator again = deep;
+      to             = std::move(again);
+      same_from(to, expected.begin());
+   }
+   SECTION("the value of a step is where it stood")
+   {
+      iterator it     = deep;
+      iterator before = it++;
+      REQUIRE(before.key() == deepest);
+      REQUIRE(it.key() == std::next(expected.begin())->first);
+      iterator after = it--;
+      REQUIRE(after.key() == std::next(expected.begin())->first);
+      REQUIRE(it.key() == deepest);
+   }
+   SECTION("many of them, moved about by a vector")
+   {
+      std::vector<iterator> all;
+      for (auto it = m.begin(); it != m.end(); ++it)
+         all.push_back(it);
+      REQUIRE(all.size() == expected.size());
+      std::reverse(all.begin(), all.end());
+      auto at = expected.end();
+      for (auto& it : all)
+      {
+         --at;
+         REQUIRE(it.key() == at->first);
+         ++it;
+         REQUIRE((it == m.end()) == (std::next(at) == expected.end()));
+      }
+   }
+   SECTION("an iterator made empty reaches into nothing")
+   {
+      iterator none{};  // not zeroed, and nothing of it is read
+      REQUIRE(none == m.end());
+      iterator copy = none;
+      REQUIRE(copy == none);
+      none = deep;
+      same_from(none, expected.begin());
+   }
+}
+
+TEST_CASE("art_map: a deep path through nodes of 256 slots", "[art_map][depth]")
+{
+   // The set that branches at every byte, with 200 more keys beside each of
+   // its levels: every node on the way down is a node256, and a search goes
+   // through more of them than an iterator holds in place.
+   const std::size_t        n = 70;
+   art_map<uint64_t>        m;
+   depth_model              expected;
+   std::vector<std::string> probes;
+   const auto               beside = [](std::size_t level, unsigned c)
+   { return std::string(level, 'a') + static_cast<char>(c); };
+
+   for (std::size_t level = 0; level < n; ++level)
+   {
+      for (unsigned c = 0x80; c < 0x80 + 200; ++c)
+      {
+         const auto key = beside(level, c);
+         m.upsert(key, level * 1000 + c);
+         expected[key] = level * 1000 + c;
+         if (c % 50 == 0 || c == 0x80 + 199)
+            probes.push_back(key);
+      }
+      probes.push_back(std::string(level, 'a'));
+      probes.push_back(beside(level, 0x7f));          // below the 200
+      probes.push_back(beside(level, 0xff));          // above them
+      probes.push_back(beside(level, 0x80 + 100) + "x");  // under one of them
+   }
+   const std::string deepest(n, 'a');
+   m.upsert(deepest, 7);
+   expected[deepest] = 7;
+   probes.push_back(deepest);
+   probes.push_back(deepest + "a");
+   require_same(m, expected, probes);
+
+   // Half of the 200 erased at every level, the deepest levels first
+   for (std::size_t level = n; level-- > 0;)
+      for (unsigned c = 0x80; c < 0x80 + 200; c += 2)
+      {
+         REQUIRE(m.erase(beside(level, c)));
+         expected.erase(beside(level, c));
+      }
+   require_same(m, expected, probes);
+
+   // and put back under a snapshot
+   m.bump_cow_seq();
+   for (std::size_t level = 0; level < n; ++level)
+      for (unsigned c = 0x80; c < 0x80 + 200; c += 2)
+      {
+         m.upsert(beside(level, c), 5);
+         expected[beside(level, c)] = 5;
+      }
+   require_same(m, expected, probes);
 }

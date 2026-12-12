@@ -177,6 +177,12 @@ namespace art
    }  // namespace detail
 
    // ── Path entry for iterative traversal ────────────────────────────────────
+   //
+   // upsert and erase go down from the root and, where they replace a node,
+   // write the new one into the node above (erase: or into the one above that).
+   // That is all they read of the way they came, so the last entry (erase: the
+   // last two) is all they keep. There is no path to outgrow: a set of keys
+   // that branches at every byte is as many levels deep as its keys are long.
 
    struct path_entry
    {
@@ -194,8 +200,8 @@ namespace art
                                          offset_t     cur,
                                          uint32_t     current_cow_seq,
                                          offset_t&    root,
-                                         path_entry*  path,
-                                         uint8_t      path_len) noexcept
+                                         const path_entry& parent,
+                                         uint32_t          path_len) noexcept
       {
          auto* hdr = a.template as<node_header>(cur);
          if (hdr->cow_seq() >= current_cow_seq)
@@ -207,7 +213,7 @@ namespace art
          if (path_len == 0)
             root = new_off;
          else
-            write_child(a, path[path_len - 1].node_off, path[path_len - 1].byte, new_off);
+            write_child(a, parent.node_off, parent.byte, new_off);
 
          return new_off;
       }
@@ -332,8 +338,8 @@ namespace art
          return {lv.value(), true};
       }
 
-      path_entry path[128];
-      uint8_t    path_len = 0;
+      path_entry parent{};      // the node `cur` hangs from; not read at the root
+      uint32_t   path_len = 0;  // how many nodes are above `cur`
       offset_t   cur      = root;
       uint32_t   depth    = 0;
 
@@ -356,8 +362,7 @@ namespace art
                   if (path_len == 0)
                      root = new_leaf;
                   else
-                     detail::write_child(a, path[path_len - 1].node_off,
-                                         path[path_len - 1].byte, new_leaf);
+                     detail::write_child(a, parent.node_off, parent.byte, new_leaf);
                   auto nlv = leaf_view<Value>{a.template as<leaf_header>(untag_leaf(new_leaf))};
                   return {nlv.value(), false};
                }
@@ -423,8 +428,7 @@ namespace art
             if (path_len == 0)
                root = new_node;
             else
-               detail::write_child(a, path[path_len - 1].node_off, path[path_len - 1].byte,
-                                   new_node);
+               detail::write_child(a, parent.node_off, parent.byte, new_node);
 
             auto nlv = leaf_view<Value>{a.template as<leaf_header>(untag_leaf(new_leaf))};
             return {nlv.value(), true};
@@ -434,7 +438,7 @@ namespace art
 
          // COW check: if this node is shared with a snapshot, copy it first
          if (cow_seq > 0)
-            cur = detail::cow_ensure_mutable(a, cur, cow_seq, root, path, path_len);
+            cur = detail::cow_ensure_mutable(a, cur, cow_seq, root, parent, path_len);
 
          auto*    hdr  = a.template as<node_header>(cur);
          uint16_t plen = hdr->partial_len;
@@ -496,7 +500,7 @@ namespace art
             if (path_len == 0)
                root = split;
             else
-               detail::write_child(a, path[path_len - 1].node_off, path[path_len - 1].byte, split);
+               detail::write_child(a, parent.node_off, parent.byte, split);
 
             auto nlv = leaf_view<Value>{a.template as<leaf_header>(untag_leaf(new_leaf))};
             return {nlv.value(), true};
@@ -563,8 +567,7 @@ namespace art
                if (path_len == 0)
                   root = new_cur;
                else
-                  detail::write_child(a, path[path_len - 1].node_off, path[path_len - 1].byte,
-                                      new_cur);
+                  detail::write_child(a, parent.node_off, parent.byte, new_cur);
             }
             auto nlv = leaf_view<Value>{a.template as<leaf_header>(untag_leaf(new_leaf))};
             return {nlv.value(), true};
@@ -572,7 +575,8 @@ namespace art
 
          // Prefetch and descend
          __builtin_prefetch(a.template as<char>(is_leaf(child) ? untag_leaf(child) : child), 0, 3);
-         path[path_len++] = {cur, byte};
+         parent = {cur, byte};
+         ++path_len;
          cur = child;
       }
    }
@@ -616,8 +620,9 @@ namespace art
       if (root == null_offset)
          return false;
 
-      path_entry path[128];
-      uint8_t    path_len = 0;
+      path_entry parent{};      // the node `cur` hangs from; not read at the root
+      path_entry grand{};       // the node `parent` hangs from; not read below two
+      uint32_t   path_len = 0;  // how many nodes are above `cur`
       offset_t   cur      = root;
       uint32_t   depth    = 0;
 
@@ -636,8 +641,7 @@ namespace art
                return true;
             }
 
-            auto&    parent = path[path_len - 1];
-            auto*    phdr   = a.template as<node_header>(parent.node_off);
+            auto* phdr = a.template as<node_header>(parent.node_off);
 
             if (phdr->type == node_type::setlist)
             {
@@ -654,8 +658,7 @@ namespace art
                   if (path_len <= 1)
                      root = replacement;
                   else
-                     detail::write_child(a, path[path_len - 2].node_off,
-                                         path[path_len - 2].byte, replacement);
+                     detail::write_child(a, grand.node_off, grand.byte, replacement);
                }
                else
                {
@@ -667,8 +670,7 @@ namespace art
                      if (path_len <= 1)
                         root = collapsed;
                      else
-                        detail::write_child(a, path[path_len - 2].node_off,
-                                            path[path_len - 2].byte, collapsed);
+                        detail::write_child(a, grand.node_off, grand.byte, collapsed);
                   }
                }
             }
@@ -684,8 +686,7 @@ namespace art
                   if (path_len <= 1)
                      root = null_offset;
                   else
-                     detail::write_child(a, path[path_len - 2].node_off,
-                                         path[path_len - 2].byte, null_offset);
+                     detail::write_child(a, grand.node_off, grand.byte, null_offset);
                }
             }
             return true;
@@ -693,7 +694,7 @@ namespace art
 
          // INNER NODE — COW check + prefix
          if (cow_seq > 0)
-            cur = detail::cow_ensure_mutable(a, cur, cow_seq, root, path, path_len);
+            cur = detail::cow_ensure_mutable(a, cur, cow_seq, root, parent, path_len);
 
          auto*    hdr  = a.template as<node_header>(cur);
          uint16_t plen = hdr->partial_len;
@@ -724,8 +725,7 @@ namespace art
                if (path_len == 0)
                   root = replacement;
                else
-                  detail::write_child(a, path[path_len - 1].node_off,
-                                      path[path_len - 1].byte, replacement);
+                  detail::write_child(a, parent.node_off, parent.byte, replacement);
             }
             else
             {
@@ -735,8 +735,7 @@ namespace art
                   if (path_len == 0)
                      root = collapsed;
                   else
-                     detail::write_child(a, path[path_len - 1].node_off,
-                                         path[path_len - 1].byte, collapsed);
+                     detail::write_child(a, parent.node_off, parent.byte, collapsed);
                }
             }
             return true;
@@ -762,7 +761,9 @@ namespace art
                return false;
          }
 
-         path[path_len++] = {cur, byte};
+         grand  = parent;
+         parent = {cur, byte};
+         ++path_len;
          cur = child;
       }
    }

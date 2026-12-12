@@ -2112,3 +2112,47 @@ TEST_CASE("art_map: a key put through a view of a key the map holds", "[art_map]
    }
    REQUIRE(it == m.end());
 }
+
+// ── The longest key ─────────────────────────────────────────────────────────
+//
+// max_key_size is the one limit the map puts on a key (node.hpp). At that
+// length: keys that share all but their last byte, and keys that branch at
+// every byte.
+
+TEST_CASE("art_map: the longest keys, under one prefix", "[art_map][prefix][limit]")
+{
+   children_under_a_prefix(max_key_size - 1);
+}
+
+TEST_CASE("art_map: the longest keys, as deep as they are long", "[art_map][depth][limit]")
+{
+   const std::size_t n    = max_key_size;
+   auto              keys = branching_keys(n);
+   std::shuffle(keys.begin(), keys.end(), std::mt19937(7));
+
+   art_map<uint64_t> m;
+   depth_model       expected;
+   for (std::size_t i = 0; i < keys.size(); ++i)
+   {
+      m.upsert(keys[i], i);
+      expected[keys[i]] = i;
+   }
+   // Every 64th key and the deepest ones, with the keys between them
+   std::vector<std::string> probes;
+   for (std::size_t i = 0; i <= n; i += (i + 64 < n ? 64 : 1))
+   {
+      probes.push_back(std::string(i, 'a'));
+      probes.push_back(std::string(i, 'a') + 'b');
+   }
+   require_same(m, expected, probes);
+
+   const std::string deepest(n, 'a');
+   m.upsert(deepest, 7);
+   expected[deepest] = 7;
+   REQUIRE(m.erase(std::string(n - 1, 'a') + 'b'));
+   expected.erase(std::string(n - 1, 'a') + 'b');
+   require_same(m, expected, probes);
+   REQUIRE(m.erase(deepest));
+   expected.erase(deepest);
+   require_same(m, expected, probes);
+}

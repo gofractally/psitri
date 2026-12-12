@@ -93,6 +93,32 @@ namespace art
       return (total + cacheline_size - 1) & ~(cacheline_size - 1);
    }
 
+   // ── The longest key ───────────────────────────────────────────────────────
+   //
+   // The one limit the map puts on a key, stated here and nowhere else. A node
+   // holds the bytes that the keys below it share (its prefix, which can be as
+   // long as a key) inside its own allocation, and a setlist counts its
+   // allocation in a byte of cache lines: a prefix has to leave a setlist room
+   // for all its children, with the smaller of the cache lines there are (the
+   // limit is the same number everywhere).
+   //
+   // The map does not look at the length of a key: whoever takes keys from
+   // outside checks them against a limit of its own that is no more than this
+   // one, and says so beside it with a static_assert.
+   //
+   // DEPTH IS NOT A LIMIT. A set of keys that branches at every byte (a, aa,
+   // aaa, ...) is as many levels deep as its keys are long. upsert and erase
+   // keep no path (node_ops.hpp); an iterator keeps a few levels in place and
+   // the rest on the heap (iterator.hpp); a prefix copied out of the arena is
+   // in place when it is short and on the heap when it is not (saved_prefix,
+   // below). Nothing here has a fixed size that a key of this length exceeds.
+   inline constexpr uint32_t max_key_size = 8192;
+
+   static_assert(max_key_size <= 0xFFFF, "node_header::partial_len is 16 bits");
+   static_assert(setlist_keys_offset + uint32_t(setlist_max_children) * 5 + max_key_size <= 255 * 64,
+                 "a setlist with every child and the longest prefix is 255 cache lines at most");
+   static_assert(cacheline_size >= 64);
+
    /// Compute max children that fit in a given allocation size.
    inline uint8_t compute_setlist_capacity(uint32_t alloc_size, uint16_t prefix_len) noexcept
    {
@@ -334,7 +360,7 @@ namespace art
    /// move the arena, so a prefix that lies in the arena is copied out of it
    /// first: into the bytes in place here, which are not initialised, when it
    /// fits them, and to the heap when it does not (a prefix is as long as the
-   /// keys below the node share: as long as a key).
+   /// keys below the node share, which is up to max_key_size).
    template <typename Arena>
    class saved_prefix
    {
@@ -343,9 +369,8 @@ namespace art
 
       saved_prefix(const Arena& a, std::string_view prefix) noexcept : _data(prefix.data())
       {
-         // Prefix length must fit in uint16_t (node_header::partial_len).
-         // A value exceeding this indicates memory corruption.
-         assert(prefix.size() <= 0xFFFF);
+         // A longer one is not a key's: it indicates memory corruption.
+         assert(prefix.size() <= max_key_size);
 
          if (prefix.empty() || _data < a.base() || _data >= a.base() + a.bytes_used())
             return;

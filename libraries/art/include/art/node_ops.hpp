@@ -606,7 +606,8 @@ namespace art
          std::string_view pp = sv.prefix();
          std::string_view cp = get_prefix(a, only_child);
          uint32_t         merged_len = pp.size() + 1 + cp.size();
-         char             merged[65536];
+         char             merged[65536];  // not initialised; no longer than a key
+         static_assert(max_key_size <= sizeof(merged));
          std::memcpy(merged, pp.data(), pp.size());
          merged[pp.size()] = child_byte;
          std::memcpy(merged + pp.size() + 1, cp.data(), cp.size());

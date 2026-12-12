@@ -1,7 +1,6 @@
 #pragma once
 #include <art/detail/node256.hpp>
 #include <art/detail/setlist.hpp>
-#include <array>
 #include <cstring>
 
 namespace art
@@ -10,7 +9,61 @@ namespace art
    class art_iterator
    {
      public:
-      art_iterator() = default;
+      /// The levels of the path that are kept in the iterator itself. A level
+      /// is a node on the way from the root to the leaf, and a set of keys has
+      /// one where two of its keys part: random keys part in the first few
+      /// bytes, counters and ids in their last few, the fields of a compound
+      /// key in a few bytes each. This many is several times what such keys
+      /// come to. A set that parts at every byte (a, aa, aaa, ...) is as deep
+      /// as its keys are long, and a path deeper than this goes to the heap.
+      static constexpr uint32_t inline_depth = 32;
+
+      // The levels in place are not initialised: by the constructor (which is
+      // why it is written out: `= default` would have `art_iterator it{}`
+      // zero all of them), or by a copy, which copies the levels in use.
+      art_iterator() noexcept {}
+
+      art_iterator(const art_iterator& o) noexcept
+          : _arena(o._arena), _root(o._root), _leaf_off(o._leaf_off)
+      {
+         copy_path(o);
+      }
+
+      art_iterator(art_iterator&& o) noexcept
+          : _arena(o._arena), _root(o._root), _leaf_off(o._leaf_off)
+      {
+         take_path(o);
+      }
+
+      art_iterator& operator=(const art_iterator& o) noexcept
+      {
+         if (this != &o)
+         {
+            _arena    = o._arena;
+            _root     = o._root;
+            _leaf_off = o._leaf_off;
+            copy_path(o);
+         }
+         return *this;
+      }
+
+      art_iterator& operator=(art_iterator&& o) noexcept
+      {
+         if (this != &o)
+         {
+            _arena    = o._arena;
+            _root     = o._root;
+            _leaf_off = o._leaf_off;
+            take_path(o);
+         }
+         return *this;
+      }
+
+      ~art_iterator()
+      {
+         if (on_heap()) [[unlikely]]
+            delete[] _path;
+      }
 
       std::string_view key() const noexcept
       {
@@ -77,24 +130,88 @@ namespace art
          uint16_t child_index;  // position in setlist, or byte value for node256
       };
 
-      Arena*   _arena    = nullptr;
-      offset_t _root     = null_offset;
-      offset_t _leaf_off = null_offset;
-      uint8_t  _depth    = 0;
+      Arena*      _arena    = nullptr;
+      offset_t    _root     = null_offset;
+      offset_t    _leaf_off = null_offset;
+      uint32_t    _depth    = 0;             // levels of the path in use
+      uint32_t    _capacity = inline_depth;  // levels there is room for
+      path_entry* _path     = _inline;       // the path: the levels in place, or the heap
+      path_entry  _inline[inline_depth];     // not initialised
 
-      std::array<path_entry, 128> _stack;
+      bool on_heap() const noexcept { return _path != _inline; }
 
+      /// Whether the path has no room for another level.
+      bool full() const noexcept { return _depth == _capacity; }
+
+      /// A push does not make room: who pushes has looked (full()) and, where
+      /// there was none, made some (grow, or a descent's `_deeper` twin).
       void push(offset_t node_off, uint16_t child_index) noexcept
       {
-         assert(_depth < 128);
-         _stack[_depth++] = {node_off, child_index};
+         assert(!full());
+         _path[_depth++] = {node_off, child_index};
       }
 
+      /// Room for `depth` levels, on the heap; the levels in use are kept.
+      /// (Allocation failure ends the process, as it does in the arena's own
+      /// noexcept paths.)
+      [[gnu::noinline, gnu::cold]] void grow(uint32_t depth) noexcept
+      {
+         uint32_t capacity = _capacity;
+         while (capacity < depth)
+            capacity *= 2;
+         auto* heap = new path_entry[capacity];  // not initialised either
+         std::memcpy(heap, _path, _depth * sizeof(path_entry));
+         if (on_heap())
+            delete[] _path;
+         _path     = heap;
+         _capacity = capacity;
+      }
+
+      /// The path of `o`, copied into the room this iterator has (which it
+      /// keeps: its own heap is not given up for a shorter path).
+      void copy_path(const art_iterator& o) noexcept
+      {
+         _depth = 0;  // nothing of the old path is worth carrying to the heap
+         if (o._depth > _capacity) [[unlikely]]
+            grow(o._depth);
+         _depth = o._depth;
+         std::memcpy(_path, o._path, _depth * sizeof(path_entry));
+      }
+
+      /// The path of `o`: its heap taken when it has one (and `o` left at the
+      /// end), copied when it is in place.
+      void take_path(art_iterator& o) noexcept
+      {
+         if (o.on_heap()) [[unlikely]]
+         {
+            if (on_heap())
+               delete[] _path;
+            _path       = o._path;
+            _capacity   = o._capacity;
+            _depth      = o._depth;
+            o._path     = o._inline;
+            o._capacity = inline_depth;
+            o._depth    = 0;
+            o._leaf_off = null_offset;
+         }
+         else
+            copy_path(o);
+      }
+
+      // The two descents are what a step of a walk spends its time in. Where
+      // the path is full they hand the rest of the descent to a twin that is
+      // not inlined, makes room and goes on: a call in tail position, so that
+      // the descent itself still calls nothing and needs no frame (with the
+      // call to grow() in it, a step forward cost 0.7 ns more of 2.8).
+
       /// Descend to the leftmost leaf from a given starting offset.
-      void descend_to_leftmost(offset_t off) noexcept
+      [[gnu::always_inline]] void descend_to_leftmost(offset_t off) noexcept
       {
          while (off != null_offset && !is_leaf(off))
          {
+            if (full()) [[unlikely]]
+               return descend_to_leftmost_deeper(off);
+
             auto* hdr = _arena->template as<node_header>(off);
 
             // If this node has a value_off, it represents a key that terminates here.
@@ -127,11 +244,20 @@ namespace art
          _leaf_off = (off != null_offset && is_leaf(off)) ? off : null_offset;
       }
 
+      [[gnu::noinline, gnu::cold]] void descend_to_leftmost_deeper(offset_t off) noexcept
+      {
+         grow(_depth + 1);
+         descend_to_leftmost(off);
+      }
+
       /// Descend to the rightmost leaf from a given starting offset.
       void descend_to_rightmost(offset_t off) noexcept
       {
          while (off != null_offset && !is_leaf(off))
          {
+            if (full()) [[unlikely]]
+               return descend_to_rightmost_deeper(off);
+
             auto* hdr = _arena->template as<node_header>(off);
 
             if (hdr->type == node_type::setlist)
@@ -175,12 +301,18 @@ namespace art
          _leaf_off = (off != null_offset && is_leaf(off)) ? off : null_offset;
       }
 
+      [[gnu::noinline, gnu::cold]] void descend_to_rightmost_deeper(offset_t off) noexcept
+      {
+         grow(_depth + 1);
+         descend_to_rightmost(off);
+      }
+
       void advance() noexcept
       {
          // Walk up the stack to find the next unvisited child
          while (_depth > 0)
          {
-            auto& top = _stack[_depth - 1];
+            auto& top = _path[_depth - 1];
             auto* hdr = _arena->template as<node_header>(top.node_off);
 
             if (top.child_index == UINT16_MAX)
@@ -260,7 +392,7 @@ namespace art
          // Walk up the stack to find the previous entry
          while (_depth > 0)
          {
-            auto& top = _stack[_depth - 1];
+            auto& top = _path[_depth - 1];
             auto* hdr = _arena->template as<node_header>(top.node_off);
 
             if (top.child_index == UINT16_MAX)
@@ -415,6 +547,8 @@ namespace art
                return it;
             }
 
+            if (it.full()) [[unlikely]]
+               it.grow(it._depth + 1);
             it.push(cur, pos);
 
             if (sv.keys()[pos] > byte)
@@ -435,6 +569,8 @@ namespace art
                return it;
             }
 
+            if (it.full()) [[unlikely]]
+               it.grow(it._depth + 1);
             it.push(cur, slot);
 
             if (slot > byte)

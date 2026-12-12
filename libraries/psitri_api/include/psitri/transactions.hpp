@@ -44,6 +44,12 @@ namespace psitri
    /// reach the engine.
    inline constexpr std::size_t max_key_size = 1024;
 
+   // The changes kept aside are an art_map, which has a longest key of its own
+   // and no other limit on a key (how deep a set of keys is, is not one: see
+   // art/node.hpp). The transactions here check a key when it is put
+   // (check_key_size); who uses a delta_store directly checks its keys itself.
+   static_assert(max_key_size <= art::max_key_size);
+
    namespace detail
    {
       inline void check_key_size(std::string_view key)

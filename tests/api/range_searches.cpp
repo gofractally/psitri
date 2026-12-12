@@ -795,6 +795,57 @@ TEST_CASE("Ranges: a merge over a merge does not step over the lower one's remov
    }
 }
 
+// A merge over a merge: the upper one has an entry at the key the lower one
+// is on, so it steps the lower one past it. That step is a search of the
+// lower merge, and stays in the range too.
+TEST_CASE("Ranges: a search of a range through two merges does not step outside it", "[api][range-searches]")
+{
+   constexpr std::size_t rows = 3000;
+   model                 base;
+   psitri::delta_store   lower;
+   for (char table : {'a', 'c'})
+      for (std::size_t row = 0; row < rows; ++row)
+      {
+         std::string key{table, char(row >> 24), char(row >> 16), char(row >> 8), char(row)};
+         lower.erase(key);
+         base[key] = "row";
+      }
+   lower.put("b-row", "here");
+   std::size_t steps      = 0;
+   auto        lower_view = lower.freeze();
+   using inner            = psitri::merged_cursor<stepped<list_cursor>>;
+   for (bool removed : {true, false})
+   {
+      CAPTURE(removed);
+      psitri::delta_store upper;
+      if (removed)
+         upper.erase("b-row");
+      else
+         upper.put("b-row", "again");
+      auto upper_view = upper.freeze();
+      auto make       = [&]
+      {
+         steps = 0;
+         return psitri::merged_cursor<inner>(upper_view, inner(lower_view, {list_cursor(base), &steps}));
+      };
+      auto first = make();
+      REQUIRE(first.first("b", "c") == !removed);
+      REQUIRE(steps <= 1);
+      auto last = make();
+      REQUIRE(last.last("b", "c") == !removed);
+      REQUIRE(steps <= 1);
+      if (!removed)
+      {
+         REQUIRE(last.key() == "b-row");
+         REQUIRE(last.template value<std::string>() == std::optional<std::string>{"again"});
+         // and without a range the steps are what they were
+         auto unbounded = make();
+         REQUIRE(unbounded.lower_bound("b"));
+         REQUIRE(steps >= rows);
+      }
+   }
+}
+
 // The base may have been told to stop short of keys it has: a step from a key
 // found in a range must not take the base's word for where the keys end.
 TEST_CASE("Ranges: a step from a key found in a range finds the keys beyond it", "[api][range-searches]")

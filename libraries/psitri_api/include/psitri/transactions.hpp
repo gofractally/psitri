@@ -347,6 +347,29 @@ namespace psitri
       /// never had, and is stepped over all the same).
       std::uint32_t skipped() const noexcept { return _skipped; }
 
+      /// The step of a search of a range, for a merge over this one: from the
+      /// key this is on, the next key if it is before `upper` (the key before
+      /// it if it is at or after `lower`). A step without a bound is a search
+      /// over every removal that follows, in the range or not; these are
+      /// first() and last() from the key, and look at nothing outside it.
+      bool next_before(std::string_view upper)
+      {
+         if (upper.empty() || _where != position::on_key)
+            return next();
+         // the first key after this one: this key and a zero byte
+         std::string after;
+         after.reserve(_key.size() + 1);
+         after.assign(_key);
+         after.push_back('\0');
+         return first(after, upper);
+      }
+      bool prev_from(std::string_view lower)
+      {
+         if (lower.empty() || _where != position::on_key)
+            return prev();
+         return last(lower, std::string(_key));
+      }
+
       bool is_end() const noexcept { return _where == position::after_last; }
       bool is_rend() const noexcept { return _where == position::before_first; }
 
@@ -510,8 +533,10 @@ namespace psitri
                return nothing(position::after_last);
             if (delta_first)
             {
+               // within the range: a base that is a merge has removals of
+               // its own beyond it
                if (_b_live && _d.key() == _base.key())
-                  _b_live = _base.next();
+                  _b_live = adb::next_before(_base, upper);
                if (_d.value().removed)
                {
                   _skipped += _skipped != UINT32_MAX;
@@ -548,7 +573,7 @@ namespace psitri
             if (delta_last)
             {
                if (_b_live && _d.key() == _base.key())
-                  _b_live = _base.prev();
+                  _b_live = adb::prev_from(_base, lower);
                if (_d.value().removed)
                {
                   _skipped += _skipped != UINT32_MAX;

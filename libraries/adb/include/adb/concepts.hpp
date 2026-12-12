@@ -112,6 +112,34 @@ namespace adb
       }
    }
 
+   // The step of a search of a range, from a key the cursor is on: the next
+   // key if it is before `upper`, the key before it if it is at or after
+   // `lower` (empty: no bound). next() and prev() for a cursor whose step has
+   // no work to do beyond the range: whoever asks compares the key it lands on
+   // with the bound. A merge has its own (next_before, prev_from), as it has
+   // its own first and last. After one that found nothing the cursor's place
+   // is not defined.
+   template <mergeable_cursor C>
+   bool next_before(C& c, std::string_view upper)
+   {
+      if constexpr (requires {
+                       { c.next_before(upper) } -> std::convertible_to<bool>;
+                    })
+         return c.next_before(upper);
+      else
+         return c.next();
+   }
+   template <mergeable_cursor C>
+   bool prev_from(C& c, std::string_view lower)
+   {
+      if constexpr (requires {
+                       { c.prev_from(lower) } -> std::convertible_to<bool>;
+                    })
+         return c.prev_from(lower);
+      else
+         return c.prev();
+   }
+
    template <class T>
    concept kv_tree = requires(const T t) {
       { t.snapshot_cursor() } -> kv_cursor;

@@ -726,3 +726,54 @@ fn a_search_of_a_range_does_not_step_over_the_removals_outside_it() {
     assert_eq!(cursor.key(), b"b-row");
     assert_eq!(steps.get(), 0);
 }
+
+/// A merge over a merge: the upper one has an entry at the key the lower
+/// one is on, so it steps the lower one past it. That step is a search of
+/// the lower merge, and stays in the range too.
+#[test]
+fn a_search_of_a_range_through_two_merges_does_not_step_outside_it() {
+    const ROWS: usize = 3000;
+    let mut base = Model::new();
+    let mut lower = DeltaStore::new();
+    for table in *b"ac" {
+        for row in 0..ROWS {
+            let mut key = vec![table];
+            key.extend_from_slice(&(row as u32).to_be_bytes());
+            lower.erase(&key);
+            base.insert(key, b"row".to_vec());
+        }
+    }
+    lower.put(b"b-row", b"here").unwrap();
+    let lower = lower.freeze();
+    let steps = Rc::new(std::cell::Cell::new(0usize));
+    for removed in [true, false] {
+        let mut upper = DeltaStore::new();
+        if removed {
+            upper.erase(b"b-row");
+        } else {
+            upper.put(b"b-row", b"again").unwrap();
+        }
+        let upper = upper.freeze();
+        let make = || {
+            steps.set(0);
+            MergedCursor::new(
+                upper.clone(),
+                MergedCursor::new(lower.clone(), Stepped { c: ListCursor::new(&base), steps: steps.clone() }),
+            )
+        };
+        let mut cursor = make();
+        assert_eq!(cursor.first(b"b", b"c").unwrap(), !removed);
+        assert!(steps.get() <= 1, "first, {removed}: {} steps", steps.get());
+        let mut cursor = make();
+        assert_eq!(cursor.last(b"b", b"c").unwrap(), !removed);
+        assert!(steps.get() <= 1, "last, {removed}: {} steps", steps.get());
+        if !removed {
+            assert_eq!(cursor.key(), b"b-row");
+            assert_eq!(cursor.value().unwrap().as_deref(), Some(&b"again"[..]));
+            // and without a range the steps are what they were
+            let mut cursor = make();
+            assert!(cursor.lower_bound(b"b").unwrap());
+            assert!(steps.get() >= ROWS);
+        }
+    }
+}

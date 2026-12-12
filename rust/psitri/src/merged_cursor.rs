@@ -297,7 +297,9 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
             }
             if delta_first {
                 if self.b_live && self.d.key() == self.base.key() {
-                    self.b_live = self.base.next()?;
+                    // within the range: a base that is a merge has
+                    // removals of its own beyond it
+                    self.b_live = self.base.next_before(upper)?;
                 }
                 if self.d.value().removed {
                     self.skipped = self.skipped.saturating_add(1);
@@ -337,7 +339,7 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
             }
             if delta_last {
                 if self.b_live && self.d.key() == self.base.key() {
-                    self.b_live = self.base.prev()?;
+                    self.b_live = self.base.prev_from(lower)?;
                 }
                 if self.d.value().removed {
                     self.skipped = self.skipped.saturating_add(1);
@@ -393,6 +395,22 @@ impl<Base: MergeableCursor> MergeableCursor for MergedCursor<Base> {
     }
     fn last(&mut self, lower: &[u8], upper: &[u8]) -> Result<bool, Base::Error> {
         MergedCursor::last(self, lower, upper)
+    }
+    fn next_before(&mut self, upper: &[u8]) -> Result<bool, Base::Error> {
+        if upper.is_empty() || self.at != Position::OnKey {
+            return MergedCursor::next(self);
+        }
+        // the first key after this one: this key and a zero byte
+        let mut after = std::mem::take(&mut self.key);
+        after.push(0);
+        MergedCursor::first(self, &after, upper)
+    }
+    fn prev_from(&mut self, lower: &[u8]) -> Result<bool, Base::Error> {
+        if lower.is_empty() || self.at != Position::OnKey {
+            return MergedCursor::prev(self);
+        }
+        let key = std::mem::take(&mut self.key);
+        MergedCursor::last(self, lower, &key)
     }
     fn prev(&mut self) -> Result<bool, Base::Error> {
         MergedCursor::prev(self)

@@ -135,6 +135,20 @@ pub trait MergeableCursor: KvCursor {
         }
         Ok(self.key() >= lower)
     }
+    /// From a key the cursor is on: the next key, if it is before `upper`
+    /// (empty: no bound). `next()`, for a cursor whose step has no work to
+    /// do beyond the range; a merge provides its own, as it does `first`.
+    /// After one that found nothing the cursor's place is not defined.
+    fn next_before(&mut self, upper: &[u8]) -> Result<bool, Self::Error> {
+        let _ = upper;
+        self.next()
+    }
+    /// From a key the cursor is on: the key before it, if it is at or after
+    /// `lower`. `prev()`, but for a merge.
+    fn prev_from(&mut self, lower: &[u8]) -> Result<bool, Self::Error> {
+        let _ = lower;
+        self.prev()
+    }
     /// Positions on the last key.
     fn seek_last(&mut self) -> Result<bool, Self::Error>;
     /// Positions on the last key `<= key`.

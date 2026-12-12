@@ -2156,3 +2156,180 @@ TEST_CASE("art_map: the longest keys, as deep as they are long", "[art_map][dept
    expected.erase(deepest);
    require_same(m, expected, probes);
 }
+
+// ── A node256 that is full, and one that empties ────────────────────────────
+//
+// A node256 counts its children in a byte, in which 256 of them read as none;
+// and an erase that took the last child of a node256 (or left it one child and
+// no key of its own) left the node where it was, or an empty slot for it in
+// the node above: a walk ended there, and a put went through the slot.
+
+TEST_CASE("art_map: the key of a node with all 256 children is erased, and the children stay",
+          "[art_map][erase][node256]")
+{
+   art_map<uint64_t> m;
+   depth_model       expected;
+   const auto        put = [&](const std::string& key, uint64_t value)
+   {
+      m.upsert(key, value);
+      expected[key] = value;
+   };
+   for (int c = 0; c < 256; ++c)
+      put(std::string("p") + char(c), c);
+   put("p", 1000);
+   put("o", 1);
+   put("q", 2);
+   std::vector<std::string> probes{"", "o", "p", "q", "r"};
+   for (int c = 0; c < 256; ++c)
+      probes.push_back(std::string("p") + char(c));
+   require_same(m, expected, probes);
+
+   REQUIRE(m.erase("p"));
+   expected.erase("p");
+   require_same(m, expected, probes);
+   REQUIRE(!m.erase("p"));
+   put("p", 3);
+   require_same(m, expected, probes);
+
+   // and from 256 children down: 255, and on to one
+   for (int c = 255; c > 0; --c)
+   {
+      REQUIRE(m.erase(std::string("p") + char(c)));
+      expected.erase(std::string("p") + char(c));
+      if (c == 255 || c == 128 || c == 2 || c == 1)
+         require_same(m, expected, probes);
+   }
+}
+
+TEST_CASE("art_map: a node256 emptied child by child", "[art_map][erase][node256]")
+{
+   const bool own_key  = GENERATE(false, true);   // the node's prefix is a key too
+   const bool siblings = GENERATE(false, true);   // other keys beside the node
+   const bool subtrees = GENERATE(false, true);   // its children are nodes, not leaves
+   CAPTURE(own_key, siblings, subtrees);
+
+   art_map<uint64_t>        m;
+   depth_model              expected;
+   std::vector<std::string> probes{"", "a", "x", "y", "z"};
+   const auto               put = [&](const std::string& key, uint64_t value)
+   {
+      m.upsert(key, value);
+      expected[key] = value;
+      probes.push_back(key);
+   };
+   const auto take = [&](const std::string& key)
+   {
+      REQUIRE(m.erase(key) == (expected.erase(key) == 1));
+   };
+   std::vector<std::string> children;
+   for (int c = 0; c < 200; ++c)
+   {
+      const auto child = std::string("x") + char(c);
+      if (subtrees)
+      {
+         children.push_back(child + "-one");
+         children.push_back(child + "-two");
+      }
+      else
+         children.push_back(child);
+   }
+   for (const auto& key : children)
+      put(key, key.size());
+   if (own_key)
+      put("x", 1);
+   if (siblings)
+   {
+      put("a", 2);
+      put("y", 3);
+   }
+   require_same(m, expected, probes);
+
+   // Down to two children, to one, and to none
+   for (std::size_t i = 0; i < children.size(); ++i)
+   {
+      take(children[i]);
+      const std::size_t left = children.size() - 1 - i;
+      if (left <= 4 || left == 100)
+         require_same(m, expected, probes);
+   }
+   REQUIRE(m.size() == expected.size());
+
+   // The slot it stood in takes a key again, and its own key goes
+   put("x5", 55);
+   require_same(m, expected, probes);
+   if (own_key)
+   {
+      take("x");
+      require_same(m, expected, probes);
+   }
+   for (const auto& key : children)
+      put(key, 9);
+   require_same(m, expected, probes);
+   for (auto it = expected.begin(); it != expected.end();)
+   {
+      REQUIRE(m.erase(it->first));
+      it = expected.erase(it);
+   }
+   REQUIRE(m.empty());
+   REQUIRE(m.begin() == m.end());
+}
+
+TEST_CASE("art_map fuzz: nodes that fill to 256 children and empty again, against std::map",
+          "[art_map][erase][node256][fuzz]")
+{
+   const unsigned seed = GENERATE(1u, 2u, 3u, 4u);
+   CAPTURE(seed);
+   std::mt19937 rng(seed);
+
+   // Keys: one of a few prefixes (some of which are keys themselves), a byte
+   // of any value, and sometimes one byte more
+   const std::vector<std::string> prefixes{"", "x", "xy", std::string(40, 'k')};
+   const auto                     random_key = [&]
+   {
+      std::string key = prefixes[rng() % prefixes.size()];
+      switch (rng() % 8)
+      {
+         case 0:
+            break;  // the prefix itself
+         case 1:
+            key.push_back(char(rng()));
+            key.push_back(char(rng() % 3));
+            break;
+         default:
+            key.push_back(char(rng()));
+      }
+      return key;
+   };
+   std::vector<std::string> probes{"", "x", "xy", "xz", "y", std::string(40, 'k'), std::string(41, 'k')};
+   for (int c = 0; c < 256; c += 5)
+      probes.push_back(std::string("x") + char(c));
+
+   art_map<uint64_t> m;
+   depth_model       expected;
+   // Filling and emptying by turns: the map is nearly full of the keys there
+   // are, then nearly empty
+   for (int phase = 0; phase < 6; ++phase)
+   {
+      const unsigned puts = phase % 2 == 0 ? 15 : 1;  // of 16
+      for (int step = 0; step < 12000; ++step)
+      {
+         const auto key = random_key();
+         if (rng() % 16 < puts)
+         {
+            m.upsert(key, step);
+            expected[key] = step;
+         }
+         else
+            REQUIRE(m.erase(key) == (expected.erase(key) == 1));
+         if (step % 3000 == 2999)
+            require_same(m, expected, probes);
+      }
+   }
+   for (auto it = expected.begin(); it != expected.end();)
+   {
+      REQUIRE(m.erase(it->first));
+      it = expected.erase(it);
+   }
+   REQUIRE(m.empty());
+   REQUIRE(m.begin() == m.end());
+}

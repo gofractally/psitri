@@ -652,6 +652,50 @@ TEST_CASE("Ranges: a search of a range does not step over the removals outside i
       REQUIRE(!cursor.last("c", "c"));
       REQUIRE(steps == 0);
    }
+   SECTION("what a search went over: every removal on its way, none outside its range")
+   {
+      auto cursor = make();
+      REQUIRE(!cursor.lower_bound("b"));
+      REQUIRE(cursor.skipped() == rows);
+      REQUIRE(!cursor.first("b", "c"));
+      REQUIRE(cursor.skipped() == 0);
+      REQUIRE(!cursor.last("a", "b"));
+      REQUIRE(cursor.skipped() == rows);
+      REQUIRE(!cursor.upper_bound("c"));
+      REQUIRE(cursor.skipped() == rows);
+      REQUIRE(!cursor.first("c", "b"));  // not searched
+      REQUIRE(cursor.skipped() == 0);
+      REQUIRE(!cursor.seek_begin());
+      REQUIRE(cursor.skipped() == 2 * rows);
+      REQUIRE(!cursor.last("c", "c"));
+      REQUIRE(cursor.skipped() == 0);
+
+      // whether or not the base has the key: these it never had
+      psitri::delta_store never;
+      for (int row = 0; row < 100; ++row)
+      {
+         auto key = "never in the base " + std::to_string(1000 + row);
+         never.put(key, "x");
+         never.erase(key);
+      }
+      never.put("z", "left");
+      model       empty;
+      std::size_t none = 0;
+      psitri::merged_cursor<stepped<list_cursor>> over(never.freeze(), {list_cursor(empty), &none});
+      REQUIRE(over.first("n", ""));
+      REQUIRE(over.key() == "z");
+      REQUIRE(over.skipped() == 100);
+      REQUIRE(!over.first("n", "o"));
+      REQUIRE(over.skipped() == 100);
+      REQUIRE(over.last("n", ""));
+      REQUIRE(over.skipped() == 0);
+      REQUIRE(!over.prev());  // a step counts what it went over, too
+      REQUIRE(over.skipped() == 100);
+      REQUIRE(over.last("", ""));
+      REQUIRE(over.key() == "z");
+      REQUIRE(over.skipped() == 0);
+      REQUIRE(none == 0);  // and the base was not turned to for any of it
+   }
    SECTION("a row put in the middle table is found by all of them")
    {
       store.put("b-row", "here");

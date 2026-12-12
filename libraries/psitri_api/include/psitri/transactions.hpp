@@ -285,7 +285,10 @@ namespace psitri
       bool first(std::string_view lower, std::string_view upper)
       {
          if (!upper.empty() && lower >= upper)
+         {
+            _skipped = 0;
             return nothing(position::after_last);
+         }
          _d      = _delta.at_or_after(lower);
          _d_live = _d != _delta.end();
          _b_live = adb::first_in(_base, lower, upper);
@@ -297,7 +300,10 @@ namespace psitri
          if (upper.empty())
             _d = _delta.end();
          else if (lower >= upper)
+         {
+            _skipped = 0;
             return nothing(position::before_first);
+         }
          else
             _d = _delta.at_or_after(upper);
          _d_live = step_delta_back();
@@ -333,6 +339,13 @@ namespace psitri
             _b_live = _base.prev();
          return settle_backward();
       }
+
+      /// How many removals of the delta the last search or step went over
+      /// before it came to a key that is left, or to its end: what the search
+      /// cost beyond a search of the base. A removal counts whether or not the
+      /// base has the key (a key put and removed in the delta is one the base
+      /// never had, and is stepped over all the same).
+      std::uint32_t skipped() const noexcept { return _skipped; }
 
       bool is_end() const noexcept { return _where == position::after_last; }
       bool is_rend() const noexcept { return _where == position::before_first; }
@@ -486,6 +499,7 @@ namespace psitri
          _forward = true;
          _moved   = false;
          _bounded = !upper.empty();
+         _skipped = 0;
          for (;;)
          {
             if (!_d_live && !_b_live)
@@ -500,6 +514,7 @@ namespace psitri
                   _b_live = _base.next();
                if (_d.value().removed)
                {
+                  _skipped += _skipped != UINT32_MAX;
                   _d_live = (++_d != _delta.end());
                   continue;
                }
@@ -521,6 +536,7 @@ namespace psitri
          _forward = false;
          _moved   = false;
          _bounded = !lower.empty();
+         _skipped = 0;
          for (;;)
          {
             if (!_d_live && !_b_live)
@@ -535,6 +551,7 @@ namespace psitri
                   _b_live = _base.prev();
                if (_d.value().removed)
                {
+                  _skipped += _skipped != UINT32_MAX;
                   _d_live = step_delta_back();
                   continue;
                }
@@ -560,6 +577,7 @@ namespace psitri
       bool                  _forward  = true;
       bool                  _moved    = false;  // the base cursor is no longer at its place
       bool                  _bounded  = false;  // the last search had a bound where it went to
+      std::uint32_t         _skipped  = 0;      // the removals the last search or step went over
       position              _where    = position::before_first;
       std::string           _key;
    };

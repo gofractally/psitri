@@ -585,25 +585,53 @@ namespace art
 
    namespace detail
    {
-      /// Try to collapse a single-child setlist into its child (path compression).
+      /// Whether an inner node has no child. A node256 counts its children in
+      /// a byte, in which 256 of them read as none: its slots tell the two
+      /// apart (and the first slot of a full one is taken).
+      inline bool childless(const node_header* hdr) noexcept
+      {
+         return hdr->num_children == 0 &&
+                (hdr->type == node_type::setlist || node256_first_child(hdr) >= 256);
+      }
+
+      /// Try to collapse a node that has a single child and no key of its own
+      /// into that child (path compression).
       /// Returns the replacement offset, or cur if no collapse needed.
+      ///
+      /// erase calls this wherever it takes a child or the node's own key
+      /// away, for a setlist and for a node256 alike, so that no node stays in
+      /// the tree with one child and no key: the next erase below it would
+      /// leave it with nothing, and a node with nothing below it ends a walk
+      /// where it stands and has an empty slot for a put to go through.
       template <typename Arena>
       inline offset_t try_collapse(Arena& a, offset_t cur)
       {
          auto* hdr = a.template as<node_header>(cur);
-         if (hdr->num_children != 1 || hdr->value_off != null_offset ||
-             hdr->type != node_type::setlist)
+         if (hdr->num_children != 1 || hdr->value_off != null_offset)
             return cur;
 
-         setlist_view sv{hdr};
-         offset_t     only_child = sv.children()[0];
-         uint8_t      child_byte = sv.keys()[0];
+         offset_t         only_child;
+         uint8_t          child_byte;
+         std::string_view pp;
+         if (hdr->type == node_type::setlist)
+         {
+            setlist_view sv{hdr};
+            only_child = sv.children()[0];
+            child_byte = sv.keys()[0];
+            pp         = sv.prefix();
+         }
+         else
+         {
+            node256_view nv{hdr};
+            child_byte = static_cast<uint8_t>(node256_first_child(hdr));
+            only_child = nv.children()[child_byte];
+            pp         = nv.prefix();
+         }
 
          if (is_leaf(only_child))
             return only_child;
 
          // Merge prefixes: parent_prefix + child_byte + child_prefix
-         std::string_view pp = sv.prefix();
          std::string_view cp = get_prefix(a, only_child);
          uint32_t         merged_len = pp.size() + 1 + cp.size();
          char             merged[65536];  // not initialised; no longer than a key
@@ -653,9 +681,10 @@ namespace art
 
                if (phdr->num_children == 1)
                {
-                  // Parent becomes childless
-                  offset_t replacement =
-                      (phdr->value_off != null_offset) ? phdr->value_off : null_offset;
+                  // Parent becomes childless: its own key's leaf takes its
+                  // place (it has one, or it is the root: try_collapse)
+                  offset_t replacement = phdr->value_off;
+                  assert(replacement != null_offset || path_len <= 1);
                   if (path_len <= 1)
                      root = replacement;
                   else
@@ -682,12 +711,24 @@ namespace art
                pnv.children()[parent.byte] = null_offset;
                phdr->num_children--;
 
-               if (phdr->num_children == 0 && phdr->value_off == null_offset)
+               // As with a setlist: with no child left its own key's leaf
+               // takes its place, and with one child and no key of its own
+               // that child does. (A count of 0 here was 1: 256 children
+               // read as 0 and come down to 255.)
+               offset_t replacement = parent.node_off;
+               if (phdr->num_children == 0)
+               {
+                  replacement = phdr->value_off;
+                  assert(replacement != null_offset || path_len <= 1);
+               }
+               else
+                  replacement = detail::try_collapse(a, parent.node_off);
+               if (replacement != parent.node_off)
                {
                   if (path_len <= 1)
-                     root = null_offset;
+                     root = replacement;
                   else
-                     detail::write_child(a, grand.node_off, grand.byte, null_offset);
+                     detail::write_child(a, grand.node_off, grand.byte, replacement);
                }
             }
             return true;
@@ -720,8 +761,9 @@ namespace art
                return false;
             hdr->value_off = null_offset;
 
-            if (hdr->num_children == 0)
+            if (detail::childless(hdr))
             {
+               // (Not a node that an erase has left: see try_collapse)
                offset_t replacement = null_offset;
                if (path_len == 0)
                   root = replacement;

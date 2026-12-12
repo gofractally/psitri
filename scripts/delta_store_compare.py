@@ -8,9 +8,11 @@ output, and print the comparison tables (gofractally/psitri issue 60).
   python3 scripts/delta_store_compare.py report logs/<dir>
 
 `run` executes the two binaries one after the other, never at once, for every
-configuration, `--passes` times over; every invocation's stdout and stderr go
-to their own file and are never overwritten. `report` takes the median over
-every repetition of every pass.
+configuration, `--passes` times over, each started only once the 1-minute load average is
+under `--max-load` (waiting at most `--wait-minutes` in total, then running
+anyway); every invocation's stdout and stderr go
+to their own file and are never overwritten. `report` takes the median (or, with
+`--stat min`, the minimum) over every repetition of every pass.
 """
 import argparse
 import datetime
@@ -26,7 +28,7 @@ CONFIGS = [(16, 32), (48, 32), (128, 32), (48, 256)]
 SIZES = [100, 10_000, 1_000_000]
 # In-process repetitions; the million-entry runs are split in two invocations
 # so that a failure of the save-every-16 groups cannot lose the others.
-REPS = {100: 5, 10_000: 5, 1_000_000: 3}
+REPS = {100: 5, 10_000: 5, 1_000_000: 5}
 GROUPS = {100: ["ABCDEFHI"], 10_000: ["ABCDEFHI"], 1_000_000: ["ABCDEF", "HI"]}
 
 
@@ -37,7 +39,25 @@ def sh(cmd):
         return f"unavailable: {e}"
 
 
+def load1():
+    try:
+        return float(sh(["sysctl", "-n", "vm.loadavg"]).strip("{} ").split()[0])
+    except (ValueError, IndexError):
+        return -1.0
+
+
 def run(args):
+    # Seconds still allowed for waiting on a calm machine, over the whole run.
+    budget = [args.wait_minutes * 60.0]
+
+    def wait_for_calm():
+        waited = 0.0
+        while load1() >= args.max_load and budget[0] > 0:
+            time.sleep(10)
+            budget[0] -= 10
+            waited += 10
+        return waited
+
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=False)
     meta = {
@@ -58,6 +78,8 @@ def run(args):
         "durability": "none: in-memory structure, nothing is written to disk",
         "threads": 1,
         "passes": args.passes,
+        "max_load_to_start": args.max_load,
+        "wait_budget_minutes": args.wait_minutes,
         "configs": CONFIGS,
         "sizes": SIZES,
         "reps_in_process": {str(k): v for k, v in REPS.items()},
@@ -72,6 +94,8 @@ def run(args):
                     for lang in ("rust", "cpp"):
                         name = f"pass{p}_{lang}_k{kl}_v{vl}_n{n}_{groups}"
                         cmd = [bins[lang], str(kl), str(vl), str(n), str(REPS[n]), groups]
+                        waited = wait_for_calm()
+                        before = load1()
                         t = time.time()
                         r = subprocess.run(cmd, capture_output=True, text=True, check=False)
                         (out / f"{name}.stdout").write_text(r.stdout)
@@ -83,10 +107,12 @@ def run(args):
                                 "language": lang,
                                 "exit": r.returncode,
                                 "seconds": round(time.time() - t, 2),
+                                "waited_for_calm_seconds": waited,
+                                "load_1min_before": before,
                                 "load_average_after": sh(["sysctl", "-n", "vm.loadavg"]),
                             }
                         )
-                        print(name, "exit", r.returncode, f"{time.time() - t:.1f}s", flush=True)
+                        print(name, "exit", r.returncode, f"{time.time() - t:.1f}s", "load", before, flush=True)
                         (out / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
     meta["finished"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     (out / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -158,7 +184,14 @@ def fmt(x):
 
 def report(args):
     ns, allocs, abytes, checks, mem, inputs = load(args.dir)
-    med = lambda d, k: statistics.median(d[k]) if k in d else None
+    stat = statistics.median if args.stat == "median" else min
+    med = lambda d, k: stat(d[k]) if k in d else None
+    meta = json.loads((pathlib.Path(args.dir) / "metadata.json").read_text())
+    loads = {}
+    for i in meta["invocations"]:
+        a = i["args"]
+        loads.setdefault((int(a[0]), int(a[1])), []).append(i.get("load_1min_before", -1.0))
+    print("statistic:", args.stat)
     bad = [k for k, v in inputs.items() if len(v.get("rust", set()) | v.get("cpp", set())) != 1]
     print("inputs identical in both languages:", "yes" if not bad else f"NO {bad}")
     bad = [k for k, v in checks.items() if len(v) == 2 and (len(v["rust"] | v["cpp"]) != 1)]
@@ -169,7 +202,10 @@ def report(args):
     print("samples per cell:", samples)
     for kl, vl in CONFIGS:
         for title, ops in (("no view or mark ever taken", OPS), ("a view or mark outstanding during the writes", VIEW_OPS)):
-            print(f"\n### {kl}-byte keys, {vl}-byte values: {title} (ns per operation, median)\n")
+            ld = [x for x in loads.get((kl, vl), []) if x >= 0]
+            print(f"\n### {kl}-byte keys, {vl}-byte values: {title} (ns per operation, {args.stat})\n")
+            if ld:
+                print(f"1-minute load average when each invocation started: {min(ld):.1f} to {max(ld):.1f}\n")
             print("| operation | " + " | ".join(f"{n:,}: Rust | C++ | ratio" for n in SIZES) + " |")
             print("|---|" + "---:|" * (3 * len(SIZES)))
             for op, label in ops:
@@ -206,13 +242,16 @@ def main():
     r.add_argument("--out", required=True)
     r.add_argument("--rust", required=True)
     r.add_argument("--cpp", required=True)
-    r.add_argument("--passes", type=int, default=3)
+    r.add_argument("--passes", type=int, default=1)
+    r.add_argument("--max-load", type=float, default=8.0)
+    r.add_argument("--wait-minutes", type=float, default=40.0)
     r.add_argument("--build-cpp", default="")
     r.add_argument("--build-rust", default="")
     r.add_argument("--notes", default="")
     r.set_defaults(fn=run)
     p = sub.add_parser("report")
     p.add_argument("dir")
+    p.add_argument("--stat", choices=["median", "min"], default="median")
     p.set_defaults(fn=report)
     args = ap.parse_args()
     args.fn(args)

@@ -1,0 +1,456 @@
+{
+  "started": "2026-12-12T12:28:57-06:00",
+  "source_revision": "8a94c5dd173093804344f1f328ca23b07531b399",
+  "source_dirty": false,
+  "arch": "arm64",
+  "cpu": "Apple M5 Max",
+  "cores": "18",
+  "memory_bytes": "137438953472",
+  "os": "macOS-26.3.1-arm64-arm-64bit-Mach-O",
+  "load_average_at_start": "{ 31.14 37.68 35.63 }",
+  "cxx": "Apple clang version 17.0.0 (clang-1700.6.4.2)\nTarget: arm64-apple-darwin25.3.0\nThread model: posix\nInstalledDir: /Library/Developer/CommandLineTools/usr/bin",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+  "build_cpp": "cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DPSITRI_BUILD_EXAMPLES=OFF; target delta-store-bench; flags -O3 -DNDEBUG -std=c++23; /usr/bin/c++ (Apple clang 17.0.0)",
+  "build_rust": "CARGO_BUILD_JOBS=4 cargo build --release -p psitri --example bench_delta_store (workspace release profile: opt-level 3, debug=1, no LTO)",
+  "durability": "none: in-memory structure, nothing is written to disk",
+  "threads": 1,
+  "passes": 3,
+  "configs": [
+    [
+      16,
+      32
+    ],
+    [
+      48,
+      32
+    ],
+    [
+      128,
+      32
+    ],
+    [
+      48,
+      256
+    ]
+  ],
+  "sizes": [
+    100,
+    10000,
+    1000000
+  ],
+  "reps_in_process": {
+    "100": 5,
+    "10000": 5,
+    "1000000": 3
+  },
+  "notes": "Not a quiet machine: shared with other work, load average about 40 on 18 cores when started. Single-threaded benches run one at a time. Medians over all repetitions of all passes.",
+  "invocations": [
+    {
+      "file": "pass0_rust_k16_v32_n100_ABCDEFHI.stdout",
+      "args": [
+        "16",
+        "32",
+        "100",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 1.58,
+      "load_average_after": "{ 31.14 37.68 35.63 }"
+    },
+    {
+      "file": "pass0_cpp_k16_v32_n100_ABCDEFHI.stdout",
+      "args": [
+        "16",
+        "32",
+        "100",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 0.4,
+      "load_average_after": "{ 30.81 37.51 35.58 }"
+    },
+    {
+      "file": "pass0_rust_k48_v32_n100_ABCDEFHI.stdout",
+      "args": [
+        "48",
+        "32",
+        "100",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 1.58,
+      "load_average_after": "{ 30.81 37.51 35.58 }"
+    },
+    {
+      "file": "pass0_cpp_k48_v32_n100_ABCDEFHI.stdout",
+      "args": [
+        "48",
+        "32",
+        "100",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 0.49,
+      "load_average_after": "{ 30.81 37.51 35.58 }"
+    },
+    {
+      "file": "pass0_rust_k128_v32_n100_ABCDEFHI.stdout",
+      "args": [
+        "128",
+        "32",
+        "100",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 1.63,
+      "load_average_after": "{ 30.81 37.51 35.58 }"
+    },
+    {
+      "file": "pass0_cpp_k128_v32_n100_ABCDEFHI.stdout",
+      "args": [
+        "128",
+        "32",
+        "100",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 0.61,
+      "load_average_after": "{ 30.81 37.51 35.58 }"
+    },
+    {
+      "file": "pass0_rust_k48_v256_n100_ABCDEFHI.stdout",
+      "args": [
+        "48",
+        "256",
+        "100",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 1.75,
+      "load_average_after": "{ 30.58 37.35 35.53 }"
+    },
+    {
+      "file": "pass0_cpp_k48_v256_n100_ABCDEFHI.stdout",
+      "args": [
+        "48",
+        "256",
+        "100",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 0.54,
+      "load_average_after": "{ 30.58 37.35 35.53 }"
+    },
+    {
+      "file": "pass0_rust_k16_v32_n10000_ABCDEFHI.stdout",
+      "args": [
+        "16",
+        "32",
+        "10000",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 4.46,
+      "load_average_after": "{ 35.42 38.24 35.86 }"
+    },
+    {
+      "file": "pass0_cpp_k16_v32_n10000_ABCDEFHI.stdout",
+      "args": [
+        "16",
+        "32",
+        "10000",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 0.7,
+      "load_average_after": "{ 35.42 38.24 35.86 }"
+    },
+    {
+      "file": "pass0_rust_k48_v32_n10000_ABCDEFHI.stdout",
+      "args": [
+        "48",
+        "32",
+        "10000",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 4.57,
+      "load_average_after": "{ 34.10 37.92 35.76 }"
+    },
+    {
+      "file": "pass0_cpp_k48_v32_n10000_ABCDEFHI.stdout",
+      "args": [
+        "48",
+        "32",
+        "10000",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 0.74,
+      "load_average_after": "{ 34.10 37.92 35.76 }"
+    },
+    {
+      "file": "pass0_rust_k128_v32_n10000_ABCDEFHI.stdout",
+      "args": [
+        "128",
+        "32",
+        "10000",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 5.33,
+      "load_average_after": "{ 36.82 38.42 35.95 }"
+    },
+    {
+      "file": "pass0_cpp_k128_v32_n10000_ABCDEFHI.stdout",
+      "args": [
+        "128",
+        "32",
+        "10000",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 1.06,
+      "load_average_after": "{ 36.82 38.42 35.95 }"
+    },
+    {
+      "file": "pass0_rust_k48_v256_n10000_ABCDEFHI.stdout",
+      "args": [
+        "48",
+        "256",
+        "10000",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 5.35,
+      "load_average_after": "{ 49.32 40.98 36.87 }"
+    },
+    {
+      "file": "pass0_cpp_k48_v256_n10000_ABCDEFHI.stdout",
+      "args": [
+        "48",
+        "256",
+        "10000",
+        "5",
+        "ABCDEFHI"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 0.85,
+      "load_average_after": "{ 52.90 41.86 37.20 }"
+    },
+    {
+      "file": "pass0_rust_k16_v32_n1000000_ABCDEF.stdout",
+      "args": [
+        "16",
+        "32",
+        "1000000",
+        "3",
+        "ABCDEF"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 79.89,
+      "load_average_after": "{ 44.26 42.04 37.71 }"
+    },
+    {
+      "file": "pass0_cpp_k16_v32_n1000000_ABCDEF.stdout",
+      "args": [
+        "16",
+        "32",
+        "1000000",
+        "3",
+        "ABCDEF"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 11.17,
+      "load_average_after": "{ 45.05 42.31 37.86 }"
+    },
+    {
+      "file": "pass0_rust_k16_v32_n1000000_HI.stdout",
+      "args": [
+        "16",
+        "32",
+        "1000000",
+        "3",
+        "HI"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 27.77,
+      "load_average_after": "{ 39.31 41.16 37.57 }"
+    },
+    {
+      "file": "pass0_cpp_k16_v32_n1000000_HI.stdout",
+      "args": [
+        "16",
+        "32",
+        "1000000",
+        "3",
+        "HI"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 6.39,
+      "load_average_after": "{ 39.59 41.15 37.61 }"
+    },
+    {
+      "file": "pass0_rust_k48_v32_n1000000_ABCDEF.stdout",
+      "args": [
+        "48",
+        "32",
+        "1000000",
+        "3",
+        "ABCDEF"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 84.78,
+      "load_average_after": "{ 40.02 40.25 37.56 }"
+    },
+    {
+      "file": "pass0_cpp_k48_v32_n1000000_ABCDEF.stdout",
+      "args": [
+        "48",
+        "32",
+        "1000000",
+        "3",
+        "ABCDEF"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 12.72,
+      "load_average_after": "{ 46.66 41.63 38.08 }"
+    },
+    {
+      "file": "pass0_rust_k48_v32_n1000000_HI.stdout",
+      "args": [
+        "48",
+        "32",
+        "1000000",
+        "3",
+        "HI"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 33.43,
+      "load_average_after": "{ 50.55 43.13 38.76 }"
+    },
+    {
+      "file": "pass0_cpp_k48_v32_n1000000_HI.stdout",
+      "args": [
+        "48",
+        "32",
+        "1000000",
+        "3",
+        "HI"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 6.48,
+      "load_average_after": "{ 49.07 42.95 38.72 }"
+    },
+    {
+      "file": "pass0_rust_k128_v32_n1000000_ABCDEF.stdout",
+      "args": [
+        "128",
+        "32",
+        "1000000",
+        "3",
+        "ABCDEF"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 95.94,
+      "load_average_after": "{ 55.28 46.76 40.64 }"
+    },
+    {
+      "file": "pass0_cpp_k128_v32_n1000000_ABCDEF.stdout",
+      "args": [
+        "128",
+        "32",
+        "1000000",
+        "3",
+        "ABCDEF"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 15.51,
+      "load_average_after": "{ 50.08 46.05 40.50 }"
+    },
+    {
+      "file": "pass0_rust_k128_v32_n1000000_HI.stdout",
+      "args": [
+        "128",
+        "32",
+        "1000000",
+        "3",
+        "HI"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 36.72,
+      "load_average_after": "{ 78.41 52.68 43.11 }"
+    },
+    {
+      "file": "pass0_cpp_k128_v32_n1000000_HI.stdout",
+      "args": [
+        "128",
+        "32",
+        "1000000",
+        "3",
+        "HI"
+      ],
+      "language": "cpp",
+      "exit": 0,
+      "seconds": 8.78,
+      "load_average_after": "{ 79.66 53.36 43.41 }"
+    },
+    {
+      "file": "pass0_rust_k48_v256_n1000000_ABCDEF.stdout",
+      "args": [
+        "48",
+        "256",
+        "1000000",
+        "3",
+        "ABCDEF"
+      ],
+      "language": "rust",
+      "exit": 0,
+      "seconds": 103.09,
+      "load_average_after": "{ 79.80 61.21 47.63 }"
+    }
+  ]
+}

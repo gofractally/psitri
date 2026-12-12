@@ -466,6 +466,39 @@ namespace start_ref::kv
          }
          return seek_last();  // no key >= k → last key is the floor
       }
+      // The searches of a range: the first / the last key v with lower <= v < upper.
+      // `lower` and `upper` are the two ends of the range searched, not the names of
+      // std::map's searches. An empty `upper` is no upper bound and an empty `lower`
+      // is the start (remove_range gives an empty bound no special meaning); where
+      // `upper` is not empty and lower >= upper the range holds nothing and nothing
+      // is searched. True: on such a key, to be read and stepped from as after any
+      // search. After false the position is not defined (it may be a key outside the
+      // range): search again.
+      bool first(key_view lower, key_view upper)
+      {
+         if (!upper.empty() && lower >= upper)
+         {
+            _rend = false;
+            _it   = _view.end();
+            return false;
+         }
+         if (!(lower.empty() ? seek_begin() : lower_bound(lower)))
+            return false;
+         return upper.empty() || key() < upper;
+      }
+      bool last(key_view lower, key_view upper)
+      {
+         if (!upper.empty() && lower >= upper)
+         {
+            _rend = true;
+            _it   = _view.end();
+            return false;
+         }
+         // The last key below `upper` is the one before the first at or after it,
+         // and the last key of all where there is none.
+         const bool found = (upper.empty() || !lower_bound(upper)) ? seek_last() : prev();
+         return found && key() >= lower;
+      }
       void find(key_view k)
       {
          _rend = false;

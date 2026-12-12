@@ -49,6 +49,69 @@ namespace adb
       { c.template get<std::string>(k) };  // optional-like
    };
 
+   // The searches of a range. `first(lower, upper)` is the first key k with
+   // lower <= k < upper and `last(lower, upper)` the last one: `lower` and
+   // `upper` are the two ends of the range searched, not the names of
+   // std::map's searches. An empty `upper` is no upper bound and an empty
+   // `lower` is the start (unlike remove_range and count_keys of an engine,
+   // where an empty bound has no special meaning); a range that holds nothing
+   // (`upper` not empty and lower >= upper) is not searched.
+   //
+   // From a key that was found the cursor reads and steps as after any search,
+   // out of the range too. After a search that found nothing its place is not
+   // defined: search again.
+   //
+   // A cursor that looks at keys one by one on its way (a merge that steps over
+   // removed keys) looks at none outside the range.
+   template <class C>
+   concept ranged_cursor = mergeable_cursor<C> && requires(C c, std::string_view k) {
+      { c.first(k, k) } -> std::convertible_to<bool>;
+      { c.last(k, k) } -> std::convertible_to<bool>;
+   };
+
+   // The two searches for any mergeable cursor: its own when it has them, and
+   // otherwise a search from one end and a comparison with the other, which is
+   // all that a cursor whose searches go straight to their key needs.
+   template <mergeable_cursor C>
+   bool first_in(C& c, std::string_view lower, std::string_view upper)
+   {
+      if constexpr (ranged_cursor<C>)
+         return c.first(lower, upper);
+      else
+      {
+         if (!upper.empty() && lower >= upper)
+            return false;
+         if (!(lower.empty() ? c.seek_begin() : c.lower_bound(lower)))
+            return false;
+         return upper.empty() || std::string_view(c.key()) < upper;
+      }
+   }
+   template <mergeable_cursor C>
+   bool last_in(C& c, std::string_view lower, std::string_view upper)
+   {
+      if constexpr (ranged_cursor<C>)
+         return c.last(lower, upper);
+      else
+      {
+         if (upper.empty())
+         {
+            if (!c.seek_last())
+               return false;
+         }
+         else
+         {
+            if (lower >= upper)
+               return false;
+            // upper_bound is the last key at or before its argument.
+            if (!c.upper_bound(upper))
+               return false;
+            if (std::string_view(c.key()) == upper && !c.prev())
+               return false;
+         }
+         return std::string_view(c.key()) >= lower;
+      }
+   }
+
    template <class T>
    concept kv_tree = requires(const T t) {
       { t.snapshot_cursor() } -> kv_cursor;

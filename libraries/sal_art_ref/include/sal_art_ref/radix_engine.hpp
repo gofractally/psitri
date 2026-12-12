@@ -4222,6 +4222,44 @@ namespace sal_art_ref::radix
             count_(sal::mapped_memory::session_operation::cursor_seek);
             return seek_last_();
          }
+         // The searches of a range: the first / the last key k with lower <= k < upper.
+         // `lower` and `upper` are the two ends of the range searched, not the names of
+         // std::map's searches. An empty `upper` is no upper bound and an empty `lower` is
+         // the start (remove_range gives an empty bound no special meaning); where `upper`
+         // is not empty and lower >= upper the range holds nothing and nothing is searched.
+         // True: on such a key, to be read and stepped from as after any search. After
+         // false the position is not defined (it may be a key outside the range): search
+         // again. Each is one count of cursor_seek, as first(prefix) and last(prefix) are.
+         bool first(key_view lower, key_view upper)
+         {
+            count_(sal::mapped_memory::session_operation::cursor_seek);
+            return first_(lower, upper);
+         }
+         bool last(key_view lower, key_view upper)
+         {
+            count_(sal::mapped_memory::session_operation::cursor_seek);
+            return last_(lower, upper);
+         }
+         bool first_(key_view lower, key_view upper)  // one search and one comparison
+         {
+            if (!upper.empty() && lower >= upper)
+               return seek_end();
+            if (!(lower.empty() ? seek_begin_() : lower_bound_(lower)))
+               return false;
+            return upper.empty() || key() < upper;
+         }
+         bool last_(key_view lower, key_view upper)
+         {
+            if (!upper.empty() && lower >= upper)
+            {
+               seek_rend();
+               return false;
+            }
+            // The last key below `upper` is the one before the first at or after it,
+            // and the last key of all where there is none.
+            const bool found = (upper.empty() || !lower_bound_(upper)) ? seek_last_() : prev_();
+            return found && key() >= lower;
+         }
          bool seek_end()  noexcept { reset(); return false; }            // after last key (invalid)
          bool seek_rend() noexcept { reset(); _end = -1; return true; }  // before first key (matches psitri)
          bool       is_end() const noexcept { return !_valid && _end >= 0; }

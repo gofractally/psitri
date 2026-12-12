@@ -1,5 +1,8 @@
 #include <catch2/catch_all.hpp>
 #include <algorithm>
+#include <array>
+#include <map>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -705,4 +708,140 @@ TEST_CASE("cursor: count_keys respects snapshot versions after insert and remove
    INFO("count_keys must keep pre-remove snapshots visible after a later tombstone");
    REQUIRE(manual_count_keys(before_remove) == 4);
    CHECK(before_remove.count_keys() == 4);
+}
+
+// first(lower, upper) and last(lower, upper), the searches of a range: the
+// first and the last key a std::map has in [lower, upper), nothing where it
+// has nothing there, and a step from a key found as from any other key. An
+// empty upper is no upper bound.
+TEST_CASE("cursor: first and last of a range equal the model", "[cursor][range]")
+{
+   cursor_test_db t("cursor_range_testdb");
+   std::mt19937   rng(20261212);
+   auto           some_key = [&]
+   {
+      static const char* prefixes[] = {"", "a", "a/", "ab", "b/", "b/x/", "zz", "\xFF"};
+      std::string        key        = prefixes[rng() % 8];
+      auto               n          = rng() % 400;
+      if (n < 360)
+         key += std::to_string(n);
+      if (rng() % 9 == 0)
+         key.push_back('\0');
+      if (rng() % 25 == 0)
+         key.resize(1024, rng() % 2 ? 'k' : '\xFF');  // the longest key
+      return key;
+   };
+   std::size_t found_none = 0, found_key = 0;
+   for (int round = 0; round < 30; ++round)
+   {
+      std::map<std::string, std::string, std::less<>> model;
+      auto                                            edit = start_temp_edit(t);
+      for (int i = std::array{0, 1, 3, 60, 900, 5000}[round % 6]; i > 0; --i)
+      {
+         auto key   = some_key();
+         model[key] = make_value(i);
+         edit.upsert(key, model[key]);
+      }
+      auto model_key = [&]
+      { return model.empty() ? some_key() : std::next(model.begin(), rng() % model.size())->first; };
+      for (int probe = 0; probe < 200; ++probe)
+      {
+         std::string lower, upper;
+         switch (rng() % 6)
+         {
+            case 0:
+               break;
+            case 1:
+            case 2:
+               lower = model_key();
+               break;
+            default:
+               lower = some_key();
+         }
+         switch (rng() % 6)
+         {
+            case 0:
+               break;
+            case 1:
+               upper = model_key();
+               break;
+            case 2:
+               upper = lower;
+               break;
+            default:
+               upper = some_key();
+         }
+         if (probe % 50 == 0)
+            upper = lower + '\0';  // the range of one key
+         if (!upper.empty() && lower > upper && rng() % 8 != 0)
+            std::swap(lower, upper);
+         CAPTURE(round, lower, upper);
+         auto from = model.lower_bound(lower);
+         auto to   = upper.empty() ? model.end() : model.lower_bound(upper);
+         bool any  = from != model.end() && (upper.empty() || from->first < upper);
+         (any ? found_key : found_none) += 2;
+
+         auto c = edit.snapshot_cursor();
+         if (probe % 3 == 1)
+            c.seek_last();  // a cursor that was somewhere else
+         REQUIRE(c.first(lower, upper) == any);
+         if (any)
+         {
+            REQUIRE(c.key() == from->first);
+            REQUIRE(c.value<std::string>() == std::optional<std::string>{from->second});
+            if (probe % 2)
+            {
+               REQUIRE(c.next() == (std::next(from) != model.end()));
+               if (std::next(from) != model.end())
+                  REQUIRE(c.key() == std::next(from)->first);
+            }
+            else
+            {
+               REQUIRE(c.prev() == (from != model.begin()));
+               if (from != model.begin())
+                  REQUIRE(c.key() == std::prev(from)->first);
+               else
+                  REQUIRE(c.is_rend());
+            }
+         }
+         if (probe % 3 == 2)
+            c.seek_begin();
+         REQUIRE(c.last(lower, upper) == any);
+         if (any)
+         {
+            auto last = std::prev(to);
+            REQUIRE(c.key() == last->first);
+            REQUIRE(c.value<std::string>() == std::optional<std::string>{last->second});
+            if (probe % 2)
+            {
+               REQUIRE(c.prev() == (last != model.begin()));
+               if (last != model.begin())
+                  REQUIRE(c.key() == std::prev(last)->first);
+            }
+            else
+            {
+               REQUIRE(c.next() == (to != model.end()));
+               if (to != model.end())
+                  REQUIRE(c.key() == to->first);
+            }
+         }
+         // nothing is left of a search that found nothing
+         REQUIRE(c.seek_begin() == !model.empty());
+         if (!model.empty())
+            REQUIRE(c.key() == model.begin()->first);
+      }
+      // the one-argument forms are what they were
+      auto c = edit.snapshot_cursor();
+      REQUIRE(c.first() == !model.empty());
+      if (!model.empty())
+         REQUIRE(c.key() == model.begin()->first);
+      REQUIRE(c.last() == !model.empty());
+      if (!model.empty())
+         REQUIRE(c.key() == model.rbegin()->first);
+      REQUIRE(c.last("b/") == !model.empty());  // the prefix is not a bound
+      if (!model.empty())
+         REQUIRE(c.key() == model.rbegin()->first);
+   }
+   REQUIRE(found_none > 500);
+   REQUIRE(found_key > 500);
 }

@@ -178,8 +178,9 @@ namespace psitri
       /// seek to the first key that is greater than or equal to the given key
       /// @return true if positioned on a key, false if it ran off the end
       bool lower_bound(key_view key) noexcept;
-      /// seek to the first key strictly greater than the given key
-      /// @return true if positioned on a key, false if it ran off the end
+      /// seek to the last key that is less than or equal to the given key (the
+      /// dual of lower_bound; not std::map's upper_bound)
+      /// @return true if positioned on a key, false if no key is at or before it
       bool upper_bound(key_view key) noexcept;
 
       /// Deprecated exact-positioning alias. Use find() for exact lookup
@@ -197,6 +198,19 @@ namespace psitri
       /// position at the last key (prefix bound not yet supported)
       /// @return true if positioned on a key, false if empty
       bool last(key_view prefix = {}) noexcept;
+
+      /// The searches of a range: position at the first / at the last key k with
+      /// lower <= k < upper. `lower` and `upper` are the two ends of the range
+      /// searched, not the names of std::map's searches. An empty `upper` is no
+      /// upper bound and an empty `lower` is the start (count_keys has the same
+      /// convention; the engines' remove_range gives an empty bound no special
+      /// meaning). Where `upper` is not empty and lower >= upper the range holds
+      /// nothing and nothing is searched.
+      /// @return true if positioned on such a key, to be read and stepped from as
+      /// after any search. After false the position is not defined (it may be a
+      /// key outside the range): search again.
+      bool first(key_view lower, key_view upper) noexcept;
+      bool last(key_view lower, key_view upper) noexcept;
 
       /// advance to the next key in order
       /// @return true if it landed on a key, false if it ran off the end
@@ -738,6 +752,41 @@ namespace psitri
    {
       (void)prefix;  // prefix-bounded last not yet supported (parity with heart)
       return seek_last();
+   }
+   // One descent to the lower end and one comparison with the upper.
+   inline bool cursor::first(key_view lower, key_view upper) noexcept
+   {
+      auto op_scope = record_operation(sal::mapped_memory::session_operation::cursor_seek);
+      if (_node.address() == sal::null_ptr_address or (not upper.empty() and lower >= upper))
+         return seek_end();
+      auto read_lock = _node.session()->lock();
+      if (lower.empty())
+      {
+         seek_rend();
+         if (not next_impl())
+            return false;
+      }
+      else if (not lower_bound_impl(lower))
+         return false;
+      return upper.empty() or key() < upper;
+   }
+   // One descent to the upper end, one step back from it (the last key below
+   // `upper` is the one before the first at or after it) and one comparison
+   // with the lower. All under one read lock: the session lock is not reentrant.
+   inline bool cursor::last(key_view lower, key_view upper) noexcept
+   {
+      auto op_scope = record_operation(sal::mapped_memory::session_operation::cursor_seek);
+      if (_node.address() == sal::null_ptr_address or (not upper.empty() and lower >= upper))
+      {
+         seek_rend();
+         return false;
+      }
+      auto read_lock = _node.session()->lock();
+      if (upper.empty() or not lower_bound_impl(upper))
+         seek_end();  // no key at or after `upper`: the last key of all is below it
+      if (not prev_impl())
+         return false;
+      return key() >= lower;
    }
    inline bool cursor::seek(key_view key) noexcept
    {

@@ -254,6 +254,12 @@ namespace psitri
    /// A cursor over a frozen delta merged with a base cursor. It has the
    /// positioning rules of an engine cursor: `lower_bound` finds the first key
    /// at or after its argument and `upper_bound` the last key at or before it.
+   ///
+   /// Those two, and the steps, go over every removal of the delta that lies in
+   /// their way, however far the next key that is left may be. `first(lower,
+   /// upper)` and `last(lower, upper)` are the searches of a range
+   /// (adb::ranged_cursor says what they are): they look at nothing outside it,
+   /// and ask the base for the same range.
    template <adb::mergeable_cursor Base>
    class merged_cursor
    {
@@ -271,13 +277,41 @@ namespace psitri
       }
       bool upper_bound(std::string_view key) { return backward_from(key, true); }
 
+      /// The first key k with lower <= k < upper. An empty `upper` is no upper
+      /// bound and an empty `lower` is the start; a range that holds nothing
+      /// (`upper` not empty and lower >= upper) is not searched. From a key
+      /// found the cursor reads and steps as after any search, out of the range
+      /// too; after a search that found nothing its place is not defined.
+      bool first(std::string_view lower, std::string_view upper)
+      {
+         if (!upper.empty() && lower >= upper)
+            return nothing(position::after_last);
+         _d      = _delta.at_or_after(lower);
+         _d_live = _d != _delta.end();
+         _b_live = adb::first_in(_base, lower, upper);
+         return settle_forward(upper);
+      }
+      /// The last key k with lower <= k < upper; otherwise as `first`.
+      bool last(std::string_view lower, std::string_view upper)
+      {
+         if (upper.empty())
+            _d = _delta.end();
+         else if (lower >= upper)
+            return nothing(position::before_first);
+         else
+            _d = _delta.at_or_after(upper);
+         _d_live = step_delta_back();
+         _b_live = adb::last_in(_base, lower, upper);
+         return settle_backward(lower);
+      }
+
       bool next()
       {
          if (_where == position::after_last)
             return false;
          if (_where == position::before_first)
             return seek_begin();
-         if (!_forward || _moved)
+         if (!_forward || _moved || _bounded)
             return forward_from(std::string(_key), false);
          if (_on_delta)
             _d_live = (++_d != _delta.end());
@@ -291,7 +325,7 @@ namespace psitri
             return false;
          if (_where == position::after_last)
             return seek_last();
-         if (_forward || _moved)
+         if (_forward || _moved || _bounded)
             return backward_from(std::string(_key), false);
          if (_on_delta)
             _d_live = step_delta_back();
@@ -396,6 +430,14 @@ namespace psitri
          return true;
       }
 
+      // On no key, at one end.
+      bool nothing(position where)
+      {
+         _where = where;
+         _key.clear();
+         return false;
+      }
+
       // Position on the first key >= `key` (or > `key` when not inclusive).
       bool forward_from(std::string_view key, bool inclusive)
       {
@@ -429,19 +471,30 @@ namespace psitri
 
       // Both sources are at their first candidate. Pick the smaller key; the
       // delta wins a tie, and a removal in the delta hides the key.
-      bool settle_forward()
+      //
+      // Nothing at or after `upper` is looked at (an empty `upper` is no bound):
+      // when the smaller key is there, so is everything that follows on both
+      // sides, and the search ends as it does when both have run out. The test
+      // comes before a removal is stepped over, so the steps over removals end
+      // at the bound too.
+      //
+      // With a bound the base may have been told to stop short of keys it has,
+      // so a step from the key found is a new search from it (`_bounded`).
+      // `upper` is not read once `_key` is written: it may be a view of it.
+      bool settle_forward(std::string_view upper = {})
       {
          _forward = true;
          _moved   = false;
+         _bounded = !upper.empty();
          for (;;)
          {
             if (!_d_live && !_b_live)
-            {
-               _where = position::after_last;
-               _key.clear();
-               return false;
-            }
-            if (_d_live && (!_b_live || _d.key() <= _base.key()))
+               return nothing(position::after_last);
+            const bool delta_first = _d_live && (!_b_live || _d.key() <= _base.key());
+            if (_bounded &&
+                (delta_first ? std::string_view(_d.key()) : std::string_view(_base.key())) >= upper)
+               return nothing(position::after_last);
+            if (delta_first)
             {
                if (_b_live && _d.key() == _base.key())
                   _b_live = _base.next();
@@ -462,19 +515,21 @@ namespace psitri
             return true;
          }
       }
-      bool settle_backward()
+      // The same from the top: nothing before `lower` is looked at.
+      bool settle_backward(std::string_view lower = {})
       {
          _forward = false;
          _moved   = false;
+         _bounded = !lower.empty();
          for (;;)
          {
             if (!_d_live && !_b_live)
-            {
-               _where = position::before_first;
-               _key.clear();
-               return false;
-            }
-            if (_d_live && (!_b_live || _d.key() >= _base.key()))
+               return nothing(position::before_first);
+            const bool delta_last = _d_live && (!_b_live || _d.key() >= _base.key());
+            if (_bounded &&
+                (delta_last ? std::string_view(_d.key()) : std::string_view(_base.key())) < lower)
+               return nothing(position::before_first);
+            if (delta_last)
             {
                if (_b_live && _d.key() == _base.key())
                   _b_live = _base.prev();
@@ -504,6 +559,7 @@ namespace psitri
       bool                  _on_delta = false;
       bool                  _forward  = true;
       bool                  _moved    = false;  // the base cursor is no longer at its place
+      bool                  _bounded  = false;  // the last search had a bound where it went to
       position              _where    = position::before_first;
       std::string           _key;
    };

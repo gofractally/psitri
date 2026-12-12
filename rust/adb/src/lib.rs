@@ -95,47 +95,46 @@ pub trait KvCursor {
 ///   where it was ("do not infer cursor movement from point reads"), which is
 ///   why it takes `&mut self`; position explicitly before scanning.
 ///
-/// The searches with a bound (`lower_bound_within`, `floor_within`,
-/// `below_within`, `seek_last_within`) are the same on every cursor: a
-/// tree's, a merge's, a merge over a merge. Each finds what the search
-/// without a bound finds when that is on the near side of the bound, and
-/// nothing otherwise; an empty bound is no bound (an empty `end` by rule,
-/// an empty `begin` because no key is before it). After one that found a
-/// key the cursor is on that key, as after the search without a bound: it
-/// can be read, and stepped from in either direction, past the bound too.
-/// **After one that found nothing the cursor's place is not defined**
-/// (a tree's cursor may be on the key beyond the bound that it compared, a
-/// merge's is on none): search again before anything else is asked of it.
+/// `first(lower, upper)` and `last(lower, upper)` are the searches of a
+/// range, the same on every cursor: a tree's, a merge's, a merge over a
+/// merge. `lower` and `upper` are the two ends of the range searched, in
+/// the mathematical sense and not `std::map`'s: the keys `k` with
+/// `lower <= k < upper`. An empty `upper` is no upper bound; an empty
+/// `lower` is the start (no key is before it). Where `upper` is not empty
+/// and `lower >= upper` the range holds nothing and nothing is searched.
 ///
-/// The provided ones are the search without a bound and one comparison,
-/// which is all a tree needs. A cursor whose search has work to do on the
-/// way to the next key (a merge, stepping over the keys its changes
-/// removed) provides its own, and ends that work at the bound.
+/// After one that found a key the cursor is on that key, as after any
+/// search: it can be read, and stepped from in either direction, out of
+/// the range too. **After one that found nothing the cursor's place is not
+/// defined** (a tree's cursor may be on the key outside the range that it
+/// compared, a merge's is on none): search again before anything else is
+/// asked of it.
+///
+/// The provided ones are a search from one end and one comparison with the
+/// other, which is all a tree needs. A cursor whose search has work to do
+/// on the way to the next key (a merge, stepping over the keys its changes
+/// removed) provides its own: it looks at nothing outside the range.
 pub trait MergeableCursor: KvCursor {
-    /// Positions on the first key in `[key, end)`; an empty `end` is no bound.
-    fn lower_bound_within(&mut self, key: &[u8], end: &[u8]) -> Result<bool, Self::Error> {
-        Ok(self.lower_bound(key)? && (end.is_empty() || self.key() < end))
-    }
-    /// Positions on the last key in `[begin, key]`: `upper_bound(key)`, which
-    /// is a floor lookup, not before `begin`.
-    fn floor_within(&mut self, key: &[u8], begin: &[u8]) -> Result<bool, Self::Error> {
-        Ok(self.upper_bound(key)? && self.key() >= begin)
-    }
-    /// Positions on the last key in `[begin, key)`: the last one before `key`.
-    fn below_within(&mut self, key: &[u8], begin: &[u8]) -> Result<bool, Self::Error> {
-        if !self.upper_bound(key)? {
+    /// Positions on the first key `k` with `lower <= k < upper`.
+    fn first(&mut self, lower: &[u8], upper: &[u8]) -> Result<bool, Self::Error> {
+        if !upper.is_empty() && lower >= upper {
             return Ok(false);
         }
-        if self.key() == key && !self.prev()? {
+        Ok(self.lower_bound(lower)? && (upper.is_empty() || self.key() < upper))
+    }
+    /// Positions on the last key `k` with `lower <= k < upper`.
+    fn last(&mut self, lower: &[u8], upper: &[u8]) -> Result<bool, Self::Error> {
+        if upper.is_empty() {
+            return Ok(self.seek_last()? && self.key() >= lower);
+        }
+        if lower >= upper || !self.upper_bound(upper)? {
             return Ok(false);
         }
-        Ok(self.key() >= begin)
+        if self.key() == upper && !self.prev()? {
+            return Ok(false);
+        }
+        Ok(self.key() >= lower)
     }
-    /// Positions on the last key of all, if it is at or after `begin`.
-    fn seek_last_within(&mut self, begin: &[u8]) -> Result<bool, Self::Error> {
-        Ok(self.seek_last()? && self.key() >= begin)
-    }
-
     /// Positions on the last key.
     fn seek_last(&mut self) -> Result<bool, Self::Error>;
     /// Positions on the last key `<= key`.

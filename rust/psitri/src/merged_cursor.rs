@@ -56,43 +56,56 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
     }
 
     pub fn seek_begin(&mut self) -> Result<bool, Base::Error> {
-        self.forward_from(&[], true, &[])
+        self.forward_from(&[], true)
     }
     /// The first key at or after `key`.
     pub fn lower_bound(&mut self, key: &[u8]) -> Result<bool, Base::Error> {
-        self.forward_from(key, true, &[])
+        self.forward_from(key, true)
     }
     pub fn seek_last(&mut self) -> Result<bool, Base::Error> {
-        self.seek_last_within(&[])
+        self.d = self.delta.end();
+        self.d_live = self.d.retreat();
+        self.b_live = self.base.seek_last()?;
+        self.settle_backward(&[])
     }
     /// The last key at or before `key`.
     pub fn upper_bound(&mut self, key: &[u8]) -> Result<bool, Base::Error> {
-        self.backward_from(key, true, &[])
+        self.backward_from(key, true)
     }
 
-    // The searches with a bound ([`MergeableCursor`] says what they are).
-    // A search without one steps over every removal of the delta that lies
-    // in its way, however far the next key that is left may be; these end
-    // at the bound, and tell the base to.
+    // The searches of a range ([`MergeableCursor`] says what they are). A
+    // search without bounds steps over every removal of the delta that lies
+    // in its way, however far the next key that is left may be; these look
+    // at nothing outside the range, and tell the base the same.
 
-    /// The first key in `[key, end)`. An empty `end` is no bound.
-    pub fn lower_bound_within(&mut self, key: &[u8], end: &[u8]) -> Result<bool, Base::Error> {
-        self.forward_from(key, true, end)
+    /// The first key `k` with `lower <= k < upper`. An empty `upper` is no
+    /// upper bound.
+    pub fn first(&mut self, lower: &[u8], upper: &[u8]) -> Result<bool, Base::Error> {
+        if !upper.is_empty() && lower >= upper {
+            return Ok(self.nothing(Position::AfterLast));
+        }
+        self.d = self.delta.at_or_after(lower);
+        self.d_live = !self.d.is_end();
+        self.b_live = self.base.first(lower, upper)?;
+        self.settle_forward(upper)
     }
-    /// The last key in `[begin, key]` (`upper_bound`, not before `begin`).
-    pub fn floor_within(&mut self, key: &[u8], begin: &[u8]) -> Result<bool, Base::Error> {
-        self.backward_from(key, true, begin)
-    }
-    /// The last key in `[begin, key)`: the last one before `key`.
-    pub fn below_within(&mut self, key: &[u8], begin: &[u8]) -> Result<bool, Base::Error> {
-        self.backward_from(key, false, begin)
-    }
-    /// The last key of all, if it is at or after `begin`.
-    pub fn seek_last_within(&mut self, begin: &[u8]) -> Result<bool, Base::Error> {
-        self.d = self.delta.end();
+    /// The last key `k` with `lower <= k < upper`.
+    pub fn last(&mut self, lower: &[u8], upper: &[u8]) -> Result<bool, Base::Error> {
+        if upper.is_empty() {
+            self.d = self.delta.end();
+        } else if lower >= upper {
+            return Ok(self.nothing(Position::BeforeFirst));
+        } else {
+            self.d = self.delta.at_or_after(upper);
+        }
         self.d_live = self.d.retreat();
-        self.b_live = self.base.seek_last_within(begin)?;
-        self.settle_backward(begin)
+        self.b_live = self.base.last(lower, upper)?;
+        self.settle_backward(lower)
+    }
+    fn nothing(&mut self, at: Position) -> bool {
+        self.at = at;
+        self.key.clear();
+        false
     }
 
     // The C++ name; fallible and lending, so it cannot be `Iterator::next`.
@@ -106,7 +119,7 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
         }
         if !self.forward || self.moved || self.bounded {
             let key = std::mem::take(&mut self.key);
-            return self.forward_from(&key, false, &[]);
+            return self.forward_from(&key, false);
         }
         if self.on_delta {
             self.d_live = self.d.advance();
@@ -124,7 +137,7 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
         }
         if self.forward || self.moved || self.bounded {
             let key = std::mem::take(&mut self.key);
-            return self.backward_from(&key, false, &[]);
+            return self.backward_from(&key, false);
         }
         if self.on_delta {
             self.d_live = self.d.retreat();
@@ -199,22 +212,19 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
         if self.moved {
             let key = std::mem::take(&mut self.key);
             if self.forward {
-                self.forward_from(&key, true, &[])?;
+                self.forward_from(&key, true)?;
             } else {
-                self.backward_from(&key, true, &[])?;
+                self.backward_from(&key, true)?;
             }
         }
         Ok(self.at == Position::OnKey)
     }
 
     // Position on the first key >= `key` (or > `key` when not inclusive).
-    // Not past `end` (empty: no bound).
-    fn forward_from(&mut self, key: &[u8], inclusive: bool, end: &[u8]) -> Result<bool, Base::Error> {
+    fn forward_from(&mut self, key: &[u8], inclusive: bool) -> Result<bool, Base::Error> {
         if inclusive {
             self.d = self.delta.at_or_after(key);
-            self.b_live = if !end.is_empty() {
-                self.base.lower_bound_within(key, end)?
-            } else if key.is_empty() {
+            self.b_live = if key.is_empty() {
                 self.base.seek_begin()?
             } else {
                 self.base.lower_bound(key)?
@@ -227,37 +237,35 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
             }
         }
         self.d_live = !self.d.is_end();
-        self.settle_forward(end)
+        self.settle_forward(&[])
     }
     // Position on the last key <= `key` (or < `key` when not inclusive).
-    // Not before `begin`.
-    fn backward_from(&mut self, key: &[u8], inclusive: bool, begin: &[u8]) -> Result<bool, Base::Error> {
+    fn backward_from(&mut self, key: &[u8], inclusive: bool) -> Result<bool, Base::Error> {
         self.d = if inclusive {
             self.delta.after(key)
         } else {
             self.delta.at_or_after(key)
         };
         self.d_live = self.d.retreat();
-        self.b_live = if inclusive {
-            self.base.floor_within(key, begin)?
-        } else {
-            self.base.below_within(key, begin)?
-        };
-        self.settle_backward(begin)
+        self.b_live = self.base.upper_bound(key)?;
+        if !inclusive && self.b_live && self.base.key() == key {
+            self.b_live = self.base.prev()?;
+        }
+        self.settle_backward(&[])
     }
 
     // Both sources are at their first candidate. Pick the smaller key; the
     // delta wins a tie, and a removal in the delta hides the key.
     //
-    // Nothing at or after `end` is looked at (an empty `end` is no bound):
+    // Nothing at or after `upper` is looked at (an empty `upper` is no bound):
     // when the smaller key is there, so is everything that follows on both
     // sides, and the search ends as it does when both have run out. The
     // test comes before a removal is stepped over, so the steps over
     // removals end at the bound too.
-    fn settle_forward(&mut self, end: &[u8]) -> Result<bool, Base::Error> {
+    fn settle_forward(&mut self, upper: &[u8]) -> Result<bool, Base::Error> {
         self.forward = true;
         self.moved = false;
-        self.bounded = !end.is_empty();
+        self.bounded = !upper.is_empty();
         loop {
             if !self.d_live && !self.b_live {
                 self.at = Position::AfterLast;
@@ -265,9 +273,9 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
                 return Ok(false);
             }
             let delta_first = self.d_live && (!self.b_live || self.d.key() <= self.base.key());
-            if !end.is_empty() {
+            if !upper.is_empty() {
                 let first = if delta_first { self.d.key() } else { self.base.key() };
-                if first >= end {
+                if first >= upper {
                     self.at = Position::AfterLast;
                     self.key.clear();
                     return Ok(false);
@@ -293,11 +301,11 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
             return Ok(true);
         }
     }
-    // The same from the top: nothing before `begin` is looked at.
-    fn settle_backward(&mut self, begin: &[u8]) -> Result<bool, Base::Error> {
+    // The same from the top: nothing before `lower` is looked at.
+    fn settle_backward(&mut self, lower: &[u8]) -> Result<bool, Base::Error> {
         self.forward = false;
         self.moved = false;
-        self.bounded = !begin.is_empty();
+        self.bounded = !lower.is_empty();
         loop {
             if !self.d_live && !self.b_live {
                 self.at = Position::BeforeFirst;
@@ -306,7 +314,7 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
             }
             let delta_last = self.d_live && (!self.b_live || self.d.key() >= self.base.key());
             let last = if delta_last { self.d.key() } else { self.base.key() };
-            if last < begin {
+            if last < lower {
                 self.at = Position::BeforeFirst;
                 self.key.clear();
                 return Ok(false);
@@ -363,17 +371,11 @@ impl<Base: MergeableCursor> MergeableCursor for MergedCursor<Base> {
     fn upper_bound(&mut self, key: &[u8]) -> Result<bool, Base::Error> {
         MergedCursor::upper_bound(self, key)
     }
-    fn lower_bound_within(&mut self, key: &[u8], end: &[u8]) -> Result<bool, Base::Error> {
-        MergedCursor::lower_bound_within(self, key, end)
+    fn first(&mut self, lower: &[u8], upper: &[u8]) -> Result<bool, Base::Error> {
+        MergedCursor::first(self, lower, upper)
     }
-    fn floor_within(&mut self, key: &[u8], begin: &[u8]) -> Result<bool, Base::Error> {
-        MergedCursor::floor_within(self, key, begin)
-    }
-    fn below_within(&mut self, key: &[u8], begin: &[u8]) -> Result<bool, Base::Error> {
-        MergedCursor::below_within(self, key, begin)
-    }
-    fn seek_last_within(&mut self, begin: &[u8]) -> Result<bool, Base::Error> {
-        MergedCursor::seek_last_within(self, begin)
+    fn last(&mut self, lower: &[u8], upper: &[u8]) -> Result<bool, Base::Error> {
+        MergedCursor::last(self, lower, upper)
     }
     fn prev(&mut self) -> Result<bool, Base::Error> {
         MergedCursor::prev(self)

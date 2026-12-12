@@ -392,12 +392,12 @@ impl BigEngineConfig {
     }
 }
 
-// ── searches with a bound ──────────────────────────────────────────────────────
+// ── searches of a range ────────────────────────────────────────────────────────
 
-/// The searches with a bound, on any cursor: each finds what the model has
-/// in the range, and nothing when the model has nothing there, whatever
-/// lies beyond it. From a key that was found the cursor steps on as from
-/// any other, past the bound too.
+/// `first(lower, upper)` and `last(lower, upper)`, on any cursor: the first
+/// and the last key the model has in `[lower, upper)`, and nothing when the
+/// model has nothing there, whatever lies outside it. From a key that was
+/// found the cursor steps on as from any other, out of the range too.
 fn check_within<C>(make: &dyn Fn() -> C, expected: &Model, rng: &mut Rng, probes: usize) -> [usize; 2]
 where
     C: MergeableCursor,
@@ -410,24 +410,35 @@ where
     let before = |key: &[u8]| {
         expected.range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key))).next_back().map(|(k, _)| k.clone())
     };
+    let model_key = |rng: &mut Rng| match expected.len() {
+        0 => probe_key(rng),
+        n => expected.keys().nth(rng.below(n as u64) as usize).unwrap().clone(),
+    };
     for probe in 0..probes {
-        let key = probe_key(rng);
-        // a bound: none, the key itself, an ordinary key, a key of the model
-        let bound = match rng.below(5) {
+        // the two ends: ordinary keys, keys of the model, none; in order
+        // mostly, sometimes equal or the wrong way round
+        let mut lower = match rng.below(6) {
             0 => Vec::new(),
-            1 => key.clone(),
-            2 if !expected.is_empty() => {
-                expected.keys().nth(rng.below(expected.len() as u64) as usize).unwrap().clone()
-            }
+            1 | 2 => model_key(rng),
             _ => probe_key(rng),
         };
+        let mut upper = match rng.below(6) {
+            0 => Vec::new(),
+            1 => model_key(rng),
+            2 => lower.clone(),
+            _ => probe_key(rng),
+        };
+        if !upper.is_empty() && lower > upper && rng.below(8) != 0 {
+            std::mem::swap(&mut lower, &mut upper);
+        }
+        let inside = |k: &Vec<u8>| k >= &lower && (upper.is_empty() || k < &upper);
         // what the cursor is on after a search that said `has`, checked
         // against `want`; then a step, forwards or backwards
         let mut found = |cursor: &mut C, has: bool, want: Option<Vec<u8>>, what: &str| {
-            assert_eq!(has, want.is_some(), "{what}({key:?}, {bound:?})");
+            assert_eq!(has, want.is_some(), "{what}({lower:?}, {upper:?})");
             outcomes[has as usize] += 1;
             let Some(want) = want else { return };
-            assert_eq!(cursor.key(), &want[..], "{what}({key:?}, {bound:?})");
+            assert_eq!(cursor.key(), &want[..], "{what}({lower:?}, {upper:?})");
             assert_eq!(cursor.value().unwrap().as_ref(), expected.get(&want));
             if probe % 2 == 0 {
                 let next = after(&want);
@@ -444,48 +455,30 @@ where
             }
         };
 
-        // the first key in [key, end)
-        let want = expected
-            .range::<[u8], _>((Bound::Included(&key[..]), Bound::Unbounded))
-            .next()
-            .map(|(k, _)| k.clone())
-            .filter(|k| bound.is_empty() || k < &bound);
+        let want = expected.keys().find(|k| inside(k)).cloned();
         let mut cursor = make();
-        let has = cursor.lower_bound_within(&key, &bound).unwrap();
-        found(&mut cursor, has, want.clone(), "lower_bound_within");
+        let has = cursor.first(&lower, &upper).unwrap();
+        found(&mut cursor, has, want.clone(), "first");
         // the same on a cursor that was somewhere else
         let mut cursor = make();
         cursor.seek_last().unwrap();
-        let has = cursor.lower_bound_within(&key, &bound).unwrap();
-        found(&mut cursor, has, want, "lower_bound_within, again");
+        let has = cursor.first(&lower, &upper).unwrap();
+        found(&mut cursor, has, want, "first, again");
 
-        // the last key in [begin, key]
-        let want = expected
-            .range::<[u8], _>((Bound::Unbounded, Bound::Included(&key[..])))
-            .next_back()
-            .map(|(k, _)| k.clone())
-            .filter(|k| k >= &bound);
+        let want = expected.keys().rev().find(|k| inside(k)).cloned();
         let mut cursor = make();
-        let has = cursor.floor_within(&key, &bound).unwrap();
-        found(&mut cursor, has, want, "floor_within");
+        let has = cursor.last(&lower, &upper).unwrap();
+        found(&mut cursor, has, want.clone(), "last");
+        let mut cursor = make();
+        cursor.seek_begin().unwrap();
+        let has = cursor.last(&lower, &upper).unwrap();
+        found(&mut cursor, has, want, "last, again");
 
-        // the last key in [begin, key)
-        let want = before(&key).filter(|k| k >= &bound);
+        // searches that may have found nothing, then one that finds:
+        // nothing is left of them
         let mut cursor = make();
-        let has = cursor.below_within(&key, &bound).unwrap();
-        found(&mut cursor, has, want, "below_within");
-
-        // the last key of all, when it is at or after begin
-        let want = expected.keys().next_back().cloned().filter(|k| k >= &bound);
-        let mut cursor = make();
-        let has = cursor.seek_last_within(&bound).unwrap();
-        found(&mut cursor, has, want, "seek_last_within");
-
-        // a search that found nothing, then one that finds: nothing is left
-        // of the first
-        let mut cursor = make();
-        cursor.lower_bound_within(&key, &bound).unwrap();
-        cursor.below_within(&key, &bound).unwrap();
+        cursor.first(&lower, &upper).unwrap();
+        cursor.last(&lower, &upper).unwrap();
         let first = expected.keys().next().cloned();
         assert_eq!(cursor.seek_begin().unwrap(), first.is_some());
         if let Some(first) = first {
@@ -498,7 +491,7 @@ where
 /// One test for every kind of cursor: a list's (the searches as the trait
 /// provides them), a merge over it, and a merge over a merge.
 #[test]
-fn the_searches_with_a_bound_equal_the_model_on_a_list_and_on_a_merge() {
+fn the_searches_of_a_range_equal_the_model_on_a_list_and_on_a_merge() {
     let mut rng = Rng::new(20261212);
     let mut outcomes = [0usize; 2];
     let mut add = |more: [usize; 2]| {
@@ -537,7 +530,7 @@ fn the_searches_with_a_bound_equal_the_model_on_a_list_and_on_a_merge() {
 
 /// The same for a tree's cursor, and for merges over it.
 #[test]
-fn the_searches_with_a_bound_equal_the_model_on_a_tree_and_on_a_merge_over_it() {
+fn the_searches_of_a_range_equal_the_model_on_a_tree_and_on_a_merge_over_it() {
     let temp = Scratch::new("merged-tree-within");
     let db = big::Database::open(temp.path(), OpenMode::CreateOnly, &BigEngineConfig::none()).unwrap();
     let ws = db.start_write_session().unwrap();
@@ -629,11 +622,11 @@ impl MergeableCursor for Stepped {
 }
 
 /// Three tables of rows in the base; the delta removes every row of the
-/// first and of the last. A search of the middle table that is told where
-/// the table ends does not step over the removed rows of its neighbours;
-/// the same search without a bound steps over every one.
+/// first and of the last. A search of the middle table's range does not
+/// step over the removed rows of its neighbours; the same search without
+/// bounds steps over every one.
 #[test]
-fn a_search_with_a_bound_does_not_step_over_the_removals_beyond_it() {
+fn a_search_of_a_range_does_not_step_over_the_removals_outside_it() {
     const ROWS: usize = 3000;
     let mut base = Model::new();
     let mut store = DeltaStore::new();
@@ -660,7 +653,7 @@ fn a_search_with_a_bound_does_not_step_over_the_removals_beyond_it() {
     assert!(!cursor.lower_bound(b"b").unwrap());
     assert!(steps.get() >= ROWS, "without a bound: {} steps", steps.get());
     let mut cursor = make();
-    assert!(!cursor.lower_bound_within(b"b", b"c").unwrap());
+    assert!(!cursor.first(b"b", b"c").unwrap());
     assert!(cursor.is_end());
     assert_eq!(steps.get(), 0);
 
@@ -668,23 +661,23 @@ fn a_search_with_a_bound_does_not_step_over_the_removals_beyond_it() {
     let mut cursor = make();
     assert!(!cursor.upper_bound(b"c").unwrap());
     assert!(steps.get() >= ROWS, "without a bound: {} steps", steps.get());
-    for search in 0..2 {
-        let mut cursor = make();
-        let has = match search {
-            0 => cursor.below_within(b"c", b"b").unwrap(),
-            _ => cursor.floor_within(b"b\xff\xff\xff\xff\xff", b"b").unwrap(),
-        };
-        assert!(!has && cursor.is_rend());
-        assert!(steps.get() <= 1, "search {search}: {} steps", steps.get());
-    }
-
-    // the last table is the last of all: from the very end, with a bound
     let mut cursor = make();
-    assert!(!cursor.seek_last_within(b"d").unwrap());
+    assert!(!cursor.last(b"b", b"c").unwrap());
+    assert!(cursor.is_rend());
+    assert!(steps.get() <= 1, "{} steps", steps.get());
+
+    // the last table is the last of all: from the very end
+    let mut cursor = make();
+    assert!(!cursor.last(b"d", b"").unwrap());
     assert_eq!(steps.get(), 0);
     let mut cursor = make();
-    assert!(!cursor.seek_last_within(b"c").unwrap());
-    assert!(steps.get() >= ROWS - 1, "the removals inside the bound are stepped over");
+    assert!(!cursor.last(b"c", b"").unwrap());
+    assert!(steps.get() >= ROWS - 1, "the removals inside the range are stepped over");
+
+    // a range that holds nothing is not searched
+    let mut cursor = make();
+    assert!(!cursor.first(b"c", b"b").unwrap() && !cursor.last(b"c", b"c").unwrap());
+    assert_eq!(steps.get(), 0);
 
     // a row put in the middle table is found by all of them
     let mut store = DeltaStore::new();
@@ -698,10 +691,10 @@ fn a_search_with_a_bound_does_not_step_over_the_removals_beyond_it() {
         MergedCursor::new(view.clone(), Stepped { c: ListCursor::new(&base), steps: steps.clone() })
     };
     let mut cursor = make();
-    assert!(cursor.lower_bound_within(b"b", b"c").unwrap());
+    assert!(cursor.first(b"b", b"c").unwrap());
     assert_eq!(cursor.key(), b"b-row");
     let mut cursor = make();
-    assert!(cursor.below_within(b"c", b"b").unwrap());
+    assert!(cursor.last(b"b", b"c").unwrap());
     assert_eq!(cursor.key(), b"b-row");
     assert_eq!(steps.get(), 0);
 }

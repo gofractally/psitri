@@ -33,6 +33,8 @@ pub struct MergedCursor<Base: MergeableCursor> {
     /// The last search had a bound: the base may have been told to stop
     /// short, so a step is a new search from the key.
     bounded: bool,
+    /// The removals the last search or step went over.
+    skipped: u32,
     at: Position,
     key: Vec<u8>,
 }
@@ -50,6 +52,7 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
             forward: true,
             moved: false,
             bounded: false,
+            skipped: 0,
             at: Position::BeforeFirst,
             key: Vec::new(),
         }
@@ -103,6 +106,7 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
         self.settle_backward(lower)
     }
     fn nothing(&mut self, at: Position) -> bool {
+        self.skipped = 0;
         self.at = at;
         self.key.clear();
         false
@@ -145,6 +149,15 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
             self.b_live = self.base.prev()?;
         }
         self.settle_backward(&[])
+    }
+
+    /// How many removals of the delta the last search or step went over
+    /// before it came to a key that is left, or to its end: what the search
+    /// cost beyond a search of the base. A removal counts whether or not
+    /// the base has the key (a key put and removed in the delta is one the
+    /// base never had, and is stepped over all the same).
+    pub fn skipped(&self) -> u32 {
+        self.skipped
     }
 
     pub fn is_end(&self) -> bool {
@@ -266,6 +279,7 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
         self.forward = true;
         self.moved = false;
         self.bounded = !upper.is_empty();
+        self.skipped = 0;
         loop {
             if !self.d_live && !self.b_live {
                 self.at = Position::AfterLast;
@@ -286,6 +300,7 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
                     self.b_live = self.base.next()?;
                 }
                 if self.d.value().removed {
+                    self.skipped = self.skipped.saturating_add(1);
                     self.d_live = self.d.advance();
                     continue;
                 }
@@ -306,6 +321,7 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
         self.forward = false;
         self.moved = false;
         self.bounded = !lower.is_empty();
+        self.skipped = 0;
         loop {
             if !self.d_live && !self.b_live {
                 self.at = Position::BeforeFirst;
@@ -324,6 +340,7 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
                     self.b_live = self.base.prev()?;
                 }
                 if self.d.value().removed {
+                    self.skipped = self.skipped.saturating_add(1);
                     self.d_live = self.d.retreat();
                     continue;
                 }

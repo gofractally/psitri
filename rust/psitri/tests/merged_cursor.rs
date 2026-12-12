@@ -674,6 +674,34 @@ fn a_search_of_a_range_does_not_step_over_the_removals_outside_it() {
     assert!(!cursor.last(b"c", b"").unwrap());
     assert!(steps.get() >= ROWS - 1, "the removals inside the range are stepped over");
 
+    // what a search went over: every removal on its way, none outside its
+    // range, whether or not the base has the key
+    let mut cursor = make();
+    assert!(!cursor.lower_bound(b"b").unwrap());
+    assert_eq!(cursor.skipped() as usize, ROWS);
+    assert!(!cursor.first(b"b", b"c").unwrap());
+    assert_eq!(cursor.skipped(), 0);
+    assert!(!cursor.last(b"a", b"b").unwrap());
+    assert_eq!(cursor.skipped() as usize, ROWS);
+    {
+        let mut store = DeltaStore::new();
+        for row in 0..100u32 {
+            let mut key = b"never in the base ".to_vec();
+            key.extend_from_slice(&row.to_be_bytes());
+            store.put(&key, b"x").unwrap();
+            store.erase(&key);
+        }
+        store.put(b"z", b"left").unwrap();
+        let mut cursor = MergedCursor::new(store.freeze(), ListCursor::new(&Model::new()));
+        assert!(cursor.first(b"n", b"").unwrap());
+        assert_eq!((cursor.key(), cursor.skipped()), (&b"z"[..], 100));
+        assert!(!cursor.first(b"n", b"o").unwrap());
+        assert_eq!(cursor.skipped(), 100);
+        assert!(cursor.next().unwrap() || cursor.is_end());
+        assert!(cursor.last(b"", b"").unwrap());
+        assert_eq!(cursor.skipped(), 0);
+    }
+
     // a range that holds nothing is not searched
     let mut cursor = make();
     assert!(!cursor.first(b"c", b"b").unwrap() && !cursor.last(b"c", b"c").unwrap());

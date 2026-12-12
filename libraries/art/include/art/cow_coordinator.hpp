@@ -274,6 +274,17 @@ namespace art
      private:
       void notify_readers()
       {
+         // A reader that waits looks at the state and then sleeps, and holds
+         // _notify_mutex from the one to the other. The state is changed
+         // outside the mutex, so the wake-up is kept out of that stretch here:
+         // the mutex is free before the reader's look (which then sees the
+         // commit and does not sleep) or once it sleeps (and is woken).
+         // Without this a commit could fall between the look and the sleep,
+         // and its wake-up with it: the reader slept until the next commit,
+         // and for good after the last one.
+         {
+            std::lock_guard lk(_notify_mutex);
+         }
          _notify_cv.notify_all();
       }
 

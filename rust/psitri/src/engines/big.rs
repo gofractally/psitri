@@ -1349,6 +1349,7 @@ impl Tree {
         Ok(Cursor::new(self.attached()?.clone()))
     }
     /// C++ `get(key, callback, offset, length)`.
+    #[inline]
     pub fn get_range_with(
         &self,
         key: &[u8],
@@ -1368,6 +1369,7 @@ impl Tree {
         )
     }
     /// C++ `get(key, callback)`.
+    #[inline]
     pub fn get_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool> {
         self.get_range_with(key, callback, 0, READ_ALL)
     }
@@ -1386,6 +1388,7 @@ impl Tree {
     /// What `get_with` does, and a key that holds a nested tree is
     /// [`PointRead::Subtree`] (the callback is not called) instead of not
     /// found. No cursor, and counted as `get_with` is.
+    #[inline]
     pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
         let tree = self.attached()?;
         read_point(&tree.session, Op::CursorGet, tree.address(), key, callback)
@@ -1494,6 +1497,7 @@ pub enum AnyValue {
     Subtree(Tree),
 }
 
+#[inline]
 fn read_range(
     session: &SessionCore,
     op: Op,
@@ -1537,6 +1541,7 @@ fn point_of(tree: sa::Tree<'_>, key: &[u8], callback: impl FnOnce(&[u8])) -> Res
         }
     })
 }
+#[inline]
 fn read_point(
     session: &SessionCore,
     op: Op,
@@ -1972,6 +1977,7 @@ impl Cursor {
 
     /// C++ `get(key, callback, offset, length)`: a point read on the cursor's
     /// tree. It does not move the cursor.
+    #[inline]
     pub fn get_range_with(
         &self,
         key: &[u8],
@@ -1990,6 +1996,7 @@ impl Cursor {
         )
     }
     /// C++ `get(key, callback)`.
+    #[inline]
     pub fn get_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool> {
         self.get_range_with(key, callback, 0, READ_ALL)
     }
@@ -2006,6 +2013,7 @@ impl Cursor {
     /// C++ `get_point(key, callback)`: the point read with three outcomes on
     /// the cursor's tree (see [`Tree::get_point_with`]). It does not move the
     /// cursor.
+    #[inline]
     pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
         read_point(
             &self.tree.session,
@@ -2799,6 +2807,7 @@ impl Transaction {
     }
 
     /// C++ `get(key, callback, offset, length)`.
+    #[inline]
     pub fn get_range_with(
         &self,
         key: &[u8],
@@ -2816,6 +2825,7 @@ impl Transaction {
         )
     }
     /// C++ `get(key, callback)`.
+    #[inline]
     pub fn get_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool> {
         self.get_range_with(key, callback, 0, READ_ALL)
     }
@@ -2832,6 +2842,7 @@ impl Transaction {
     /// C++ `get_point(key, callback)`: the point read with three outcomes,
     /// uncommitted writes included (see [`Tree::get_point_with`]). Counted as
     /// `get_with` is.
+    #[inline]
     pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
         edit_read_point(&self.session, self.primary_slot()?, key, callback)
     }
@@ -3326,6 +3337,7 @@ impl RootEditor<'_> {
             path: vec![at],
         })
     }
+    #[inline]
     pub fn get_range_with(
         &self,
         key: &[u8],
@@ -3342,6 +3354,7 @@ impl RootEditor<'_> {
             length,
         )
     }
+    #[inline]
     pub fn get_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool> {
         self.get_range_with(key, callback, 0, READ_ALL)
     }
@@ -3354,6 +3367,7 @@ impl RootEditor<'_> {
         Ok(result)
     }
     /// C++ `get_point(key, callback)` (see [`Tree::get_point_with`]).
+    #[inline]
     pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
         edit_read_point(&self.tx.session, self.slot()?, key, callback)
     }
@@ -3439,6 +3453,7 @@ impl SubtreeEditor<'_> {
             path,
         })
     }
+    #[inline]
     pub fn get_range_with(
         &self,
         key: &[u8],
@@ -3455,6 +3470,7 @@ impl SubtreeEditor<'_> {
             length,
         )
     }
+    #[inline]
     pub fn get_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool> {
         self.get_range_with(key, callback, 0, READ_ALL)
     }
@@ -3464,6 +3480,7 @@ impl SubtreeEditor<'_> {
         Ok(result)
     }
     /// C++ `get_point(key, callback)` (see [`Tree::get_point_with`]).
+    #[inline]
     pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
         edit_read_point(&self.tx.session, self.slot()?, key, callback)
     }
@@ -3604,6 +3621,7 @@ impl WriteTransaction {
             t.upsert_typed(key, typenum, token)
         })
     }
+    #[inline]
     pub fn get_range_with(
         &self,
         key: &[u8],
@@ -3613,6 +3631,7 @@ impl WriteTransaction {
     ) -> Result<bool> {
         edit_read_range(&self.session, self.slot()?, key, callback, offset, length)
     }
+    #[inline]
     pub fn get_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool> {
         self.get_range_with(key, callback, 0, READ_ALL)
     }
@@ -3622,6 +3641,7 @@ impl WriteTransaction {
         Ok(result)
     }
     /// C++ `get_point(key, callback)` (see [`Tree::get_point_with`]).
+    #[inline]
     pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
         edit_read_point(&self.session, self.slot()?, key, callback)
     }

@@ -151,8 +151,7 @@ impl Allocator {
         // as the compactor's loop does between passes: emptied segments come
         // back, and pinned segments over the budget stop being pinned
         self.recycle_segments()?;
-        let mut ses = AllocatorSession::new(self)?;
-        ses.set_kind(crate::SessionKind::Background);
+        let mut ses = AllocatorSession::new_of_kind(self, crate::SessionKind::Background)?;
         let result = crate::read_cache::promote_rcache_data(self, &mut ses, &mut stats);
         let finished = ses.finish();
         result.and(finished).map(|()| stats)
@@ -163,8 +162,7 @@ impl Allocator {
     /// read-only segment), and takes back what no reader holds. For tools and
     /// tests; the compactor thread chooses by the configured thresholds.
     pub fn compact_now(&self, min_freed: u32) -> Result<CompactStats> {
-        let mut ses = AllocatorSession::new(self)?;
-        ses.set_kind(crate::SessionKind::Background);
+        let mut ses = AllocatorSession::new_of_kind(self, crate::SessionKind::Background)?;
         let mut stats = CompactStats::default();
         // the segments there are now: not the ones this pass fills
         // (`qualifies` decides, with the caller's threshold for both kinds)
@@ -203,11 +201,9 @@ impl Allocator {
 
 /// `compactor_loop`.
 fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
-    let Ok(mut ses) = AllocatorSession::new(alloc) else {
+    let Ok(mut ses) = AllocatorSession::new_of_kind(alloc, crate::SessionKind::Background) else {
         return; // all 64 session numbers are taken: nothing to compact with
     };
-    // (what the health figures count it as; its reads go on as they did)
-    ses.set_kind(crate::SessionKind::Background);
     let mut stats = CompactStats::default();
     let mut promoted = crate::read_cache::PromoteStats::default();
     while thread.yield_for(Duration::ZERO) {
@@ -764,6 +760,102 @@ mod tests {
                     .all(|b| *b == i as u8));
             }
         }
+        *store.lock().unwrap() = Weak::new();
+        Arc::try_unwrap(alloc)
+            .ok()
+            .expect("the only owner")
+            .close()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sessions' `allocated_bytes` (gofractally/psitri#63) is the advance
+    /// of the segments' allocation positions: in a store none of whose
+    /// segments has been given out a second time, exactly their sum. And the
+    /// compactor's copies are a background session's.
+    #[test]
+    fn allocated_bytes_are_the_advance_of_the_allocation_positions() {
+        let dir = std::env::temp_dir().join(format!("sal-allocated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(Mutex::new(Weak::new()));
+        let probe = Probe {
+            store: store.clone(),
+            copies: Arc::new(AtomicU32::new(0)),
+        };
+        let alloc = Arc::new(
+            Allocator::open_read_write(
+                &dir,
+                RuntimeConfig::default(),
+                OpenMode::CreateNew,
+                Box::new(probe),
+            )
+            .unwrap(),
+        );
+        *store.lock().unwrap() = Arc::downgrade(&alloc);
+        let positions = |alloc: &Allocator| -> u64 {
+            (0..alloc.segment_count() as u32)
+                .map(|seg| alloc.segment(seg).alloc_pos() as u64)
+                .sum()
+        };
+        let allocated = |alloc: &Allocator| alloc.health().io.allocated_bytes;
+        assert_eq!((allocated(&alloc), positions(&alloc)), (0, 0));
+
+        let mut ses = AllocatorSession::new(&alloc).unwrap();
+        let mut addresses = Vec::new();
+        for i in 0..100u32 {
+            let address = ses
+                .alloc(HeaderType(5), 256, &[], |bytes, _| {
+                    bytes[AllocHeader::SIZE..].fill(i as u8)
+                })
+                .unwrap();
+            addresses.push(address);
+        }
+        // objects, before any sync
+        assert!(allocated(&alloc) >= 100 * 256);
+        assert_eq!(allocated(&alloc), positions(&alloc));
+        // a sync header
+        ses.sync(SyncType::None, &[]).unwrap();
+        let synced = allocated(&alloc);
+        assert!(synced > 100 * 256);
+        assert_eq!(synced, positions(&alloc));
+        // a synced object is copied to be changed
+        for address in &addresses[..10] {
+            ses.modify(*address, |bytes, _| bytes[AllocHeader::SIZE] ^= 0xff)
+                .unwrap();
+        }
+        assert!(allocated(&alloc) >= synced + 10 * 256);
+        assert_eq!(allocated(&alloc), positions(&alloc));
+        // a commit that wrote nothing new but has root information: a marker
+        ses.sync(SyncType::None, &[]).unwrap();
+        ses.sync(SyncType::None, b"root information").unwrap();
+        assert_eq!(allocated(&alloc), positions(&alloc));
+        // the end of the session closes its segment
+        ses.finish().unwrap();
+        let by_users = allocated(&alloc);
+        assert_eq!(by_users, positions(&alloc));
+        assert_eq!(alloc.health().io.background_allocated_bytes, 0);
+        assert_eq!(
+            alloc.health().io.user_write_bytes,
+            0,
+            "an engine's to count"
+        );
+
+        // the compactor's copies (and the headers of its syncs)
+        let stats = alloc.compact_now(0).unwrap();
+        assert_eq!(stats.objects_moved, 100, "{stats:?}");
+        let io = alloc.health().io;
+        assert!(
+            io.background_allocated_bytes >= stats.bytes_moved,
+            "{io:?} {stats:?}"
+        );
+        assert_eq!(io.allocated_bytes - io.background_allocated_bytes, by_users);
+        // a row is a session number's: the user's and the compactor's may
+        // have had the same one, and are still told apart
+        let mut rows = [crate::SessionIoRow::default(); 64];
+        assert_eq!(alloc.session_io_rows(&mut rows), 64);
+        let by_rows: u64 = rows.iter().map(|row| row.counts.allocated_bytes).sum();
+        assert_eq!(by_rows, io.allocated_bytes);
+
         *store.lock().unwrap() = Weak::new();
         Arc::try_unwrap(alloc)
             .ok()

@@ -112,11 +112,11 @@ pub use adb::PointRead;
 /// The health figures ([`Database::health`], [`Database::health_reader`]) and
 /// the kinds of operation they count.
 pub use sal::shutdown_record::PriorShutdown;
-pub use sal::{
-    AllocMeter, HealthLimitKind, HealthReader, SegmentHealth, SessionIoCounts, SessionIoRow,
-    SessionKind, SessionOperation, StoreHealth, SESSION_OPERATION_COUNT, SESSION_OPERATION_NAMES,
-};
 pub use sal::{CompactStats, StorageBound, StorageFull, StorageUsage};
+pub use sal::{
+    HealthLimitKind, HealthReader, SegmentHealth, SessionIoCounts, SessionIoRow, SessionKind,
+    SessionOperation, StoreHealth, SESSION_OPERATION_COUNT, SESSION_OPERATION_NAMES,
+};
 pub use sal_art_ref::RecoveryMode;
 
 /// C++ `psitri::big_engine`: the bundle of the Large Engine's role types.
@@ -291,9 +291,6 @@ struct Ops {
     prev: u32,
     value: u32,
     value_size: u32,
-    /// Bytes of keys and values handed to the caller and not yet counted in
-    /// the session's I/O counters (`sal::session_io`, gofractally/psitri#63).
-    read_bytes: u64,
 }
 impl Clone for Ops {
     /// A copy of a cursor owes nothing: the original counts what it did.
@@ -309,9 +306,7 @@ impl Ops {
         }
     }
     fn is_empty(&self) -> bool {
-        self.one.is_none()
-            && self.next | self.prev | self.value | self.value_size == 0
-            && self.read_bytes == 0
+        self.one.is_none() && self.next | self.prev | self.value | self.value_size == 0
     }
     /// Writes the counts to the row of `ws`'s session; nothing is owed after.
     fn record(&mut self, ws: &sa::WriteSession<'_>) {
@@ -328,8 +323,29 @@ impl Ops {
                 ws.count_operation(op, std::mem::take(count) as u64);
             }
         }
-        if self.read_bytes != 0 {
-            ws.count_user_read(std::mem::take(&mut self.read_bytes));
+    }
+}
+
+/// Bytes of keys and values a cursor handed to its caller from the entries it
+/// had read ahead, not yet counted in its session's I/O counters
+/// (`sal::session_io`, gofractally/psitri#63): written the next time the
+/// cursor enters its session, or when it is dropped, as the steps it owes
+/// ([`Ops`]). What a cursor hands over inside an entry of its session is
+/// counted there and then.
+#[derive(Default)]
+struct OwedBytes(u64);
+impl Clone for OwedBytes {
+    /// A copy of a cursor owes nothing: the original counts what it handed.
+    fn clone(&self) -> OwedBytes {
+        OwedBytes(0)
+    }
+}
+impl OwedBytes {
+    /// Counts them as read through `reader`'s session; nothing is owed after.
+    #[inline(always)]
+    fn record(&mut self, reader: Reader<'_>) {
+        if self.0 != 0 {
+            reader.count_user_read(std::mem::take(&mut self.0) as usize);
         }
     }
 }
@@ -408,10 +424,8 @@ impl Gate {
         let mut entered = self.enter()?;
         if matches!(*entered.state, SessionState::Unstarted) {
             let sa_db = db.sa()?;
-            let mut owned = OwnedSession::new(sa_db)?;
             // (only a read session starts late: `start_read_session`)
-            owned.with(|state| state.ws.set_kind(sal::SessionKind::Read));
-            *entered.state = SessionState::Open(owned);
+            *entered.state = SessionState::Open(OwnedSession::new(sa_db, sal::SessionKind::Read)?);
         }
         match &mut *entered.state {
             SessionState::Open(owned) => owned.with(|state| {
@@ -828,17 +842,22 @@ impl SessionCore {
             f(state.ws.reader())
         })
     }
-    /// Counts what a handle that is going away still owes: through this
-    /// session if nobody is inside it, else through the database's auxiliary
-    /// session. (Dropped from inside a callback of both, the counts are lost.)
-    fn settle(&self, ops: &mut Ops) {
+    /// Counts what a handle that is going away still owes (operations, and
+    /// bytes it handed over): through this session if nobody is inside it,
+    /// else through the database's auxiliary session. (Dropped from inside a
+    /// callback of both, the counts are lost.)
+    fn settle(&self, ops: &mut Ops, bytes: &mut OwedBytes) {
         if self.reader_of.is_some() {
             return;
         }
+        let mut record = |state: &mut State<'_>| {
+            ops.record(&state.ws);
+            bytes.record(state.ws.reader());
+        };
         let gate = match self.gate.try_enter() {
             Some(mut entered) => {
                 if let SessionState::Open(owned) = &mut *entered.state {
-                    owned.with(|state| ops.record(&state.ws));
+                    owned.with(&mut record);
                     return;
                 }
                 &self.db.aux
@@ -847,7 +866,7 @@ impl SessionCore {
         };
         if let Ok(mut entered) = gate.enter() {
             if let SessionState::Open(owned) = &mut *entered.state {
-                owned.with(|state| ops.record(&state.ws));
+                owned.with(&mut record);
             }
         }
     }
@@ -979,11 +998,9 @@ impl Database {
         let aux = if read_only {
             SessionState::Closed
         } else {
-            let mut owned = OwnedSession::new(db.clone())?;
             // the database's own session, not one a user started: it is not
-            // counted among the write sessions
-            owned.with(|state| state.ws.set_kind(sal::SessionKind::Background));
-            SessionState::Open(owned)
+            // counted among the read and write sessions
+            SessionState::Open(OwnedSession::new(db.clone(), sal::SessionKind::Background)?)
         };
         Ok(Database {
             core: Arc::new(DbCore {
@@ -1015,7 +1032,7 @@ impl Database {
         if self.core.read_only {
             return Err(read_only());
         }
-        let owned = OwnedSession::new(self.core.sa()?)?;
+        let owned = OwnedSession::new(self.core.sa()?, sal::SessionKind::Write)?;
         Ok(WriteSession {
             core: SessionCore::new(&self.core, SessionState::Open(owned), false)?,
         })
@@ -1659,6 +1676,10 @@ impl Batch {
         let (start, end) = self.entries[at].key;
         &self.bytes[start as usize..end as usize]
     }
+    fn key_len(&self, at: usize) -> u64 {
+        let (start, end) = self.entries[at].key;
+        (end - start) as u64
+    }
     fn value(&self, at: usize) -> Option<&[u8]> {
         self.entries[at]
             .value
@@ -1702,11 +1723,15 @@ pub struct Cursor {
     batch: usize,
     /// Operations performed and not yet counted in the session's row.
     owed: Ops,
+    /// Bytes handed over and not yet counted in the session's I/O counters.
+    owed_bytes: OwedBytes,
 }
 impl Drop for Cursor {
     fn drop(&mut self) {
-        if !self.owed.is_empty() {
-            self.tree.session.settle(&mut self.owed);
+        if !self.owed.is_empty() || self.owed_bytes.0 != 0 {
+            self.tree
+                .session
+                .settle(&mut self.owed, &mut self.owed_bytes);
         }
     }
 }
@@ -1723,6 +1748,7 @@ impl Cursor {
             exhausted: false,
             batch: 0,
             owed: Ops::default(),
+            owed_bytes: OwedBytes(0),
         }
     }
     fn leave(&mut self, place: Place) {
@@ -1733,19 +1759,26 @@ impl Cursor {
     }
 
     /// An absolute positioning: `f` on a new `sal_art_ref` cursor.
+    ///
+    /// (The key of the entry a move ends on is the caller's to read,
+    /// [`Cursor::key`], and is counted as read by the user once, by the move:
+    /// here and in a read ahead inside the entry of the session, for a step
+    /// to an entry already read with what the cursor owes.)
     fn seek(
         &mut self,
         forward: bool,
         f: impl for<'a> FnOnce(&mut sa::Cursor<'a>) -> Result<bool>,
     ) -> Result<bool> {
         let root = self.tree.address();
-        let ahead = &mut self.ahead;
+        let (ahead, owed_bytes) = (&mut self.ahead, &mut self.owed_bytes);
         let landed = self.tree.session.read(&mut self.owed, |reader| {
+            owed_bytes.record(reader);
             let mut c = sa::Tree::at(reader, root).cursor();
             Ok(match f(&mut c)? {
                 true => {
                     ahead.clear();
                     ahead.push(&c);
+                    reader.count_user_read(c.key().len());
                     Ok(())
                 }
                 false => Err(if c.is_rend() { Place::Rend } else { Place::End }),
@@ -1778,6 +1811,7 @@ impl Cursor {
         if forward == self.forward {
             if self.at + 1 < self.ahead.entries.len() {
                 self.at += 1;
+                self.owed_bytes.0 += self.ahead.key_len(self.at);
                 return Ok(true);
             }
             if self.exhausted {
@@ -1786,6 +1820,7 @@ impl Cursor {
             }
         } else if self.at > 0 {
             self.at -= 1;
+            self.owed_bytes.0 += self.ahead.key_len(self.at);
             return Ok(true);
         }
         // read on from the current key
@@ -1796,9 +1831,10 @@ impl Cursor {
         };
         let (root, batch) = (self.tree.address(), self.batch);
         let key = self.ahead.key(self.at);
-        let next = &mut self.spare;
+        let (next, owed_bytes) = (&mut self.spare, &mut self.owed_bytes);
         next.clear();
         let read = self.tree.session.read(&mut self.owed, |reader| {
+            owed_bytes.record(reader);
             let mut c = sa::Tree::at(reader, root).cursor();
             if !c.find(key)? {
                 return Err(Error::corrupt(
@@ -1812,6 +1848,10 @@ impl Cursor {
                     break;
                 }
                 next.push(&c);
+            }
+            if !next.entries.is_empty() {
+                // the entry the step ends on
+                reader.count_user_read(next.key_len(0) as usize);
             }
             Ok(exhausted)
         });
@@ -1835,50 +1875,44 @@ impl Cursor {
     }
     /// Reads at the entry the cursor is on, through a `sal_art_ref` cursor put
     /// there.
-    fn here<R>(&mut self, f: impl for<'a> FnOnce(&sa::Cursor<'a>) -> Result<R>) -> Result<R> {
+    /// (`f` also gets the reader it reads through: what it hands to the
+    /// caller it counts there, [`Reader::count_user_read`].)
+    fn here<R>(
+        &mut self,
+        f: impl for<'a> FnOnce(Reader<'a>, &sa::Cursor<'a>) -> Result<R>,
+    ) -> Result<R> {
         let root = self.tree.address();
         let key = self.ahead.key(self.at);
+        let owed_bytes = &mut self.owed_bytes;
         self.tree.session.read(&mut self.owed, |reader| {
+            owed_bytes.record(reader);
             let mut c = sa::Tree::at(reader, root).cursor();
             if !c.find(key)? {
                 return Err(Error::corrupt(
                     "a cursor's key is no longer in the tree the cursor holds",
                 ));
             }
-            f(&c)
+            f(reader, &c)
         })
     }
 
-    /// A public move has ended: on an entry, its key is the caller's to read
-    /// ([`Cursor::key`]) and is counted as read by the user once, here, with
-    /// what the cursor owes its session.
-    fn landed(&mut self, on: Result<bool>) -> Result<bool> {
-        if let Ok(true) = on {
-            self.owed.read_bytes += self.ahead.key(self.at).len() as u64;
-        }
-        on
-    }
     pub fn seek_begin(&mut self) -> Result<bool> {
         self.owed.one = Some(Op::CursorSeek);
-        let on = self.seek(true, |c| c.seek_begin());
-        self.landed(on)
+        self.seek(true, |c| c.seek_begin())
     }
     pub fn seek_last(&mut self) -> Result<bool> {
         self.owed.one = Some(Op::CursorSeek);
-        let on = self.seek(false, |c| c.seek_last());
-        self.landed(on)
+        self.seek(false, |c| c.seek_last())
     }
     /// The first key `>= key`.
     pub fn lower_bound(&mut self, key: &[u8]) -> Result<bool> {
         self.owed.one = Some(Op::CursorLowerBound);
-        let on = self.seek(true, |c| c.lower_bound(key));
-        self.landed(on)
+        self.seek(true, |c| c.lower_bound(key))
     }
     /// The last key `<= key` (a floor lookup, not `std::map::upper_bound`).
     pub fn upper_bound(&mut self, key: &[u8]) -> Result<bool> {
         self.owed.one = Some(Op::CursorUpperBound);
-        let on = self.seek(false, |c| c.upper_bound(key));
-        self.landed(on)
+        self.seek(false, |c| c.upper_bound(key))
     }
     /// Moves forward; false, and the cursor at the end, after the last key.
     /// From before the first key this is `seek_begin`; at the end it stays
@@ -1887,23 +1921,21 @@ impl Cursor {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<bool> {
         self.owed.next += 1;
-        let on = match self.place {
+        match self.place {
             Place::End => Ok(false),
             Place::Rend => self.seek(true, |c| c.seek_begin()),
             Place::Valid => self.advance(true),
-        };
-        self.landed(on)
+        }
     }
     /// Moves backward; false, and the cursor before the first key, at the
     /// first. From the end this is `seek_last`.
     pub fn prev(&mut self) -> Result<bool> {
         self.owed.prev += 1;
-        let on = match self.place {
+        match self.place {
             Place::Rend => Ok(false),
             Place::End => self.seek(false, |c| c.seek_last()),
             Place::Valid => self.advance(false),
-        };
-        self.landed(on)
+        }
     }
     pub fn is_end(&self) -> bool {
         self.place == Place::End
@@ -1930,16 +1962,16 @@ impl Cursor {
         if self.place != Place::Valid {
             return Ok(false);
         }
-        // (what is handed over is counted as read by the user, with what the
-        // cursor owes its session)
+        // (what is handed over is counted as read by the user: from the
+        // entries read ahead with what the cursor owes its session, else in
+        // the entry of the session that reads it)
         if let Some(value) = self.ahead.value(self.at) {
             let part = adb::value_slice(value, offset, length);
-            self.owed.read_bytes += part.len() as u64;
+            self.owed_bytes.0 += part.len() as u64;
             callback(part);
             return Ok(true);
         }
-        let mut handed = 0;
-        let found = self.here(|c| {
+        self.here(|reader, c| {
             let value = if offset == 0 && length == READ_ALL {
                 c.value()?
             } else {
@@ -1947,15 +1979,13 @@ impl Cursor {
             };
             Ok(match value {
                 Some(bytes) => {
-                    handed = bytes.len();
+                    reader.count_user_read(bytes.len());
                     callback(&bytes);
                     true
                 }
                 None => false,
             })
-        });
-        self.owed.read_bytes += handed as u64;
-        found
+        })
     }
     /// C++ `get_value(callback)`: lends the value at the current position.
     /// False, and no call, at either end and on a subtree.
@@ -1983,14 +2013,14 @@ impl Cursor {
         if let Some(value) = self.ahead.value(self.at) {
             return Ok(Some(value.len() as u64));
         }
-        self.here(|c| c.value_size())
+        self.here(|_, c| c.value_size())
     }
     /// Whether the entry the cursor is on is a nested tree.
     pub fn is_subtree(&mut self) -> Result<bool> {
         if self.place != Place::Valid || self.ahead.value(self.at).is_some() {
             return Ok(false);
         }
-        self.here(|c| c.is_subtree())
+        self.here(|_, c| c.is_subtree())
     }
     /// The tree of C++ `subtree_cursor()`: the nested tree at the current
     /// position, held, bound to the cursor's session. `None` when the entry
@@ -1999,7 +2029,7 @@ impl Cursor {
         if self.place != Place::Valid || self.ahead.value(self.at).is_some() {
             return Ok(None);
         }
-        let found = self.here(|c| Ok(c.subtree()?.map(|sub| sub.root_address())))?;
+        let found = self.here(|_, c| Ok(c.subtree()?.map(|sub| sub.root_address())))?;
         found
             .map(|sub| Ok(Tree::of(&self.tree.session, self.tree.session.hold(sub)?)))
             .transpose()
@@ -2384,7 +2414,7 @@ impl KvReadSession for ReadSession {
 
 /// One write of kind `op` (counted in the session's row; see [`Ops`]) to
 /// which the caller gave `given` bytes of keys and values (counted in the
-/// session's I/O counters: `sal::session_io`).
+/// session's I/O counters, `sal::session_io`, when the write succeeded).
 fn edit<R>(
     session: &SessionCore,
     slot: usize,
@@ -2395,12 +2425,13 @@ fn edit<R>(
     session.with(|state| {
         let State { ws, txs, .. } = state;
         ws.count_operation(op, 1);
-        ws.count_user_write(given as u64);
         let tx = txs
             .get_mut(slot)
             .and_then(Option::as_mut)
             .ok_or_else(ended)?;
-        ws.with_transaction(tx, f)
+        let done = ws.with_transaction(tx, f)?;
+        ws.count_user_write(given as u64);
+        Ok(done)
     })
 }
 fn edit_remove(session: &SessionCore, slot: usize, key: &[u8]) -> Result<i32> {
@@ -2494,12 +2525,13 @@ fn edit_subtree(session: &SessionCore, slot: usize, key: &[u8], tree: &Tree) -> 
     session.with(|state| {
         let State { ws, txs, .. } = state;
         ws.count_operation(Op::TxnUpsert, 1);
-        ws.count_user_write(key.len() as u64);
         let tx = txs
             .get_mut(slot)
             .and_then(Option::as_mut)
             .ok_or_else(ended)?;
-        ws.upsert_subtree(tx, key, sub)
+        ws.upsert_subtree(tx, key, sub)?;
+        ws.count_user_write(key.len() as u64);
+        Ok(())
     })
 }
 fn edit_set_root(session: &Arc<SessionCore>, slot: usize, tree: Tree) -> Result<Tree> {
@@ -2660,6 +2692,10 @@ fn flush_children(session: &SessionCore, parent: usize, children: &mut Vec<Child
                     Some(tx) => ws.upsert_subtree(tx, &child.key, root),
                     None => Err(ended()),
                 };
+                if stored.is_ok() {
+                    // the key the caller opened the subtree under, written now
+                    ws.count_user_write(child.key.len() as u64);
+                }
                 let released = ws.release_root(root);
                 stored.and(released)
             })

@@ -108,7 +108,7 @@ pub use numbers::{PtrAddress, NULL_PTR_ADDRESS};
 pub use read_cache::PromoteStats;
 pub use recovery::{RecoveryHooks, RecoveryStats};
 pub use release::{OwnedRef, ReleaseStats, INLINE_DESTROY_BUDGET};
-pub use session_io::{reads_per_win, AllocMeter, SessionIoCounts, SessionIoRow, SessionKind};
+pub use session_io::{reads_per_win, SessionIoCounts, SessionIoRow, SessionKind};
 
 // The thread-safety the port claims, checked by the compiler: the allocator is
 // shared by the sessions of many threads; a session may move to another thread

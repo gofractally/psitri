@@ -164,6 +164,9 @@ pub struct AllocatorSession<'a> {
     /// This session's part in the read cache: its generator and its queue;
     /// and its I/O counters ([`crate::session_io`]).
     cache: crate::read_cache::SessionCache<'a>,
+    /// The word of those counters this session adds what it allocates to
+    /// (by its kind).
+    allocated: &'a core::sync::atomic::AtomicU64,
     /// `_background`: the compactor's session. Its reads are not a user's
     /// and are not sampled for the read cache.
     background: bool,
@@ -179,9 +182,18 @@ const SYNC_CHECKSUM_OFFSET: usize = 60;
 const _: () = assert!(SYNC_CHECKSUM_OFFSET == core::mem::size_of::<crate::SyncHeader>() - 8);
 
 impl<'a> AllocatorSession<'a> {
-    /// `allocator::create_session`.
+    /// `allocator::create_session`: a writer's session
+    /// ([`crate::SessionKind::Write`]).
     pub fn new(sega: &'a Allocator) -> Result<Self> {
-        let session_num = sega.begin_session()?;
+        Self::new_of_kind(sega, crate::SessionKind::Write)
+    }
+    /// A session that is for `kind`: what [`crate::StoreHealth`] counts it as
+    /// (`read_sessions`, `write_sessions`, `background_sessions`) from its
+    /// first moment to its last, and whose allocations are a background
+    /// session's or a user's ([`crate::session_io`]). Nothing else goes by
+    /// it: any session can read and write.
+    pub fn new_of_kind(sega: &'a Allocator, kind: crate::SessionKind) -> Result<Self> {
+        let session_num = sega.begin_session(kind)?;
         let rlock = sega.session_rlock(session_num);
         // a session number's lock is unlocked between owners; make sure of it
         rlq::unlock(rlock);
@@ -203,6 +215,7 @@ impl<'a> AllocatorSession<'a> {
             clock_ms: now_msec(),
             clock_uses: 0,
             cache: crate::read_cache::SessionCache::new(session_num, sega.session_io(session_num)),
+            allocated: sega.session_io(session_num).allocated_word(kind),
             background: false,
             defer_destroy: false,
             ended: false,
@@ -229,25 +242,24 @@ impl<'a> AllocatorSession<'a> {
         let counter = &self.op_row[op as usize];
         counter.store(counter.load(Relaxed).wrapping_add(count), Relaxed);
     }
-    /// C++ `allocator_session::count_user_read`: the engine handed `bytes` of
-    /// keys and values to its caller. Added to this session's own block of
+    /// The engine handed `bytes` of keys and values to its caller. Added to this session's own block of
     /// [`crate::session_io`] with a load and a store, as `count_operation`
     /// adds to its row.
     #[inline(always)]
     pub fn count_user_read(&self, bytes: u64) {
         self.cache.io().user_read(bytes);
     }
-    /// C++ `allocator_session::count_user_write`: the engine's caller gave
-    /// `bytes` of keys and values to write (a removal: its key).
+    /// The engine's caller gave `bytes` of keys and values in a write that
+    /// succeeded (a removal: its key).
     #[inline(always)]
     pub fn count_user_write(&self, bytes: u64) {
         self.cache.io().user_write(bytes);
     }
-    /// C++ `allocator_session::set_kind`: says what this session is for
-    /// (a session is a writer's until told otherwise). Only what
-    /// [`crate::StoreHealth`] counts as read and write sessions goes by it.
-    pub fn set_kind(&self, kind: crate::SessionKind) {
-        self.cache.io().set_kind(Some(kind));
+    /// This session moved the allocation position of its segment by `bytes`
+    /// ([`crate::session_io`]: a load and a store on the session's own block).
+    #[inline(always)]
+    fn count_allocated(&self, bytes: u32) {
+        crate::session_io::allocated(self.allocated, bytes as u64);
     }
     /// C++ `allocator_session::count_sync`: a `segment_sync` of this session
     /// has returned. It writes a sync header exactly when it moves the
@@ -256,6 +268,7 @@ impl<'a> AllocatorSession<'a> {
     /// (`StoreHealth::syncs`, `sync_padding_bytes`). Measurement only.
     fn count_sync(&self, pos_before: u32, pos_after: u32) {
         if pos_after != pos_before {
+            self.count_allocated(pos_after - pos_before);
             let region = (pos_after - pos_before) as u64;
             let [syncs, padding] = self.sync_row;
             syncs.store(syncs.load(Relaxed).wrapping_add(1), Relaxed);
@@ -609,6 +622,7 @@ impl<'a> AllocatorSession<'a> {
             init(bytes, Reader::new(self.sega, NULL_PTR_ADDRESS));
         }
         s.set_alloc_pos(pos + size);
+        self.count_allocated(size);
         let loc = Location::from_absolute_address(offset as u64);
         self.cb(address)?.store(ControlBlockData::from_fields(
             1,
@@ -672,6 +686,7 @@ impl<'a> AllocatorSession<'a> {
                 );
             }
             s.set_alloc_pos(pos + size);
+            self.count_allocated(size);
             let old = self
                 .cb(address)?
                 .move_to(Location::from_absolute_address(new_offset as u64));
@@ -736,7 +751,6 @@ impl<'a> AllocatorSession<'a> {
     /// thread's): its reads are not sampled for the read cache.
     pub(crate) fn set_background(&mut self) {
         self.background = true;
-        self.set_kind(crate::SessionKind::Background);
     }
 
     /// `release(adr)`: gives up one reference. The last one destroys the object:
@@ -1402,10 +1416,12 @@ impl<'a> AllocatorSession<'a> {
         debug_assert!(s.base() + pos as usize == offset);
         s.age_add(size, vage);
         s.set_alloc_pos(pos + size);
+        self.count_allocated(size);
     }
     /// `unalloc(size)`: gives back the last allocation of the active segment
     /// (a copy the compactor made and could not publish). False when the session
-    /// has no active segment or the allocation is not its last.
+    /// has no active segment or the allocation is not its last. (The bytes
+    /// stay counted as allocated: [`crate::session_io`] says why.)
     pub(crate) fn unalloc(&mut self, offset: usize, size: u32) -> bool {
         let Some(seg) = self.alloc_seg else {
             return false;

@@ -1,6 +1,7 @@
 //! The sessions' I/O counters through the public interface
 //! (gofractally/psitri#63): the bytes of keys and values handed to the
-//! caller and given by the caller, and the sessions by what they are for.
+//! caller and given by the caller in writes that were made, and the sessions
+//! by what they are for.
 mod common;
 use common::*;
 
@@ -129,16 +130,79 @@ fn user_bytes_are_the_keys_and_values_handed_over_and_given() {
 }
 
 #[test]
+fn a_write_is_counted_when_it_was_made() {
+    let scratch = Scratch::new("io-user-writes");
+    let db = open(&scratch.path().join("db"));
+    let ws = db.start_write_session().unwrap();
+    // a write that is refused gave nothing
+    {
+        let mut tx = ws.start_transaction(0).unwrap();
+        assert!(tx.upsert(&[b'k'; 2000], b"value").is_err());
+        assert_eq!(io(&db), (0, 0));
+        let _ = tx.abort();
+    }
+    assert_eq!(io(&db), (0, 0));
+    // The key a subtree is opened under is written when the subtree is
+    // written back into its parent: at the commit, deepest first.
+    let mut written = 0u64;
+    {
+        let mut tx = ws.start_transaction(0).unwrap();
+        let mut service = tx.create_subtree(b"service").unwrap();
+        service.upsert(b"a", b"1").unwrap();
+        written += 2;
+        service
+            .create_subtree(b"table")
+            .unwrap()
+            .upsert(b"row", b"r")
+            .unwrap();
+        written += 4;
+        assert_eq!(io(&db), (0, written));
+        tx.commit().unwrap();
+        written += (b"table".len() + b"service".len()) as u64;
+    }
+    assert_eq!(io(&db), (0, written));
+    // and a subtree that is given up wrote no key
+    {
+        let mut tx = ws.start_transaction(0).unwrap();
+        tx.create_subtree(b"other")
+            .unwrap()
+            .upsert(b"b", b"2")
+            .unwrap();
+        written += 2;
+        tx.abort().unwrap();
+    }
+    assert_eq!(io(&db), (0, written));
+    // What the store's sessions allocated for all of it (objects, sync
+    // headers): the other side of the write amplification.
+    let io = db.health().unwrap().io;
+    assert!(io.allocated_bytes > 0);
+    assert!(io.background_allocated_bytes <= io.allocated_bytes);
+    drop(ws);
+    db.close().unwrap();
+}
+
+#[test]
 fn read_and_write_sessions_are_counted_as_what_the_user_started() {
     let scratch = Scratch::new("io-user-kinds");
     let db = open(&scratch.path().join("db"));
     let kinds = || {
-        let h = db.health().unwrap();
-        assert_eq!(
-            h.read_sessions + h.write_sessions + h.background_sessions,
-            h.sessions
-        );
-        (h.read_sessions, h.write_sessions)
+        // A sample's figures are loaded one after another: while the store's
+        // own threads start their sessions, the kinds need not add up to the
+        // numbers in use. Once the store is quiet they do.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let h = db.health().unwrap();
+            let by_kind = (h.read_sessions, h.write_sessions, h.background_sessions);
+            if by_kind.0 + by_kind.1 + by_kind.2 == h.sessions {
+                return (h.read_sessions, h.write_sessions);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{by_kind:?} never add up to {} sessions",
+                h.sessions
+            );
+            std::thread::yield_now();
+        }
     };
     // (the database's own session and its threads' are background sessions)
     assert_eq!(kinds(), (0, 0));

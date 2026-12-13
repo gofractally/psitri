@@ -387,9 +387,10 @@ impl<'a> Reader<'a> {
     }
     /// The engine hands `bytes` of keys and values it read through this
     /// reader to its caller: counted in the reading session's own block
-    /// ([`crate::session_io`]; a load and a store). Nothing is counted for a
-    /// store opened read-only or for a background session: they have no
-    /// user.
+    /// ([`crate::session_io`]; a load and a store). Nothing is counted
+    /// through a reader that does not sample for the read cache: that of a
+    /// store opened read-only (it has no sessions) and those of the
+    /// compactor and the release thread (they have no user).
     #[inline(always)]
     pub fn count_user_read(&self, bytes: usize) {
         if let Some(cache) = self.cache {
@@ -612,7 +613,6 @@ impl Allocator {
             header.region(),
             MemRegion::EMPTY,
             ptrs_source,
-            segs.region(),
             segs.len() as u64,
         ));
         let this = Allocator {
@@ -743,7 +743,6 @@ impl Allocator {
             h,
             session_ops.region(),
             ptrs_source,
-            segs.region(),
             segs.file_size() as u64,
         ));
         let mut this = Allocator {
@@ -1384,20 +1383,13 @@ impl Allocator {
     pub fn health_reader(&self) -> HealthReader {
         HealthReader::new(Arc::clone(&self.health))
     }
-    /// C++ `allocator::session_io()`: one row per session number, as
-    /// [`HealthReader::session_io`].
+    /// One row per session number, as [`HealthReader::session_io`].
     pub fn session_io_rows(&self, out: &mut [crate::SessionIoRow]) -> usize {
         self.health.io.rows(out)
     }
-    /// C++ `allocator::segment_reads()`: as [`HealthReader::segment_reads`].
+    /// As [`HealthReader::segment_reads`].
     pub fn segment_reads(&self, out: &mut [f64]) {
         self.health.io.segment_reads(out)
-    }
-    /// C++ `allocator::segment_alloc_positions()`: as
-    /// [`HealthReader::segment_alloc_positions`] (it reads each segment's
-    /// footer).
-    pub fn segment_alloc_positions(&self, out: &mut [u32]) -> usize {
-        self.health.segment_alloc_positions(out)
     }
     /// The I/O counters of session number `session`.
     pub(crate) fn session_io(&self, session: u32) -> &crate::session_io::SessionIo {
@@ -1986,7 +1978,10 @@ impl Allocator {
     /// `alloc_session_num`: one of the 64 session numbers (a bit of
     /// `session_data::free_sessions`), and with it a read lock and the session's
     /// slots in the mapped state.
-    pub(crate) fn begin_session(&self) -> Result<u32> {
+    ///
+    /// `kind` is what the session is for, in the number's I/O block
+    /// ([`crate::session_io`]) from before the number counts as in use.
+    pub(crate) fn begin_session(&self, kind: crate::SessionKind) -> Result<u32> {
         if self.read_only() || self.rw().closed {
             return Err(Error::InvalidArgument(
                 "sessions exist on a store that is open for writing and not closed".into(),
@@ -2006,10 +2001,8 @@ impl Allocator {
                 Err(now) => bits = now,
             }
         };
+        self.session_io(num).set_kind(Some(kind));
         self.rw().sessions.fetch_add(1, Relaxed);
-        // (a writer's until its owner says otherwise)
-        self.session_io(num)
-            .set_kind(Some(crate::SessionKind::Write));
         Ok(num)
     }
     /// `release_session_num`.

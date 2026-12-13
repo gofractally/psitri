@@ -316,16 +316,21 @@ pub struct StoreHealth {
     /// (with no limit the store asks for the filesystem's capacity).
     pub max_database_size_bytes: u64,
 
-    // ── added for gofractally/psitri#63 (appended, as in the C++) ─────────────
-    /// What the sessions read and wrote, summed over the 64 session numbers
-    /// ([`crate::session_io`]): bytes of keys and values handed to callers and
-    /// given by them, and the estimated reads that found their object in a
-    /// pinned segment and in another. Since the store was opened; all 0 on a
-    /// store opened read-only (it has no sessions).
+    // ── added for gofractally/psitri#63 (appended; the C++ `store_health` does
+    // not have these yet) ─────────────────────────────────────────────────────
+    /// What the sessions read, wrote and allocated, summed over the 64
+    /// session numbers ([`crate::session_io`]): bytes of keys and values
+    /// handed to callers and given by them, bytes the allocation positions
+    /// advanced by (against the bytes given: the write amplification), and
+    /// the estimated reads that found their object in a pinned segment and in
+    /// another. Since the store was opened; all 0 on a store opened read-only
+    /// (it has no sessions).
     pub io: crate::SessionIoCounts,
-    /// Session numbers in use now by what their owner said they are for
-    /// ([`crate::SessionKind`]): readers, writers (what a session is unless
-    /// it says otherwise), and the store's own threads. Together: `sessions`.
+    /// Session numbers in use now by what they were started for
+    /// ([`crate::SessionKind`]): readers, writers, and the store's own
+    /// threads. Together: `sessions` (the figures of a sample are loaded one
+    /// after another, so while sessions start and end the three need not add
+    /// up to it).
     pub read_sessions: u32,
     pub write_sessions: u32,
     pub background_sessions: u32,
@@ -351,11 +356,6 @@ const PRIOR_UNKNOWN: u8 = 255;
 /// What a [`HealthReader`] and its allocator share.
 pub(crate) struct HealthShared {
     header: MemRegion,
-    /// The segment file's mapping (its start never moves; `segs_len` bounds
-    /// what of it is mapped). Read by
-    /// [`HealthReader::segment_alloc_positions`] alone: a sample reads no
-    /// segment.
-    segs: MemRegion,
     /// The sessions' I/O counters ([`crate::session_io`]): process memory,
     /// alive as long as this value.
     pub(crate) io: crate::session_io::SessionIoTable,
@@ -395,12 +395,10 @@ impl HealthShared {
         header: MemRegion,
         session_ops: MemRegion,
         ptrs: (MemRegion, usize, u32),
-        segs: MemRegion,
         segs_len: u64,
     ) -> HealthShared {
         HealthShared {
             header,
-            segs,
             io: Default::default(),
             session_ops,
             ptrs,
@@ -627,15 +625,6 @@ impl HealthShared {
         out.background_sessions = background;
         out
     }
-    /// The allocation position of each of the first `out.len()` segments,
-    /// from the segments' own footers.
-    pub(crate) fn segment_alloc_positions(&self, out: &mut [u32]) -> usize {
-        let n = (self.segment_count() as usize).min(out.len());
-        for (seg, pos) in out[..n].iter_mut().enumerate() {
-            *pos = crate::mapped_memory::segment::Segment::new(self.segs, seg as u32).alloc_pos();
-        }
-        n
-    }
     pub(crate) fn segments(&self, out: &mut [SegmentHealth]) -> usize {
         use state::segment_meta as m;
         let n = (self.segment_count() as usize).min(out.len());
@@ -697,23 +686,5 @@ impl HealthReader {
     /// the reads of each segment in between.
     pub fn segment_reads(&self, out: &mut [f64]) {
         self.shared.io.segment_reads(out)
-    }
-    /// The allocation position of each of the first `out.len()` segments
-    /// (bytes allocated from its start), for [`crate::AllocMeter`]. Returns
-    /// how many were written; `None` once the store has been dropped.
-    ///
-    /// Unlike a sample, **this reads the segment file**: one word of each
-    /// segment's footer, the last 64 bytes of its 32 MiB. For a segment that
-    /// is being written that is a line its writer stores to at every
-    /// allocation (the writer takes the line back at its next one); for a
-    /// segment whose footer is not in memory it is a page read from the file.
-    /// Nothing is written and no lock is taken.
-    pub fn segment_alloc_positions(&self, out: &mut [u32]) -> Option<usize> {
-        if !self.shared.enter() {
-            return None;
-        }
-        let n = self.shared.segment_alloc_positions(out);
-        self.shared.leave();
-        Some(n)
     }
 }

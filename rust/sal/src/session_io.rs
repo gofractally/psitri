@@ -1,5 +1,7 @@
-//! `sal/session_io.hpp`: what a store's users read and write, counted where it
-//! costs them next to nothing (gofractally/psitri#63).
+//! What a store's users read and write, and what its sessions allocate,
+//! counted where it costs them next to nothing (gofractally/psitri#63). (The
+//! C++ library has no counterpart yet; the names here are the ones it is to
+//! use.)
 //!
 //! # The rules every counter here keeps
 //!
@@ -13,9 +15,11 @@
 //!   wrong by more than what was under way.
 //! * **Totals only.** Nothing here reads a clock. A rate is two readings and
 //!   the time between them, worked out by the sampler.
-//! * **Only what the code has in hand.** A size that was just read, a branch
-//!   that was already taken. Nothing is looked up for a counter on a path a
-//!   user waits on.
+//! * **Only what the code has in hand.** On the paths every read and every
+//!   write takes, a counter is given a size that was just read or just
+//!   written: nothing is looked up for it. The one place that looks something
+//!   up is a read that won the read cache's draw, which has left the fast path
+//!   already (see below for what it does there).
 //!
 //! # Where the blocks live
 //!
@@ -33,8 +37,42 @@
 //! | word | added by | where |
 //! |---|---|---|
 //! | `user_read_bytes` | the session's thread | the engine's public reads: bytes of the keys and values handed to the caller |
-//! | `user_write_bytes` | the session's thread | the engine's public writes: bytes of the keys and values the caller gave |
+//! | `user_write_bytes` | the session's thread | the engine's public writes that succeeded: bytes of the keys and values the caller gave |
+//! | `allocated_bytes`, `background_allocated_bytes` | the session's thread | wherever the session moves the allocation position of its segment: by how much |
 //! | `read_samples`, `hot_*`, `cold_*`, the heat table | the session's thread | a read that won the read cache's draw ([`crate::read_cache`]): off the path of a read that loses it |
+//!
+//! # Bytes allocated: the advance of the allocation positions
+//!
+//! A segment is written from its start; its allocation position is where the
+//! next object goes. Only the session that owns the segment moves it: for an
+//! object it allocates, for a copy it makes of one (a writer's copy of a
+//! shared object, the compactor's copy of a live one, a promotion into the
+//! read cache), and at a sync, for the sync header and whatever the sync
+//! leaves unused behind it (the rest of a page when pages are protected, the
+//! rest of the segment when the sync closes it:
+//! `StoreHealth::sync_padding_bytes` is that part). Each of those adds what it
+//! moved the position by to the session's block, so the sum over the blocks is
+//! the advance of all allocation positions since the store was opened: what
+//! the store's sessions wrote into its segments, which against
+//! `user_write_bytes` is the write amplification.
+//!
+//! A session adds to one of two words, by what it is for
+//! ([`SessionKind`]): a background session's allocations (the compactor's
+//! copies and promotions, with their sync headers) are told apart from those
+//! of the users' sessions, whatever numbers the sessions had.
+//!
+//! One thing moves a position back: the compactor gives back a copy it could
+//! not publish because the object was released or moved meanwhile. Those bytes
+//! stay counted (they were written, and a total that never decreases is worth
+//! more to a sampler than those few bytes).
+//!
+//! (The positions themselves are in the segments' footers, in the segment
+//! file. A sampler that read them there would touch a page of every segment
+//! and the line its writer stores to at each allocation, could not be exact
+//! about a segment emptied and given out again between two readings, and
+//! would have to be kept out of a file that is being cut at close. A load and
+//! a store on the writer's own line cost a writer nothing that the engine's
+//! benchmarks can show.)
 //!
 //! # Hot and cold reads are estimated from the reads the cache samples
 //!
@@ -43,43 +81,43 @@
 //! another place. A read that loses the read cache's draw touches no memory
 //! for the cache, and it touches none for these counters either. A read that
 //! wins the draw (rare while the store is busy: the difficulty sees to that)
-//! already leaves the fast path; there the segment's `pinned` flag is loaded
-//! and the read is counted as standing for `1 / p` reads, `p` being the
-//! chance it had of winning ([`reads_per_win`]): an object of `c` cache lines
-//! wins with `(gap / c + 1) / 2^64`. The sums are unbiased estimates of the
-//! reads (and of their bytes) that found their object in a pinned segment and
-//! in another one. They cover the objects the read cache considers at all:
-//! those of at most 4,096 bytes, read by a user's session (not the
-//! compactor's) while the read cache is on. `read_samples` is the number of
-//! draws won, which says how much evidence is behind an estimate.
+//! already leaves the fast path. There it now also loads the segment's state
+//! word for the `pinned` flag, works out how many reads it stands for (`1 /
+//! p`, `p` being the chance it had of winning, [`reads_per_win`]: an object of
+//! `c` cache lines wins with `(gap / c + 1) / 2^64`; one integer and one
+//! floating-point division), and adds that to five words of the block and to
+//! one word of the session's table by segment. The sums are unbiased
+//! estimates of the reads (and of their bytes) that found their object in a
+//! pinned segment and in another one. They cover the objects the read cache
+//! considers at all: those of at most 4,096 bytes, read through a session
+//! that samples for the cache (every session but the compactor's and the
+//! release thread's) while the read cache is on. `read_samples` is the number
+//! of draws won, which says how much evidence is behind an estimate.
+//!
+//! When the difficulty is at its easiest (a store whose reads do not fill the
+//! cache's budget), every read of a small object wins, and pays this at every
+//! read, as it pays what the cache does with a winner.
 //!
 //! The same reads are added to a table of the session's own by segment
 //! ([`SessionIoTable::segment_reads`] merges the 64 tables): reads per
-//! segment, for a picture of where the reads go.
+//! segment, for a picture of where the reads go. A table is made in pieces of
+//! 8 KiB (1,024 segments) the first time its session samples a read in their
+//! range: two allocations, once per session number and range, on that winning
+//! read.
 //!
 //! The estimates are kept as `f64` (in the bits of an atomic word): `1 / p`
 //! is not a whole number, and rounding it would bias the sums where draws are
 //! won often.
-//!
-//! # Physical writes are measured by the sampler alone
-//!
-//! Bytes written into segments are the advance of each segment's allocation
-//! position, which every allocation moves anyway. [`AllocMeter`] turns two
-//! readings of the positions into the bytes allocated between them, with no
-//! cost to a writer: see there for what a reading touches.
 
 use crate::config::MAX_SEGMENT_COUNT;
-use crate::health::SegmentHealth;
-use crate::mapped_memory::allocator_state::segment_meta as meta;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use core::sync::atomic::{AtomicPtr, AtomicU64};
 
 /// Session numbers (`session_data::session_cap`).
 pub const SESSION_CAP: usize = 64;
 
-/// C++ `sal::session_kind`: what a session number is in use for, as its owner
-/// said ([`crate::AllocatorSession::set_kind`]). A session is a writer's
-/// unless it says otherwise.
+/// What a session number is in use for, as whoever started the session said
+/// ([`crate::AllocatorSession::new_of_kind`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum SessionKind {
@@ -87,7 +125,11 @@ pub enum SessionKind {
     Write = 1,
     /// Reads committed trees.
     Read = 2,
-    /// A thread of the store's own: the compactor's, the release thread's.
+    /// A session no user started: the compactor's, the release thread's, an
+    /// engine's own (through which it reads for a user where the user's
+    /// session cannot be entered: the user bytes counted there are still
+    /// users', so a split of them by the kind of the row is not exact; their
+    /// sum over all rows is).
     Background = 3,
 }
 impl SessionKind {
@@ -101,17 +143,23 @@ impl SessionKind {
     }
 }
 
-/// C++ `sal::session_io_counts`: the counters of one session, or their sum
-/// over sessions, as a sampler read them. Totals since the store was opened.
-/// (The four estimates are kept as `f64` and given here to the nearest whole
-/// number.)
+/// The counters of one session number, or their sum over the numbers, as a
+/// sampler read them. Totals since the store was opened. (The four estimates
+/// are kept as `f64` and given here to the nearest whole number.)
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct SessionIoCounts {
     /// Bytes of keys and values the engine handed to its caller.
     pub user_read_bytes: u64,
-    /// Bytes of keys and values the engine's caller gave it to write (a
-    /// removal counts its key).
+    /// Bytes of keys and values the engine's caller gave it in writes that
+    /// succeeded (a removal counts its key).
     pub user_write_bytes: u64,
+    /// Bytes the sessions moved the allocation positions of their segments
+    /// by: objects, copies of objects, sync headers and what a sync leaves
+    /// unused behind its header. All sessions, the background ones included.
+    pub allocated_bytes: u64,
+    /// The part of `allocated_bytes` allocated by background sessions
+    /// ([`SessionKind::Background`]: the compactor's copies and promotions).
+    pub background_allocated_bytes: u64,
     /// Reads that won the read cache's draw: the evidence behind the four
     /// estimates below.
     pub read_samples: u64,
@@ -129,6 +177,10 @@ impl SessionIoCounts {
     pub fn add(&mut self, other: &SessionIoCounts) {
         self.user_read_bytes = self.user_read_bytes.wrapping_add(other.user_read_bytes);
         self.user_write_bytes = self.user_write_bytes.wrapping_add(other.user_write_bytes);
+        self.allocated_bytes = self.allocated_bytes.wrapping_add(other.allocated_bytes);
+        self.background_allocated_bytes = self
+            .background_allocated_bytes
+            .wrapping_add(other.background_allocated_bytes);
         self.read_samples = self.read_samples.wrapping_add(other.read_samples);
         self.hot_reads = self.hot_reads.wrapping_add(other.hot_reads);
         self.hot_read_bytes = self.hot_read_bytes.wrapping_add(other.hot_read_bytes);
@@ -137,7 +189,7 @@ impl SessionIoCounts {
     }
 }
 
-/// C++ `sal::session_io_row`: one session number as a sampler sees it.
+/// One session number as a sampler sees it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct SessionIoRow {
     /// What the number is in use for now; `None`: it is free.
@@ -159,6 +211,10 @@ type HeatDir = [AtomicPtr<HeatChunk>; HEAT_CHUNKS];
 pub(crate) struct SessionIo {
     user_read_bytes: AtomicU64,
     user_write_bytes: AtomicU64,
+    /// Bytes allocated while the number was a user's session's (kinds `Write`
+    /// and `Read`), and while it was a background session's.
+    user_allocated_bytes: AtomicU64,
+    background_allocated_bytes: AtomicU64,
     read_samples: AtomicU64,
     /// The four estimates: `f64` bits.
     hot_reads: AtomicU64,
@@ -191,12 +247,15 @@ fn load_rounded(word: &AtomicU64) -> u64 {
     load_f64(word).round() as u64
 }
 
-/// A zeroed boxed array of atomics, made on the heap (a piece of a heat
-/// table is 8 KiB: too much for a reader's stack).
-fn zeroed_box<T>() -> *mut T {
+/// A zeroed `T`, made on the heap (a piece of a heat table is 8 KiB: too much
+/// for a reader's stack), to be freed as a `Box<T>`.
+///
+/// # Safety
+/// `T` must not be zero-sized, and all bytes zero must be a valid value of it
+/// (here: arrays of atomics and of [`SessionIo`]).
+unsafe fn zeroed_box<T>() -> *mut T {
     let layout = std::alloc::Layout::new::<T>();
-    // SAFETY: `T` is an array of atomics here: not zero-sized, and all bytes
-    // zero is a valid value of it.
+    // SAFETY: the caller's: `T` is not zero-sized.
     let p = unsafe { std::alloc::alloc_zeroed(layout) } as *mut T;
     if p.is_null() {
         std::alloc::handle_alloc_error(layout);
@@ -207,10 +266,16 @@ fn zeroed_box<T>() -> *mut T {
 /// thread makes pieces of its own table; the exchange is so that a use this
 /// module does not intend (two threads on one session number) loses a count,
 /// not a piece.
-fn piece<T>(slot: &AtomicPtr<T>) -> &T {
+///
+/// # Safety
+/// As [`zeroed_box`] for `T`; and what `slot` points to must be freed only
+/// when `slot` is no longer borrowed (`Drop for SessionIo`, which has the
+/// block to itself).
+unsafe fn piece<T>(slot: &AtomicPtr<T>) -> &T {
     let mut p = slot.load(Acquire);
     if p.is_null() {
-        let new = zeroed_box::<T>();
+        // SAFETY: the caller's.
+        let new = unsafe { zeroed_box::<T>() };
         match slot.compare_exchange(core::ptr::null_mut(), new, Release, Acquire) {
             Ok(_) => p = new,
             Err(theirs) => {
@@ -220,8 +285,7 @@ fn piece<T>(slot: &AtomicPtr<T>) -> &T {
             }
         }
     }
-    // SAFETY: a piece is freed only when the table is dropped (`Drop for
-    // SessionIo`), which borrows it mutably: not while `slot` is borrowed.
+    // SAFETY: the caller's: not freed while `slot` is borrowed.
     unsafe { &*p }
 }
 
@@ -231,10 +295,19 @@ impl SessionIo {
     pub(crate) fn user_read(&self, bytes: u64) {
         add(&self.user_read_bytes, bytes);
     }
-    /// The engine's caller gave `bytes` of keys and values to write.
+    /// The engine's caller gave `bytes` of keys and values in a write that
+    /// succeeded.
     #[inline(always)]
     pub(crate) fn user_write(&self, bytes: u64) {
         add(&self.user_write_bytes, bytes);
+    }
+    /// The word a session of `kind` adds what it allocates to
+    /// ([`allocated`]).
+    pub(crate) fn allocated_word(&self, kind: SessionKind) -> &AtomicU64 {
+        match kind {
+            SessionKind::Background => &self.background_allocated_bytes,
+            SessionKind::Write | SessionKind::Read => &self.user_allocated_bytes,
+        }
     }
     /// A read of an object of `size` bytes in `segment` won the read cache's
     /// draw and stands for `reads` reads ([`reads_per_win`]).
@@ -248,8 +321,12 @@ impl SessionIo {
         add_f64(count, reads);
         add_f64(bytes, reads * size as f64);
         if (segment as usize) < HEAT_CHUNKS * HEAT_CHUNK {
-            let dir = piece(&self.heat);
-            let chunk = piece(&dir[segment as usize / HEAT_CHUNK]);
+            // SAFETY: both are arrays of atomics (not zero-sized, zero is
+            // valid), freed only by `drop`, which has `self` to itself.
+            let chunk = unsafe {
+                let dir = piece(&self.heat);
+                piece(&dir[segment as usize / HEAT_CHUNK])
+            };
             add_f64(&chunk[segment as usize % HEAT_CHUNK], reads);
         }
     }
@@ -257,11 +334,17 @@ impl SessionIo {
         self.kind.store(kind.map_or(0, |k| k as u64), Relaxed);
     }
     fn row(&self) -> SessionIoRow {
+        let background = self.background_allocated_bytes.load(Relaxed);
         SessionIoRow {
             kind: SessionKind::from_word(self.kind.load(Relaxed)),
             counts: SessionIoCounts {
                 user_read_bytes: self.user_read_bytes.load(Relaxed),
                 user_write_bytes: self.user_write_bytes.load(Relaxed),
+                allocated_bytes: self
+                    .user_allocated_bytes
+                    .load(Relaxed)
+                    .wrapping_add(background),
+                background_allocated_bytes: background,
                 read_samples: self.read_samples.load(Relaxed),
                 hot_reads: load_rounded(&self.hot_reads),
                 hot_read_bytes: load_rounded(&self.hot_read_bytes),
@@ -269,6 +352,15 @@ impl SessionIo {
                 cold_read_bytes: load_rounded(&self.cold_read_bytes),
             },
         }
+    }
+    /// The four estimates as they are kept.
+    fn estimates(&self) -> [f64; 4] {
+        [
+            load_f64(&self.hot_reads),
+            load_f64(&self.hot_read_bytes),
+            load_f64(&self.cold_reads),
+            load_f64(&self.cold_read_bytes),
+        ]
     }
     /// Adds this session's estimated reads of the first `out.len()` segments.
     fn add_segment_reads(&self, out: &mut [f64]) {
@@ -317,11 +409,11 @@ pub(crate) struct SessionIoTable {
 }
 impl Default for SessionIoTable {
     fn default() -> SessionIoTable {
-        let rows = zeroed_box::<[SessionIo; SESSION_CAP]>();
-        // SAFETY: from `zeroed_box`, not shared; all bytes zero is a valid
-        // `SessionIo` (zero counters, no kind, a null table).
+        // SAFETY: all bytes zero is a valid `SessionIo` (zero counters, no
+        // kind, a null table), and the array is not zero-sized; the pointer
+        // is from `zeroed_box` and not shared.
         SessionIoTable {
-            rows: unsafe { Box::from_raw(rows) },
+            rows: unsafe { Box::from_raw(zeroed_box::<[SessionIo; SESSION_CAP]>()) },
         }
     }
 }
@@ -338,12 +430,17 @@ impl SessionIoTable {
         }
         n
     }
-    /// The counters summed over the 64 numbers, and the numbers in use by
-    /// kind: (read, write, background).
+    /// The counters summed over the 64 numbers (the estimates summed as they
+    /// are kept and rounded once), and the numbers in use by kind: (read,
+    /// write, background).
     pub(crate) fn totals(&self) -> (SessionIoCounts, [u32; 3]) {
         let mut sum = SessionIoCounts::default();
+        let mut estimates = [0f64; 4];
         let mut kinds = [0u32; 3];
         for row in self.rows.iter() {
+            for (total, one) in estimates.iter_mut().zip(row.estimates()) {
+                *total += one;
+            }
             let row = row.row();
             sum.add(&row.counts);
             match row.kind {
@@ -353,7 +450,18 @@ impl SessionIoTable {
                 None => {}
             }
         }
-        (sum, kinds)
+        let [hot_reads, hot_read_bytes, cold_reads, cold_read_bytes] =
+            estimates.map(|e| e.round() as u64);
+        (
+            SessionIoCounts {
+                hot_reads,
+                hot_read_bytes,
+                cold_reads,
+                cold_read_bytes,
+                ..sum
+            },
+            kinds,
+        )
     }
     /// Estimated reads of each of the first `out.len()` segments since the
     /// store was opened, summed over the sessions' tables.
@@ -365,14 +473,14 @@ impl SessionIoTable {
     }
 }
 
-/// C++ `sal::reads_per_win`: how many reads a read that won the read cache's
-/// draw stands for: one over its chance of winning. `should_cache` lets a
+/// How many reads a read that won the read cache's draw stands for: one over
+/// its chance of winning. `should_cache` lets a
 /// read of an object of `size_bytes` win when its random number is one of the
 /// top `adjusted + 1` of the 2^64, `adjusted` being the difficulty's gap
 /// divided by the object's size in cache lines (at least 1).
 ///
-/// The arithmetic is spelled out because the C++ must give the same number
-/// for the same arguments: `2^64 / (adjusted + 1)` in `f64`, the divisor
+/// The arithmetic is spelled out because the C++ library is to give the same
+/// number for the same arguments: `2^64 / (adjusted + 1)` in `f64`, the divisor
 /// converted from the `u64` (saturated at `u64::MAX`).
 pub fn reads_per_win(difficulty: u64, size_bytes: u32) -> f64 {
     const CACHELINE: u64 = 128;
@@ -387,67 +495,11 @@ pub fn reads_per_win(difficulty: u64, size_bytes: u32) -> f64 {
     TWO_64 / adjusted.saturating_add(1) as f64
 }
 
-/// C++ `sal::alloc_meter`: bytes allocated in the store's segments, measured
-/// from outside by the advance of each segment's allocation position.
-///
-/// Give it a reading of every segment ([`crate::HealthReader::segments`] and
-/// [`crate::HealthReader::segment_alloc_positions`], taken together) as often
-/// as a rate is wanted. Each call returns the bytes allocated since the call
-/// before (0 for the first, which only notes where the segments stand) and
-/// adds them to [`AllocMeter::allocated_bytes`].
-///
-/// What is counted is everything that moves an allocation position: the
-/// objects users' sessions write and copy, the compactor's copies (also those
-/// that promote into the read cache), sync headers and the padding behind
-/// them. A segment that was emptied and given out again counts from zero.
-///
-/// What a reading cannot see: a segment that was given out again *and* written
-/// past where it stood, all between two readings, is counted short by where it
-/// stood; and what was written to a segment after the last reading of its
-/// earlier use is not counted. Both need a whole segment to be written,
-/// closed, compacted and reused between two readings.
-#[derive(Clone, Debug, Default)]
-pub struct AllocMeter {
-    /// Bytes allocated since the meter's first reading.
-    pub allocated_bytes: u64,
-    last: Vec<(u32, u32, u64)>,
-    started: bool,
-}
-impl AllocMeter {
-    pub fn new() -> AllocMeter {
-        AllocMeter::default()
-    }
-    /// A reading: `segments[i]` and `positions[i]` are segment `i`'s meta and
-    /// allocation position (the shorter of the two slices bounds what is
-    /// read). Returns the bytes allocated since the reading before.
-    pub fn update(&mut self, segments: &[SegmentHealth], positions: &[u32]) -> u64 {
-        let n = segments.len().min(positions.len());
-        let mut advance = 0u64;
-        for seg in 0..n {
-            let (flags, pos, vage) = (segments[seg].flags, positions[seg], segments[seg].vage);
-            let (was_flags, was_pos, was_vage) = self.last.get(seg).copied().unwrap_or((0, 0, 0));
-            let was_active = was_flags & meta::ACTIVE != 0;
-            // Given out again since the last reading: it stands lower than it
-            // stood; or it was not being written then and is now; or it was
-            // closed then and is closed now with another age (written and
-            // closed in between).
-            let reused = pos < was_pos
-                || (!was_active && flags & meta::ACTIVE != 0)
-                || (!was_active && vage != was_vage && pos != was_pos);
-            advance += if reused { pos } else { pos - was_pos } as u64;
-            if seg < self.last.len() {
-                self.last[seg] = (flags, pos, vage);
-            } else {
-                self.last.push((flags, pos, vage));
-            }
-        }
-        if !self.started {
-            self.started = true;
-            return 0;
-        }
-        self.allocated_bytes += advance;
-        advance
-    }
+/// A session moved the allocation position of its segment by `bytes`:
+/// `word` is the session's ([`SessionIo::allocated_word`]).
+#[inline(always)]
+pub(crate) fn allocated(word: &AtomicU64, bytes: u64) {
+    add(word, bytes);
 }
 
 #[cfg(test)]
@@ -572,98 +624,38 @@ mod tests {
         }
     }
 
-    fn seg(flags: u32, vage: u64) -> SegmentHealth {
-        SegmentHealth {
-            vage,
-            freed: 0,
-            flags,
-        }
+    #[test]
+    fn allocation_is_told_apart_by_what_the_session_is_for() {
+        let table = SessionIoTable::default();
+        let s = table.session(4);
+        allocated(s.allocated_word(SessionKind::Write), 4096);
+        allocated(s.allocated_word(SessionKind::Read), 64);
+        // the number is given to a background session later: what its users'
+        // sessions allocated stays theirs
+        allocated(s.allocated_word(SessionKind::Background), 1000);
+        allocated(table.session(5).allocated_word(SessionKind::Background), 24);
+        let mut rows = [SessionIoRow::default(); SESSION_CAP];
+        table.rows(&mut rows);
+        assert_eq!(rows[4].counts.allocated_bytes, 4096 + 64 + 1000);
+        assert_eq!(rows[4].counts.background_allocated_bytes, 1000);
+        let sum = table.totals().0;
+        assert_eq!(sum.allocated_bytes, 4096 + 64 + 1000 + 24);
+        assert_eq!(sum.background_allocated_bytes, 1024);
     }
 
     #[test]
-    fn the_meter_counts_the_advance_of_the_positions() {
-        use meta::{ACTIVE, FREE, PENDING, READ_ONLY};
-        let mut m = AllocMeter::new();
-        // the first reading only notes where the segments stand
-        assert_eq!(
-            m.update(&[seg(ACTIVE, 0), seg(READ_ONLY, 5)], &[1000, 4000]),
-            0
-        );
-        assert_eq!(m.allocated_bytes, 0);
-        // the active one advances
-        assert_eq!(
-            m.update(&[seg(ACTIVE, 0), seg(READ_ONLY, 5)], &[1600, 4000]),
-            600
-        );
-        // it is closed (its last header moves it once more); a third segment
-        // appears (the file grew) and is being written
-        assert_eq!(
-            m.update(
-                &[seg(READ_ONLY, 9), seg(READ_ONLY, 5), seg(ACTIVE, 0)],
-                &[1728, 4000, 300]
-            ),
-            128 + 300
-        );
-        // nothing moves: nothing is counted
-        assert_eq!(
-            m.update(
-                &[seg(READ_ONLY, 9), seg(READ_ONLY, 5), seg(ACTIVE, 0)],
-                &[1728, 4000, 300]
-            ),
-            0
-        );
-        // segment 1 is emptied and waits; its position stays until it is reused
-        assert_eq!(
-            m.update(
-                &[
-                    seg(READ_ONLY, 9),
-                    seg(READ_ONLY | PENDING, 5),
-                    seg(ACTIVE, 0)
-                ],
-                &[1728, 4000, 300]
-            ),
-            0
-        );
-        assert_eq!(
-            m.update(
-                &[seg(READ_ONLY, 9), seg(FREE, 5), seg(ACTIVE, 0)],
-                &[1728, 4000, 300]
-            ),
-            0
-        );
-        // given out again: it counts from zero, also once it stands higher
-        // than it stood
-        assert_eq!(
-            m.update(
-                &[seg(READ_ONLY, 9), seg(ACTIVE, 0), seg(ACTIVE, 0)],
-                &[1728, 256, 300]
-            ),
-            256
-        );
-        assert_eq!(
-            m.update(
-                &[seg(READ_ONLY, 9), seg(ACTIVE, 0), seg(ACTIVE, 0)],
-                &[1728, 5000, 300]
-            ),
-            5000 - 256
-        );
-        // segment 0 was freed, reused, written past where it stood and closed,
-        // all between two readings: its age tells
-        assert_eq!(
-            m.update(
-                &[seg(READ_ONLY, 12), seg(ACTIVE, 0), seg(ACTIVE, 0)],
-                &[2000, 5000, 300]
-            ),
-            2000
-        );
-        // reused and still being written, standing lower than it stood
-        assert_eq!(
-            m.update(
-                &[seg(READ_ONLY, 12), seg(ACTIVE, 0), seg(ACTIVE, 0)],
-                &[2000, 128, 300]
-            ),
-            128
-        );
-        assert_eq!(m.allocated_bytes, 600 + 428 + 256 + 4744 + 2000 + 128);
+    fn a_total_of_estimates_is_rounded_once() {
+        // three sessions with a third of a read each are one read, not none
+        let table = SessionIoTable::default();
+        for n in [1, 2, 3] {
+            table.session(n).sampled_read(0, false, 1.0 / 3.0, 300);
+        }
+        let mut rows = [SessionIoRow::default(); SESSION_CAP];
+        table.rows(&mut rows);
+        assert_eq!(rows[1].counts.cold_reads, 0);
+        let sum = table.totals().0;
+        assert_eq!(sum.cold_reads, 1);
+        assert_eq!(sum.cold_read_bytes, 300);
+        assert_eq!(sum.read_samples, 3);
     }
 }

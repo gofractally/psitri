@@ -2,8 +2,8 @@
 //! are moved together, so that what is hot lies in few segments and what is
 //! cold is left alone.
 //!
-//! Nothing is counted. A read of an object draws a random number against the
-//! store's *difficulty* ([`crate::mapped_memory::cache_difficulty`]); an object
+//! No object's reads are counted. A read of an object draws a random number
+//! against the store's *difficulty* ([`crate::mapped_memory::cache_difficulty`]); an object
 //! that is read often wins the draw often. The first win sets a bit in the
 //! object's control block, a second win before the decay has cleared that bit
 //! sets another and puts the object's address on the reading session's queue
@@ -21,6 +21,8 @@
 //! reader has loaded anyway, tried once: a word that another thread changed
 //! meanwhile is left for the next read, which is only more randomness. The
 //! queue is the session's own (one producer). Nothing waits, nothing loops.
+//! (A read that wins is also where the store measures which segments its
+//! reads go to: [`crate::session_io`] says what that adds to it.)
 //!
 //! The draw comes before every other condition (the C++ asks first whether
 //! the object lies below its segment's modify boundary, which reads the
@@ -105,30 +107,40 @@ impl<'a> SessionCache<'a> {
             return;
         }
         let random = self.next() ^ address.0 as u64;
+        let difficulty = alloc.cache_difficulty_now();
         if size > cache_difficulty::MAX_CACHEABLE_OBJECT_SIZE as usize
-            || !cache_difficulty::should_cache(alloc.cache_difficulty_now(), random, size as u32)
+            || !cache_difficulty::should_cache(difficulty, random, size as u32)
         {
             return;
         }
-        self.won(alloc, address, word, size as u32);
+        self.won(alloc, address, word, size as u32, difficulty);
     }
 
-    /// The draw was won (rare: the difficulty sees to that).
+    /// The draw was won against `difficulty` (rare: the difficulty sees to
+    /// that).
     #[cold]
     #[inline(never)]
-    fn won(&self, alloc: &Allocator, address: PtrAddress, word: ControlBlockData, size: u32) {
+    fn won(
+        &self,
+        alloc: &Allocator,
+        address: PtrAddress,
+        word: ControlBlockData,
+        size: u32,
+        difficulty: u64,
+    ) {
         if word.is_custom() {
             return;
         }
         // The measurement of gofractally/psitri#63, here because this read has
-        // left the fast path already: it stands for one over its chance of
-        // winning reads of an object that lay in a pinned segment, or in
-        // another one ([`crate::session_io`]).
+        // left the fast path already: it stands for one over the chance it
+        // had of winning (against the difficulty it was drawn against) reads
+        // of an object that lay in a pinned segment, or in another one
+        // ([`crate::session_io`], which says what this costs the read).
         let segment = word.loc().segment();
         self.io.sampled_read(
             segment,
             alloc.segment_is_pinned(segment),
-            crate::session_io::reads_per_win(alloc.cache_difficulty_now(), size),
+            crate::session_io::reads_per_win(difficulty, size),
             size as u64,
         );
         // Only an object below its segment's modify boundary: one that a

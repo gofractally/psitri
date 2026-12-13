@@ -253,7 +253,7 @@ fn pass(alloc: &Allocator, ses: &mut AllocatorSession<'_>, ids: &mut [PtrAddress
 
 /// `allocator::release_loop`.
 pub(crate) fn release_loop(alloc: &Allocator, thread: &ThreadControl) {
-    let Ok(mut ses) = AllocatorSession::new(alloc) else {
+    let Ok(mut ses) = AllocatorSession::new_of_kind(alloc, crate::SessionKind::Background) else {
         return; // every session number is taken: releasers destroy for themselves
     };
     ses.set_background();
@@ -297,7 +297,7 @@ pub(crate) fn drain_stopped(alloc: &Allocator) -> crate::Result<()> {
     if state.pending(queued_now) == 0 {
         return Ok(());
     }
-    let mut ses = AllocatorSession::new(alloc)?;
+    let mut ses = AllocatorSession::new_of_kind(alloc, crate::SessionKind::Background)?;
     ses.set_background();
     let mut ids = [PtrAddress(0); BATCH];
     while pass(alloc, &mut ses, &mut ids) {}

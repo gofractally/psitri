@@ -1,11 +1,11 @@
 //! The sessions' I/O counters at the level of the engine and its allocator
 //! (gofractally/psitri#63): reads that win the read cache's draw are counted
 //! as hot or cold by where their object lay, and by segment; sessions are
-//! counted by what they are for; and the allocation meter measures what was
-//! written from the segments' allocation positions.
+//! counted by what they are for; and what the sessions allocate is counted,
+//! the compactor's apart from the users'.
 mod common;
 use common::*;
-use sal::{AllocMeter, ReadCacheSettings, SegmentHealth, SessionIoRow, SessionKind};
+use sal::{ReadCacheSettings, SegmentHealth, SessionIoRow, SessionKind};
 use sal_art_ref::{Database, OpenMode, OpenOptions};
 use std::path::Path;
 
@@ -254,56 +254,57 @@ fn sessions_are_counted_by_what_they_are_for() {
 }
 
 #[test]
-fn the_meter_measures_what_was_allocated_from_the_positions() {
-    let scratch = Scratch::new("io-meter");
+fn what_the_sessions_allocate_is_counted_and_told_apart() {
+    let scratch = Scratch::new("io-allocated");
     let db = open(&scratch.path().join("db"), 0);
     let reader = db.health_reader();
-    let reading = |meter: &mut AllocMeter| {
-        let count = db.health().segment_count as usize;
-        let mut map = vec![SegmentHealth::default(); count];
-        let mut positions = vec![0u32; count];
-        assert_eq!(reader.segments(&mut map), Some(count));
-        assert_eq!(reader.segment_alloc_positions(&mut positions), Some(count));
-        (meter.update(&map, &positions), positions)
-    };
-    let mut meter = AllocMeter::new();
+    assert_eq!(db.health().io.allocated_bytes, 0);
     fill(&db, 500);
-    let (first, before) = reading(&mut meter);
-    assert_eq!(
-        first, 0,
-        "the first reading only notes where the segments stand"
-    );
-    assert!(before.iter().any(|pos| *pos != 0));
+    let before = db.health().io;
+    assert!(before.allocated_bytes > 500 * (12 + 24));
 
     // 4,000 keys of 12 bytes with values of 24: the objects that hold them,
     // the copies of the nodes above them, a sync header for each commit
     fill(&db, 4000);
-    let (advance, after) = reading(&mut meter);
+    let after = db.health();
+    let advance = after.io.allocated_bytes - before.allocated_bytes;
     let user = 4000 * (12 + 24);
     assert!(
         advance > user && advance < 64 * user,
         "{advance} bytes allocated for {user} bytes of keys and values"
     );
-    // (no segment was given out again here: the advance is the positions')
-    let by_position: u64 = after
-        .iter()
-        .zip(before.iter().chain(std::iter::repeat(&0)))
-        .map(|(after, before)| (*after - *before) as u64)
-        .sum();
-    assert_eq!(advance, by_position);
-    assert_eq!(meter.allocated_bytes, advance);
-    // every byte a sync closed was allocated: the store's own count of them
-    // (which rounds each closed segment up to its end) is not below
-    assert!(db.health().bytes_written >= advance);
+    // (this crate's types count no user bytes by themselves: the public
+    // interface does)
+    assert_eq!(after.io.user_write_bytes, 0);
+    // no compactor here: all of it by the writers' sessions
+    assert_eq!(after.io.background_allocated_bytes, 0);
+    // every byte allocated was synced when its session ended: the store's
+    // own count of the bytes its syncs closed (which rounds each closed
+    // segment up to its end) is not below
+    assert!(
+        after.bytes_written >= after.io.allocated_bytes,
+        "{} synced, {} allocated",
+        after.bytes_written,
+        after.io.allocated_bytes
+    );
+    // nothing is written: nothing moves
+    read(&db, 4000, 1000);
+    assert_eq!(db.health().io.allocated_bytes, after.io.allocated_bytes);
 
-    let (idle, _) = reading(&mut meter);
-    assert_eq!(idle, 0);
+    // what the compactor copies is a background session's
+    let stats = db.compact_now(0).unwrap();
+    assert!(stats.bytes_moved > 0, "{stats:?}");
+    let compacted = db.health().io;
+    assert!(compacted.background_allocated_bytes >= stats.bytes_moved);
+    assert_eq!(
+        compacted.allocated_bytes - compacted.background_allocated_bytes,
+        after.io.allocated_bytes
+    );
 
-    // the handle outlives the store: positions are no longer read, the
-    // sessions' counters still are
+    // the handle outlives the store, and the sessions' counters with it
     drop(db);
-    let mut positions = [0u32; 4];
-    assert_eq!(reader.segment_alloc_positions(&mut positions), None);
     let mut rows = [SessionIoRow::default(); 64];
     assert_eq!(reader.session_io(&mut rows), 64);
+    let by_rows: u64 = rows.iter().map(|row| row.counts.allocated_bytes).sum();
+    assert_eq!(by_rows, compacted.allocated_bytes);
 }

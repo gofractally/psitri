@@ -90,14 +90,15 @@ pub(super) struct OwnedSession {
 }
 
 impl OwnedSession {
-    /// A new session of `db` (one of the allocator's 64).
-    pub(super) fn new(db: Arc<sa::Database>) -> Result<Self> {
+    /// A new session of `db` (one of the allocator's 64), that the store's
+    /// health figures count as one for `kind`.
+    pub(super) fn new(db: Arc<sa::Database>, kind: sal::SessionKind) -> Result<Self> {
         // SAFETY: the pointer is to the `Database` inside the `Arc` this value
         // keeps in `db` until after `state` (the only holder of the reference
         // made here) has been dropped: see the module documentation. The
         // reference is shared, as are all other accesses through other `Arc`s.
         let borrowed: &'static sa::Database = unsafe { &*Arc::as_ptr(&db) };
-        let ws = borrowed.start_write_session()?;
+        let ws = borrowed.start_session_for(kind)?;
         Ok(OwnedSession {
             state: Some(State {
                 ws,

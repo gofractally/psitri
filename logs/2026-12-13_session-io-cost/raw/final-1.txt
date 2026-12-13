@@ -1,0 +1,2207 @@
+== rounds.txt
+round 1 16:06:03 load { 11.32 8.98 7.50 }
+round 2 16:08:13 load { 7.11 8.26 7.42 }
+round 3 16:11:51 load { 8.59 8.27 7.61 }
+round 4 16:14:47 load { 6.32 7.58 7.45 }
+round 5 16:18:08 load { 8.21 7.71 7.52 }
+round 6 16:20:25 load { 8.28 8.13 7.72 }
+round 7 16:22:41 load { 8.71 8.42 7.90 }
+round 8 16:24:56 load { 8.49 8.45 7.98 }
+round 9 16:27:09 load { 8.82 8.57 8.09 }
+done 16:29:20 load { 8.14 8.65 8.21 }
+== round-1/A-get_cache.txt
+round 0 off: 206.4 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 202.2 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 206.5 ns/op (48000000 value bytes, backlog 48)
+round 0 on, every draw wins: 210.7 ns/op (48000000 value bytes, backlog 29341)
+round 1 off: 204.7 ns/op (48000000 value bytes, backlog 29341)
+round 1 on, no draw wins: 207.7 ns/op (48000000 value bytes, backlog 29341)
+round 1 on, initial difficulty: 205.4 ns/op (48000000 value bytes, backlog 29345)
+round 1 on, every draw wins: 209.9 ns/op (48000000 value bytes, backlog 30610)
+round 2 off: 214.2 ns/op (48000000 value bytes, backlog 30610)
+round 2 on, no draw wins: 204.0 ns/op (48000000 value bytes, backlog 30610)
+round 2 on, initial difficulty: 205.8 ns/op (48000000 value bytes, backlog 30611)
+round 2 on, every draw wins: 208.3 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 204.7 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 204.7 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 204.5 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 210.9 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 201.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 205.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 204.9 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 207.9 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 201.7 ns/op (+0.0% vs off)
+best on, no draw wins: 202.2 ns/op (+0.2% vs off)
+best on, initial difficulty: 204.5 ns/op (+1.4% vs off)
+best on, every draw wins: 207.9 ns/op (+3.1% vs off)
+== round-1/A-readers.txt
+get_root  1 thread(s):   5288712 reads/s per thread,    5288712 in all
+get_root  2 thread(s):   2001712 reads/s per thread,    4003423 in all
+get_root  4 thread(s):   1016762 reads/s per thread,    4067046 in all
+get_root  8 thread(s):    269124 reads/s per thread,    2152988 in all
+shared    1 thread(s):  11555078 reads/s per thread,   11555078 in all
+shared    2 thread(s):  11442987 reads/s per thread,   22885974 in all
+shared    4 thread(s):  11278517 reads/s per thread,   45114067 in all
+shared    8 thread(s):  11343069 reads/s per thread,   90744552 in all
+cursor    1 thread(s):   1823759 reads/s per thread,    1823759 in all
+cursor    2 thread(s):   1653985 reads/s per thread,    3307969 in all
+cursor    4 thread(s):   1362772 reads/s per thread,    5451088 in all
+cursor    8 thread(s):    648943 reads/s per thread,    5191542 in all
+== round-1/A-scan.txt
+write   psitri::big::Transaction      717.0 ns/key
+scan    psitri::big::Cursor             39.4 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            44.7 ns/key  (1000000 keys)
+get     psitri::big::Tree              326.8 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.1 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              290.8 ns/key  (1000000 found)
+== round-1/A-write.txt
+rust write: 1000000 inserts in 0.555 s (1801769/s), 1000000 gets in 0.122 s (8202506/s), found 1000000
+== round-1/A-writers.txt
+insert 1 thread(s):   1871587 ops/s per thread,    1871587 in all
+update 1 thread(s):   2018069 ops/s per thread,    2018069 in all
+get    1 thread(s):  10797472 ops/s per thread,   10797472 in all
+insert 2 thread(s):   1558744 ops/s per thread,    3117488 in all
+update 2 thread(s):   1631401 ops/s per thread,    3262803 in all
+get    2 thread(s):  10389122 ops/s per thread,   20778244 in all
+insert 4 thread(s):   1251574 ops/s per thread,    5006297 in all
+update 4 thread(s):   1003925 ops/s per thread,    4015700 in all
+get    4 thread(s):   7731387 ops/s per thread,   30925549 in all
+insert 8 thread(s):    581160 ops/s per thread,    4649276 in all
+update 8 thread(s):    396451 ops/s per thread,    3171607 in all
+get    8 thread(s):   4141143 ops/s per thread,   33129144 in all
+== round-1/A1-get_cache.txt
+round 0 off: 208.3 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 205.9 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 203.7 ns/op (48000000 value bytes, backlog 61)
+round 0 on, every draw wins: 207.2 ns/op (48000000 value bytes, backlog 29393)
+round 1 off: 204.2 ns/op (48000000 value bytes, backlog 29393)
+round 1 on, no draw wins: 203.0 ns/op (48000000 value bytes, backlog 29393)
+round 1 on, initial difficulty: 203.4 ns/op (48000000 value bytes, backlog 29395)
+round 1 on, every draw wins: 204.9 ns/op (48000000 value bytes, backlog 30611)
+round 2 off: 207.6 ns/op (48000000 value bytes, backlog 30611)
+round 2 on, no draw wins: 203.1 ns/op (48000000 value bytes, backlog 30611)
+round 2 on, initial difficulty: 200.7 ns/op (48000000 value bytes, backlog 30611)
+round 2 on, every draw wins: 204.9 ns/op (48000000 value bytes, backlog 30657)
+round 3 off: 201.1 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, no draw wins: 199.2 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, initial difficulty: 201.6 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, every draw wins: 201.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 202.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 200.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 202.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 204.3 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 201.1 ns/op (+0.0% vs off)
+best on, no draw wins: 199.2 ns/op (-1.0% vs off)
+best on, initial difficulty: 200.7 ns/op (-0.2% vs off)
+best on, every draw wins: 201.7 ns/op (+0.3% vs off)
+== round-1/A1-readers.txt
+get_root  1 thread(s):   5204234 reads/s per thread,    5204234 in all
+get_root  2 thread(s):   2050723 reads/s per thread,    4101446 in all
+get_root  4 thread(s):   1019849 reads/s per thread,    4079397 in all
+get_root  8 thread(s):    271195 reads/s per thread,    2169558 in all
+shared    1 thread(s):  12153625 reads/s per thread,   12153625 in all
+shared    2 thread(s):  12038142 reads/s per thread,   24076284 in all
+shared    4 thread(s):  11730639 reads/s per thread,   46922555 in all
+shared    8 thread(s):  11822053 reads/s per thread,   94576420 in all
+cursor    1 thread(s):   1813532 reads/s per thread,    1813532 in all
+cursor    2 thread(s):   1671226 reads/s per thread,    3342452 in all
+cursor    4 thread(s):   1360485 reads/s per thread,    5441941 in all
+cursor    8 thread(s):    621862 reads/s per thread,    4974897 in all
+== round-1/A1-scan.txt
+write   psitri::big::Transaction      579.0 ns/key
+scan    psitri::big::Cursor             36.4 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            41.5 ns/key  (1000000 keys)
+get     psitri::big::Tree              302.6 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             23.0 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              291.3 ns/key  (1000000 found)
+== round-1/A1-write.txt
+rust write: 1000000 inserts in 0.558 s (1792405/s), 1000000 gets in 0.123 s (8117762/s), found 1000000
+== round-1/A1-writers.txt
+insert 1 thread(s):   1838785 ops/s per thread,    1838785 in all
+update 1 thread(s):   2042100 ops/s per thread,    2042100 in all
+get    1 thread(s):  11017204 ops/s per thread,   11017204 in all
+insert 2 thread(s):   1590458 ops/s per thread,    3180917 in all
+update 2 thread(s):   1628599 ops/s per thread,    3257198 in all
+get    2 thread(s):  10603607 ops/s per thread,   21207214 in all
+insert 4 thread(s):   1281710 ops/s per thread,    5126841 in all
+update 4 thread(s):   1022307 ops/s per thread,    4089226 in all
+get    4 thread(s):   9653786 ops/s per thread,   38615142 in all
+insert 8 thread(s):    540652 ops/s per thread,    4325216 in all
+update 8 thread(s):    456119 ops/s per thread,    3648953 in all
+get    8 thread(s):   9191282 ops/s per thread,   73530260 in all
+== round-1/R-get_cache.txt
+round 0 off: 209.2 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 201.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 201.6 ns/op (48000000 value bytes, backlog 55)
+round 0 on, every draw wins: 204.2 ns/op (48000000 value bytes, backlog 29412)
+round 1 off: 199.1 ns/op (48000000 value bytes, backlog 29412)
+round 1 on, no draw wins: 197.2 ns/op (48000000 value bytes, backlog 29412)
+round 1 on, initial difficulty: 197.4 ns/op (48000000 value bytes, backlog 29418)
+round 1 on, every draw wins: 204.0 ns/op (48000000 value bytes, backlog 30622)
+round 2 off: 198.8 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, no draw wins: 200.6 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, initial difficulty: 198.4 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, every draw wins: 206.3 ns/op (48000000 value bytes, backlog 30655)
+round 3 off: 198.6 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, no draw wins: 201.6 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, initial difficulty: 200.4 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, every draw wins: 204.7 ns/op (48000000 value bytes, backlog 30655)
+round 4 off: 200.6 ns/op (48000000 value bytes, backlog 30655)
+round 4 on, no draw wins: 200.1 ns/op (48000000 value bytes, backlog 30655)
+round 4 on, initial difficulty: 200.1 ns/op (48000000 value bytes, backlog 30655)
+round 4 on, every draw wins: 207.1 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 198.6 ns/op (+0.0% vs off)
+best on, no draw wins: 197.2 ns/op (-0.7% vs off)
+best on, initial difficulty: 197.4 ns/op (-0.6% vs off)
+best on, every draw wins: 204.0 ns/op (+2.7% vs off)
+== round-1/R-readers.txt
+get_root  1 thread(s):   5534628 reads/s per thread,    5534628 in all
+get_root  2 thread(s):   2020802 reads/s per thread,    4041603 in all
+get_root  4 thread(s):   1008426 reads/s per thread,    4033705 in all
+get_root  8 thread(s):    264479 reads/s per thread,    2115830 in all
+shared    1 thread(s):  11364955 reads/s per thread,   11364955 in all
+shared    2 thread(s):  11102863 reads/s per thread,   22205726 in all
+shared    4 thread(s):  11035398 reads/s per thread,   44141592 in all
+shared    8 thread(s):   8502769 reads/s per thread,   68022155 in all
+cursor    1 thread(s):   1813887 reads/s per thread,    1813887 in all
+cursor    2 thread(s):   1673173 reads/s per thread,    3346347 in all
+cursor    4 thread(s):   1406331 reads/s per thread,    5625325 in all
+cursor    8 thread(s):    667988 reads/s per thread,    5343905 in all
+== round-1/R-scan.txt
+write   psitri::big::Transaction      561.5 ns/key
+scan    psitri::big::Cursor             36.5 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            41.9 ns/key  (1000000 keys)
+get     psitri::big::Tree              297.3 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.3 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              287.3 ns/key  (1000000 found)
+== round-1/R-write.txt
+rust write: 1000000 inserts in 0.562 s (1779115/s), 1000000 gets in 0.123 s (8122971/s), found 1000000
+== round-1/R-writers.txt
+insert 1 thread(s):   1738873 ops/s per thread,    1738873 in all
+update 1 thread(s):   2013299 ops/s per thread,    2013299 in all
+get    1 thread(s):  10901978 ops/s per thread,   10901978 in all
+insert 2 thread(s):   1586127 ops/s per thread,    3172253 in all
+update 2 thread(s):   1626904 ops/s per thread,    3253808 in all
+get    2 thread(s):  10496512 ops/s per thread,   20993025 in all
+insert 4 thread(s):   1259254 ops/s per thread,    5037017 in all
+update 4 thread(s):   1015536 ops/s per thread,    4062143 in all
+get    4 thread(s):   9635300 ops/s per thread,   38541200 in all
+insert 8 thread(s):    540980 ops/s per thread,    4327839 in all
+update 8 thread(s):    459617 ops/s per thread,    3676940 in all
+get    8 thread(s):   9375915 ops/s per thread,   75007319 in all
+== round-1/R1-get_cache.txt
+round 0 off: 215.9 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 208.5 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 211.8 ns/op (48000000 value bytes, backlog 57)
+round 0 on, every draw wins: 214.3 ns/op (48000000 value bytes, backlog 29421)
+round 1 off: 209.2 ns/op (48000000 value bytes, backlog 29421)
+round 1 on, no draw wins: 205.9 ns/op (48000000 value bytes, backlog 29421)
+round 1 on, initial difficulty: 203.0 ns/op (48000000 value bytes, backlog 29424)
+round 1 on, every draw wins: 209.1 ns/op (48000000 value bytes, backlog 30612)
+round 2 off: 201.6 ns/op (48000000 value bytes, backlog 30612)
+round 2 on, no draw wins: 205.1 ns/op (48000000 value bytes, backlog 30612)
+round 2 on, initial difficulty: 203.4 ns/op (48000000 value bytes, backlog 30612)
+round 2 on, every draw wins: 208.8 ns/op (48000000 value bytes, backlog 30657)
+round 3 off: 203.5 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, no draw wins: 207.6 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, initial difficulty: 208.4 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, every draw wins: 218.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 204.5 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 209.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 204.8 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 211.1 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 201.6 ns/op (+0.0% vs off)
+best on, no draw wins: 205.1 ns/op (+1.8% vs off)
+best on, initial difficulty: 203.0 ns/op (+0.7% vs off)
+best on, every draw wins: 208.8 ns/op (+3.6% vs off)
+== round-1/R1-readers.txt
+get_root  1 thread(s):   5350348 reads/s per thread,    5350348 in all
+get_root  2 thread(s):   2030575 reads/s per thread,    4061150 in all
+get_root  4 thread(s):   1039697 reads/s per thread,    4158786 in all
+get_root  8 thread(s):    267398 reads/s per thread,    2139182 in all
+shared    1 thread(s):  11766581 reads/s per thread,   11766581 in all
+shared    2 thread(s):  11645899 reads/s per thread,   23291797 in all
+shared    4 thread(s):  11540387 reads/s per thread,   46161548 in all
+shared    8 thread(s):  11519079 reads/s per thread,   92152632 in all
+cursor    1 thread(s):   1836803 reads/s per thread,    1836803 in all
+cursor    2 thread(s):   1691581 reads/s per thread,    3383162 in all
+cursor    4 thread(s):   1413141 reads/s per thread,    5652564 in all
+cursor    8 thread(s):    673847 reads/s per thread,    5390778 in all
+== round-1/R1-scan.txt
+write   psitri::big::Transaction      590.8 ns/key
+scan    psitri::big::Cursor             37.5 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            43.1 ns/key  (1000000 keys)
+get     psitri::big::Tree              329.5 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             23.3 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              295.7 ns/key  (1000000 found)
+== round-1/R1-write.txt
+rust write: 1000000 inserts in 0.566 s (1768130/s), 1000000 gets in 0.125 s (8010577/s), found 1000000
+== round-1/R1-writers.txt
+insert 1 thread(s):   1689435 ops/s per thread,    1689435 in all
+update 1 thread(s):   2021736 ops/s per thread,    2021736 in all
+get    1 thread(s):  10724622 ops/s per thread,   10724622 in all
+insert 2 thread(s):   1603244 ops/s per thread,    3206488 in all
+update 2 thread(s):   1614130 ops/s per thread,    3228259 in all
+get    2 thread(s):  10273469 ops/s per thread,   20546938 in all
+insert 4 thread(s):   1245196 ops/s per thread,    4980785 in all
+update 4 thread(s):   1007185 ops/s per thread,    4028741 in all
+get    4 thread(s):   9476998 ops/s per thread,   37907993 in all
+insert 8 thread(s):    558671 ops/s per thread,    4469372 in all
+update 8 thread(s):    475362 ops/s per thread,    3802896 in all
+get    8 thread(s):   6757968 ops/s per thread,   54063743 in all
+== round-2/A-get_cache.txt
+round 0 off: 689.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 662.5 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 683.8 ns/op (48000000 value bytes, backlog 35)
+round 0 on, every draw wins: 690.3 ns/op (48000000 value bytes, backlog 29360)
+round 1 off: 667.8 ns/op (48000000 value bytes, backlog 29360)
+round 1 on, no draw wins: 662.5 ns/op (48000000 value bytes, backlog 29360)
+round 1 on, initial difficulty: 668.5 ns/op (48000000 value bytes, backlog 29361)
+round 1 on, every draw wins: 741.0 ns/op (48000000 value bytes, backlog 30616)
+round 2 off: 717.5 ns/op (48000000 value bytes, backlog 30616)
+round 2 on, no draw wins: 707.8 ns/op (48000000 value bytes, backlog 30616)
+round 2 on, initial difficulty: 678.5 ns/op (48000000 value bytes, backlog 30616)
+round 2 on, every draw wins: 722.7 ns/op (48000000 value bytes, backlog 30655)
+round 3 off: 662.8 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, no draw wins: 673.7 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, initial difficulty: 662.3 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, every draw wins: 688.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 684.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 673.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 710.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 721.5 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 662.8 ns/op (+0.0% vs off)
+best on, no draw wins: 662.5 ns/op (-0.0% vs off)
+best on, initial difficulty: 662.3 ns/op (-0.1% vs off)
+best on, every draw wins: 688.4 ns/op (+3.9% vs off)
+== round-2/A-readers.txt
+get_root  1 thread(s):    704463 reads/s per thread,     704463 in all
+get_root  2 thread(s):    307141 reads/s per thread,     614282 in all
+get_root  4 thread(s):    145566 reads/s per thread,     582265 in all
+get_root  8 thread(s):     47341 reads/s per thread,     378727 in all
+shared    1 thread(s):   1960449 reads/s per thread,    1960449 in all
+shared    2 thread(s):   1960013 reads/s per thread,    3920025 in all
+shared    4 thread(s):   1787224 reads/s per thread,    7148898 in all
+shared    8 thread(s):   1787049 reads/s per thread,   14296396 in all
+cursor    1 thread(s):    325849 reads/s per thread,     325849 in all
+cursor    2 thread(s):    278159 reads/s per thread,     556317 in all
+cursor    4 thread(s):    215378 reads/s per thread,     861514 in all
+cursor    8 thread(s):    116829 reads/s per thread,     934629 in all
+== round-2/A-scan.txt
+write   psitri::big::Transaction     3005.2 ns/key
+scan    psitri::big::Cursor            190.0 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it           229.3 ns/key  (1000000 keys)
+get     psitri::big::Tree             1451.7 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             95.7 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree             1324.0 ns/key  (1000000 found)
+== round-2/A-write.txt
+rust write: 1000000 inserts in 2.683 s (372687/s), 1000000 gets in 0.646 s (1547492/s), found 1000000
+== round-2/A-writers.txt
+insert 1 thread(s):    353658 ops/s per thread,     353658 in all
+update 1 thread(s):    392353 ops/s per thread,     392353 in all
+get    1 thread(s):   1945737 ops/s per thread,    1945737 in all
+insert 2 thread(s):    273077 ops/s per thread,     546154 in all
+update 2 thread(s):    280734 ops/s per thread,     561467 in all
+get    2 thread(s):   1816391 ops/s per thread,    3632782 in all
+insert 4 thread(s):    211939 ops/s per thread,     847756 in all
+update 4 thread(s):    216166 ops/s per thread,     864662 in all
+get    4 thread(s):   1603190 ops/s per thread,    6412761 in all
+insert 8 thread(s):    105212 ops/s per thread,     841696 in all
+update 8 thread(s):     55036 ops/s per thread,     440289 in all
+get    8 thread(s):   1600616 ops/s per thread,   12804926 in all
+== round-2/A1-get_cache.txt
+round 0 off: 764.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 703.0 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 681.7 ns/op (48000000 value bytes, backlog 56)
+round 0 on, every draw wins: 704.3 ns/op (48000000 value bytes, backlog 28631)
+round 1 off: 704.4 ns/op (48000000 value bytes, backlog 28631)
+round 1 on, no draw wins: 676.0 ns/op (48000000 value bytes, backlog 28631)
+round 1 on, initial difficulty: 675.0 ns/op (48000000 value bytes, backlog 28636)
+round 1 on, every draw wins: 704.2 ns/op (48000000 value bytes, backlog 30581)
+round 2 off: 703.2 ns/op (48000000 value bytes, backlog 30581)
+round 2 on, no draw wins: 678.7 ns/op (48000000 value bytes, backlog 30581)
+round 2 on, initial difficulty: 670.5 ns/op (48000000 value bytes, backlog 30581)
+round 2 on, every draw wins: 716.5 ns/op (48000000 value bytes, backlog 30655)
+round 3 off: 676.4 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, no draw wins: 680.3 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, initial difficulty: 676.7 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, every draw wins: 697.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 704.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 676.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 681.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 711.9 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 676.4 ns/op (+0.0% vs off)
+best on, no draw wins: 676.0 ns/op (-0.1% vs off)
+best on, initial difficulty: 670.5 ns/op (-0.9% vs off)
+best on, every draw wins: 697.7 ns/op (+3.1% vs off)
+== round-2/A1-readers.txt
+get_root  1 thread(s):   5292494 reads/s per thread,    5292494 in all
+get_root  2 thread(s):   2027866 reads/s per thread,    4055731 in all
+get_root  4 thread(s):   1022877 reads/s per thread,    4091508 in all
+get_root  8 thread(s):    271187 reads/s per thread,    2169495 in all
+shared    1 thread(s):  12068479 reads/s per thread,   12068479 in all
+shared    2 thread(s):  11995091 reads/s per thread,   23990182 in all
+shared    4 thread(s):  11877963 reads/s per thread,   47511853 in all
+shared    8 thread(s):  10527244 reads/s per thread,   84217950 in all
+cursor    1 thread(s):   1710255 reads/s per thread,    1710255 in all
+cursor    2 thread(s):   1741019 reads/s per thread,    3482038 in all
+cursor    4 thread(s):   1325584 reads/s per thread,    5302335 in all
+cursor    8 thread(s):    447312 reads/s per thread,    3578494 in all
+== round-2/A1-scan.txt
+write   psitri::big::Transaction     3456.1 ns/key
+scan    psitri::big::Cursor            202.5 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it           235.4 ns/key  (1000000 keys)
+get     psitri::big::Tree             1510.2 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor            105.6 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree             1330.1 ns/key  (1000000 found)
+== round-2/A1-write.txt
+rust write: 1000000 inserts in 2.715 s (368332/s), 1000000 gets in 0.496 s (2017320/s), found 1000000
+== round-2/A1-writers.txt
+insert 1 thread(s):   1130240 ops/s per thread,    1130240 in all
+update 1 thread(s):    646260 ops/s per thread,     646260 in all
+get    1 thread(s):   1989089 ops/s per thread,    1989089 in all
+insert 2 thread(s):    274801 ops/s per thread,     549602 in all
+update 2 thread(s):    283031 ops/s per thread,     566063 in all
+get    2 thread(s):   1861064 ops/s per thread,    3722128 in all
+insert 4 thread(s):    207500 ops/s per thread,     830000 in all
+update 4 thread(s):    208965 ops/s per thread,     835859 in all
+get    4 thread(s):   1627758 ops/s per thread,    6511031 in all
+insert 8 thread(s):    105415 ops/s per thread,     843321 in all
+update 8 thread(s):     96638 ops/s per thread,     773104 in all
+get    8 thread(s):   1570338 ops/s per thread,   12562706 in all
+== round-2/R-get_cache.txt
+round 0 off: 206.0 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 204.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 202.4 ns/op (48000000 value bytes, backlog 46)
+round 0 on, every draw wins: 206.1 ns/op (48000000 value bytes, backlog 29374)
+round 1 off: 201.6 ns/op (48000000 value bytes, backlog 29374)
+round 1 on, no draw wins: 198.2 ns/op (48000000 value bytes, backlog 29374)
+round 1 on, initial difficulty: 202.9 ns/op (48000000 value bytes, backlog 29382)
+round 1 on, every draw wins: 205.0 ns/op (48000000 value bytes, backlog 30610)
+round 2 off: 198.2 ns/op (48000000 value bytes, backlog 30610)
+round 2 on, no draw wins: 200.4 ns/op (48000000 value bytes, backlog 30610)
+round 2 on, initial difficulty: 201.1 ns/op (48000000 value bytes, backlog 30610)
+round 2 on, every draw wins: 206.9 ns/op (48000000 value bytes, backlog 30655)
+round 3 off: 204.1 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, no draw wins: 203.8 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, initial difficulty: 201.7 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, every draw wins: 209.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 199.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 205.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 202.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 215.7 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 198.2 ns/op (+0.0% vs off)
+best on, no draw wins: 198.2 ns/op (-0.0% vs off)
+best on, initial difficulty: 201.1 ns/op (+1.5% vs off)
+best on, every draw wins: 205.0 ns/op (+3.4% vs off)
+== round-2/R-readers.txt
+get_root  1 thread(s):    716710 reads/s per thread,     716710 in all
+get_root  2 thread(s):    298573 reads/s per thread,     597146 in all
+get_root  4 thread(s):    144999 reads/s per thread,     579997 in all
+get_root  8 thread(s):    158114 reads/s per thread,    1264911 in all
+shared    1 thread(s):  11321336 reads/s per thread,   11321336 in all
+shared    2 thread(s):  11271527 reads/s per thread,   22543054 in all
+shared    4 thread(s):   9690900 reads/s per thread,   38763602 in all
+shared    8 thread(s):   5349421 reads/s per thread,   42795364 in all
+cursor    1 thread(s):    839859 reads/s per thread,     839859 in all
+cursor    2 thread(s):   1251565 reads/s per thread,    2503131 in all
+cursor    4 thread(s):   1272290 reads/s per thread,    5089160 in all
+cursor    8 thread(s):    459082 reads/s per thread,    3672652 in all
+== round-2/R-scan.txt
+write   psitri::big::Transaction      919.1 ns/key
+scan    psitri::big::Cursor             41.9 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            47.6 ns/key  (1000000 keys)
+get     psitri::big::Tree              342.6 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.6 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              282.2 ns/key  (1000000 found)
+== round-2/R-write.txt
+rust write: 1000000 inserts in 0.559 s (1789281/s), 1000000 gets in 0.123 s (8146064/s), found 1000000
+== round-2/R-writers.txt
+insert 1 thread(s):   1042843 ops/s per thread,    1042843 in all
+update 1 thread(s):   1632379 ops/s per thread,    1632379 in all
+get    1 thread(s):  10477568 ops/s per thread,   10477568 in all
+insert 2 thread(s):   1533620 ops/s per thread,    3067240 in all
+update 2 thread(s):   1614133 ops/s per thread,    3228266 in all
+get    2 thread(s):   9446569 ops/s per thread,   18893138 in all
+insert 4 thread(s):    902998 ops/s per thread,    3611994 in all
+update 4 thread(s):    691024 ops/s per thread,    2764098 in all
+get    4 thread(s):   4506017 ops/s per thread,   18024069 in all
+insert 8 thread(s):    263468 ops/s per thread,    2107745 in all
+update 8 thread(s):     89216 ops/s per thread,     713731 in all
+get    8 thread(s):   5960406 ops/s per thread,   47683251 in all
+== round-2/R1-get_cache.txt
+round 0 off: 715.3 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 678.7 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 684.9 ns/op (48000000 value bytes, backlog 53)
+round 0 on, every draw wins: 722.0 ns/op (48000000 value bytes, backlog 29444)
+round 1 off: 694.7 ns/op (48000000 value bytes, backlog 29444)
+round 1 on, no draw wins: 688.9 ns/op (48000000 value bytes, backlog 29444)
+round 1 on, initial difficulty: 706.9 ns/op (48000000 value bytes, backlog 29448)
+round 1 on, every draw wins: 716.8 ns/op (48000000 value bytes, backlog 30618)
+round 2 off: 705.4 ns/op (48000000 value bytes, backlog 30618)
+round 2 on, no draw wins: 707.8 ns/op (48000000 value bytes, backlog 30618)
+round 2 on, initial difficulty: 710.7 ns/op (48000000 value bytes, backlog 30619)
+round 2 on, every draw wins: 708.6 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 681.7 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 684.9 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 681.2 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 723.9 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 685.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 675.5 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 703.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 713.2 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 681.7 ns/op (+0.0% vs off)
+best on, no draw wins: 675.5 ns/op (-0.9% vs off)
+best on, initial difficulty: 681.2 ns/op (-0.1% vs off)
+best on, every draw wins: 708.6 ns/op (+3.9% vs off)
+== round-2/R1-readers.txt
+get_root  1 thread(s):    729955 reads/s per thread,     729955 in all
+get_root  2 thread(s):    313720 reads/s per thread,     627440 in all
+get_root  4 thread(s):    150588 reads/s per thread,     602352 in all
+get_root  8 thread(s):     47591 reads/s per thread,     380725 in all
+shared    1 thread(s):   2159063 reads/s per thread,    2159063 in all
+shared    2 thread(s):   2075371 reads/s per thread,    4150742 in all
+shared    4 thread(s):   1869977 reads/s per thread,    7479908 in all
+shared    8 thread(s):   1935390 reads/s per thread,   15483119 in all
+cursor    1 thread(s):    321131 reads/s per thread,     321131 in all
+cursor    2 thread(s):    308640 reads/s per thread,     617281 in all
+cursor    4 thread(s):    222319 reads/s per thread,     889274 in all
+cursor    8 thread(s):    123080 reads/s per thread,     984642 in all
+== round-2/R1-scan.txt
+write   psitri::big::Transaction     3228.1 ns/key
+scan    psitri::big::Cursor            209.6 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it           240.7 ns/key  (1000000 keys)
+get     psitri::big::Tree             1514.1 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor            106.4 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree             1362.9 ns/key  (1000000 found)
+== round-2/R1-write.txt
+rust write: 1000000 inserts in 2.726 s (366876/s), 1000000 gets in 0.507 s (1971341/s), found 1000000
+== round-2/R1-writers.txt
+insert 1 thread(s):    353291 ops/s per thread,     353291 in all
+update 1 thread(s):    388064 ops/s per thread,     388064 in all
+get    1 thread(s):   1947291 ops/s per thread,    1947291 in all
+insert 2 thread(s):    273601 ops/s per thread,     547202 in all
+update 2 thread(s):    277958 ops/s per thread,     555917 in all
+get    2 thread(s):   1859242 ops/s per thread,    3718484 in all
+insert 4 thread(s):    206783 ops/s per thread,     827130 in all
+update 4 thread(s):    211471 ops/s per thread,     845882 in all
+get    4 thread(s):   1595226 ops/s per thread,    6380906 in all
+insert 8 thread(s):    106187 ops/s per thread,     849497 in all
+update 8 thread(s):     96079 ops/s per thread,     768632 in all
+get    8 thread(s):   1567081 ops/s per thread,   12536648 in all
+== round-3/A-get_cache.txt
+round 0 off: 206.9 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 206.4 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 200.8 ns/op (48000000 value bytes, backlog 44)
+round 0 on, every draw wins: 207.9 ns/op (48000000 value bytes, backlog 29346)
+round 1 off: 195.7 ns/op (48000000 value bytes, backlog 29346)
+round 1 on, no draw wins: 198.0 ns/op (48000000 value bytes, backlog 29346)
+round 1 on, initial difficulty: 191.5 ns/op (48000000 value bytes, backlog 29352)
+round 1 on, every draw wins: 201.4 ns/op (48000000 value bytes, backlog 30620)
+round 2 off: 191.0 ns/op (48000000 value bytes, backlog 30620)
+round 2 on, no draw wins: 193.8 ns/op (48000000 value bytes, backlog 30620)
+round 2 on, initial difficulty: 200.6 ns/op (48000000 value bytes, backlog 30620)
+round 2 on, every draw wins: 196.1 ns/op (48000000 value bytes, backlog 30656)
+round 3 off: 194.7 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, no draw wins: 192.4 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, initial difficulty: 194.1 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, every draw wins: 198.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 203.0 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 206.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 198.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 221.8 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 191.0 ns/op (+0.0% vs off)
+best on, no draw wins: 192.4 ns/op (+0.7% vs off)
+best on, initial difficulty: 191.5 ns/op (+0.2% vs off)
+best on, every draw wins: 196.1 ns/op (+2.7% vs off)
+== round-3/A-readers.txt
+get_root  1 thread(s):   5737598 reads/s per thread,    5737598 in all
+get_root  2 thread(s):   1995441 reads/s per thread,    3990881 in all
+get_root  4 thread(s):   1009310 reads/s per thread,    4037239 in all
+get_root  8 thread(s):    266958 reads/s per thread,    2135664 in all
+shared    1 thread(s):  11325347 reads/s per thread,   11325347 in all
+shared    2 thread(s):  11324926 reads/s per thread,   22649853 in all
+shared    4 thread(s):  10226610 reads/s per thread,   40906439 in all
+shared    8 thread(s):   5962267 reads/s per thread,   47698133 in all
+cursor    1 thread(s):    867071 reads/s per thread,     867071 in all
+cursor    2 thread(s):   1367372 reads/s per thread,    2734744 in all
+cursor    4 thread(s):   1239288 reads/s per thread,    4957153 in all
+cursor    8 thread(s):    407597 reads/s per thread,    3260776 in all
+== round-3/A-scan.txt
+write   psitri::big::Transaction      886.2 ns/key
+scan    psitri::big::Cursor             41.2 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            48.8 ns/key  (1000000 keys)
+get     psitri::big::Tree              320.7 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             22.0 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              286.6 ns/key  (1000000 found)
+== round-3/A-write.txt
+rust write: 1000000 inserts in 0.555 s (1803131/s), 1000000 gets in 0.121 s (8290817/s), found 1000000
+== round-3/A-writers.txt
+insert 1 thread(s):    938678 ops/s per thread,     938678 in all
+update 1 thread(s):   1509267 ops/s per thread,    1509267 in all
+get    1 thread(s):  10247732 ops/s per thread,   10247732 in all
+insert 2 thread(s):   1576768 ops/s per thread,    3153536 in all
+update 2 thread(s):   1603735 ops/s per thread,    3207470 in all
+get    2 thread(s):   9231295 ops/s per thread,   18462590 in all
+insert 4 thread(s):   1121613 ops/s per thread,    4486451 in all
+update 4 thread(s):    711563 ops/s per thread,    2846252 in all
+get    4 thread(s):   3907353 ops/s per thread,   15629413 in all
+insert 8 thread(s):    304632 ops/s per thread,    2437056 in all
+update 8 thread(s):    269858 ops/s per thread,    2158866 in all
+get    8 thread(s):   3993930 ops/s per thread,   31951443 in all
+== round-3/A1-get_cache.txt
+round 0 off: 748.4 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 713.6 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 710.1 ns/op (48000000 value bytes, backlog 50)
+round 0 on, every draw wins: 726.1 ns/op (48000000 value bytes, backlog 29339)
+round 1 off: 711.7 ns/op (48000000 value bytes, backlog 29339)
+round 1 on, no draw wins: 721.3 ns/op (48000000 value bytes, backlog 29339)
+round 1 on, initial difficulty: 711.1 ns/op (48000000 value bytes, backlog 29343)
+round 1 on, every draw wins: 722.8 ns/op (48000000 value bytes, backlog 30622)
+round 2 off: 548.0 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, no draw wins: 201.4 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, initial difficulty: 194.9 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, every draw wins: 198.5 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 196.7 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 196.9 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 198.1 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 198.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 195.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 193.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 194.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 199.7 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 195.7 ns/op (+0.0% vs off)
+best on, no draw wins: 193.6 ns/op (-1.1% vs off)
+best on, initial difficulty: 194.1 ns/op (-0.8% vs off)
+best on, every draw wins: 198.1 ns/op (+1.2% vs off)
+== round-3/A1-readers.txt
+get_root  1 thread(s):    697864 reads/s per thread,     697864 in all
+get_root  2 thread(s):    312163 reads/s per thread,     624326 in all
+get_root  4 thread(s):    144450 reads/s per thread,     577799 in all
+get_root  8 thread(s):     46248 reads/s per thread,     369981 in all
+shared    1 thread(s):   2109738 reads/s per thread,    2109738 in all
+shared    2 thread(s):   2079310 reads/s per thread,    4158619 in all
+shared    4 thread(s):   1864822 reads/s per thread,    7459289 in all
+shared    8 thread(s):   1922402 reads/s per thread,   15379216 in all
+cursor    1 thread(s):    337506 reads/s per thread,     337506 in all
+cursor    2 thread(s):    317101 reads/s per thread,     634201 in all
+cursor    4 thread(s):    218918 reads/s per thread,     875671 in all
+cursor    8 thread(s):    118008 reads/s per thread,     944064 in all
+== round-3/A1-scan.txt
+write   psitri::big::Transaction     3139.6 ns/key
+scan    psitri::big::Cursor            194.2 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it           225.8 ns/key  (1000000 keys)
+get     psitri::big::Tree             1462.4 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor            105.5 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree             1326.0 ns/key  (1000000 found)
+== round-3/A1-write.txt
+rust write: 1000000 inserts in 2.707 s (369383/s), 1000000 gets in 0.508 s (1969218/s), found 1000000
+== round-3/A1-writers.txt
+insert 1 thread(s):    352386 ops/s per thread,     352386 in all
+update 1 thread(s):    386142 ops/s per thread,     386142 in all
+get    1 thread(s):   2005727 ops/s per thread,    2005727 in all
+insert 2 thread(s):    278053 ops/s per thread,     556107 in all
+update 2 thread(s):    276299 ops/s per thread,     552598 in all
+get    2 thread(s):   1883948 ops/s per thread,    3767895 in all
+insert 4 thread(s):    205294 ops/s per thread,     821175 in all
+update 4 thread(s):    205504 ops/s per thread,     822016 in all
+get    4 thread(s):   1633106 ops/s per thread,    6532423 in all
+insert 8 thread(s):    105487 ops/s per thread,     843899 in all
+update 8 thread(s):     94693 ops/s per thread,     757546 in all
+get    8 thread(s):   1589938 ops/s per thread,   12719500 in all
+== round-3/R-get_cache.txt
+round 0 off: 688.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 652.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 661.7 ns/op (48000000 value bytes, backlog 38)
+round 0 on, every draw wins: 686.7 ns/op (48000000 value bytes, backlog 29381)
+round 1 off: 662.8 ns/op (48000000 value bytes, backlog 29381)
+round 1 on, no draw wins: 666.5 ns/op (48000000 value bytes, backlog 29381)
+round 1 on, initial difficulty: 673.3 ns/op (48000000 value bytes, backlog 29384)
+round 1 on, every draw wins: 686.1 ns/op (48000000 value bytes, backlog 30612)
+round 2 off: 662.4 ns/op (48000000 value bytes, backlog 30612)
+round 2 on, no draw wins: 663.7 ns/op (48000000 value bytes, backlog 30612)
+round 2 on, initial difficulty: 664.7 ns/op (48000000 value bytes, backlog 30612)
+round 2 on, every draw wins: 693.8 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 660.0 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 660.8 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 666.9 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 694.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 668.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 663.9 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 671.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 719.2 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 660.0 ns/op (+0.0% vs off)
+best on, no draw wins: 652.8 ns/op (-1.1% vs off)
+best on, initial difficulty: 661.7 ns/op (+0.3% vs off)
+best on, every draw wins: 686.1 ns/op (+4.0% vs off)
+== round-3/R-readers.txt
+get_root  1 thread(s):   5565186 reads/s per thread,    5565186 in all
+get_root  2 thread(s):   2007619 reads/s per thread,    4015239 in all
+get_root  4 thread(s):   1020337 reads/s per thread,    4081348 in all
+get_root  8 thread(s):    378891 reads/s per thread,    3031124 in all
+shared    1 thread(s):  10521654 reads/s per thread,   10521654 in all
+shared    2 thread(s):  10772711 reads/s per thread,   21545422 in all
+shared    4 thread(s):   8361061 reads/s per thread,   33444242 in all
+shared    8 thread(s):   4016032 reads/s per thread,   32128259 in all
+cursor    1 thread(s):    850580 reads/s per thread,     850580 in all
+cursor    2 thread(s):   1237777 reads/s per thread,    2475555 in all
+cursor    4 thread(s):   1117877 reads/s per thread,    4471509 in all
+cursor    8 thread(s):    437222 reads/s per thread,    3497777 in all
+== round-3/R-scan.txt
+write   psitri::big::Transaction     2981.4 ns/key
+scan    psitri::big::Cursor            189.3 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it           218.3 ns/key  (1000000 keys)
+get     psitri::big::Tree             1459.9 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             95.2 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree             1337.0 ns/key  (1000000 found)
+== round-3/R-write.txt
+rust write: 1000000 inserts in 2.692 s (371445/s), 1000000 gets in 0.504 s (1985622/s), found 1000000
+== round-3/R-writers.txt
+insert 1 thread(s):    390075 ops/s per thread,     390075 in all
+update 1 thread(s):    338114 ops/s per thread,     338114 in all
+get    1 thread(s):   1937669 ops/s per thread,    1937669 in all
+insert 2 thread(s):    279463 ops/s per thread,     558927 in all
+update 2 thread(s):    279350 ops/s per thread,     558700 in all
+get    2 thread(s):   1865512 ops/s per thread,    3731024 in all
+insert 4 thread(s):    205187 ops/s per thread,     820749 in all
+update 4 thread(s):    207121 ops/s per thread,     828486 in all
+get    4 thread(s):   1593166 ops/s per thread,    6372664 in all
+insert 8 thread(s):    105449 ops/s per thread,     843595 in all
+update 8 thread(s):     95912 ops/s per thread,     767293 in all
+get    8 thread(s):   1584722 ops/s per thread,   12677777 in all
+== round-3/R1-get_cache.txt
+round 0 off: 210.5 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 207.7 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 209.0 ns/op (48000000 value bytes, backlog 40)
+round 0 on, every draw wins: 213.2 ns/op (48000000 value bytes, backlog 29328)
+round 1 off: 203.3 ns/op (48000000 value bytes, backlog 29328)
+round 1 on, no draw wins: 207.0 ns/op (48000000 value bytes, backlog 29328)
+round 1 on, initial difficulty: 211.5 ns/op (48000000 value bytes, backlog 29335)
+round 1 on, every draw wins: 213.8 ns/op (48000000 value bytes, backlog 30598)
+round 2 off: 208.0 ns/op (48000000 value bytes, backlog 30598)
+round 2 on, no draw wins: 204.3 ns/op (48000000 value bytes, backlog 30598)
+round 2 on, initial difficulty: 215.3 ns/op (48000000 value bytes, backlog 30598)
+round 2 on, every draw wins: 212.3 ns/op (48000000 value bytes, backlog 30655)
+round 3 off: 207.3 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, no draw wins: 204.4 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, initial difficulty: 205.7 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, every draw wins: 208.2 ns/op (48000000 value bytes, backlog 30656)
+round 4 off: 202.3 ns/op (48000000 value bytes, backlog 30656)
+round 4 on, no draw wins: 204.6 ns/op (48000000 value bytes, backlog 30656)
+round 4 on, initial difficulty: 206.2 ns/op (48000000 value bytes, backlog 30656)
+round 4 on, every draw wins: 208.8 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 202.3 ns/op (+0.0% vs off)
+best on, no draw wins: 204.3 ns/op (+1.0% vs off)
+best on, initial difficulty: 205.7 ns/op (+1.7% vs off)
+best on, every draw wins: 208.2 ns/op (+2.9% vs off)
+== round-3/R1-readers.txt
+get_root  1 thread(s):   5417671 reads/s per thread,    5417671 in all
+get_root  2 thread(s):   2052800 reads/s per thread,    4105601 in all
+get_root  4 thread(s):   1039012 reads/s per thread,    4156049 in all
+get_root  8 thread(s):    436569 reads/s per thread,    3492550 in all
+shared    1 thread(s):  11748204 reads/s per thread,   11748204 in all
+shared    2 thread(s):  11584534 reads/s per thread,   23169068 in all
+shared    4 thread(s):  10604908 reads/s per thread,   42419633 in all
+shared    8 thread(s):   6317049 reads/s per thread,   50536389 in all
+cursor    1 thread(s):    901908 reads/s per thread,     901908 in all
+cursor    2 thread(s):   1407028 reads/s per thread,    2814055 in all
+cursor    4 thread(s):   1190940 reads/s per thread,    4763760 in all
+cursor    8 thread(s):    425260 reads/s per thread,    3402078 in all
+== round-3/R1-scan.txt
+write   psitri::big::Transaction      962.7 ns/key
+scan    psitri::big::Cursor             43.7 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            50.1 ns/key  (1000000 keys)
+get     psitri::big::Tree              339.7 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             23.7 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              289.8 ns/key  (1000000 found)
+== round-3/R1-write.txt
+rust write: 1000000 inserts in 0.562 s (1780770/s), 1000000 gets in 0.123 s (8127259/s), found 1000000
+== round-3/R1-writers.txt
+insert 1 thread(s):   1046223 ops/s per thread,    1046223 in all
+update 1 thread(s):   1586386 ops/s per thread,    1586386 in all
+get    1 thread(s):  10397882 ops/s per thread,   10397882 in all
+insert 2 thread(s):   1555965 ops/s per thread,    3111930 in all
+update 2 thread(s):   1599946 ops/s per thread,    3199892 in all
+get    2 thread(s):   9439205 ops/s per thread,   18878411 in all
+insert 4 thread(s):    866847 ops/s per thread,    3467388 in all
+update 4 thread(s):    420794 ops/s per thread,    1683177 in all
+get    4 thread(s):   6642876 ops/s per thread,   26571503 in all
+insert 8 thread(s):    345309 ops/s per thread,    2762469 in all
+update 8 thread(s):    238581 ops/s per thread,    1908645 in all
+get    8 thread(s):   2796582 ops/s per thread,   22372658 in all
+== round-4/A-get_cache.txt
+round 0 off: 204.5 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 196.7 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 201.9 ns/op (48000000 value bytes, backlog 48)
+round 0 on, every draw wins: 201.5 ns/op (48000000 value bytes, backlog 29330)
+round 1 off: 196.1 ns/op (48000000 value bytes, backlog 29330)
+round 1 on, no draw wins: 196.4 ns/op (48000000 value bytes, backlog 29330)
+round 1 on, initial difficulty: 208.8 ns/op (48000000 value bytes, backlog 29335)
+round 1 on, every draw wins: 205.3 ns/op (48000000 value bytes, backlog 30622)
+round 2 off: 197.7 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, no draw wins: 196.4 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, initial difficulty: 198.0 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, every draw wins: 198.2 ns/op (48000000 value bytes, backlog 30655)
+round 3 off: 196.6 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, no draw wins: 196.9 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, initial difficulty: 196.4 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, every draw wins: 203.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 195.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 197.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 198.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 199.9 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 195.3 ns/op (+0.0% vs off)
+best on, no draw wins: 196.4 ns/op (+0.6% vs off)
+best on, initial difficulty: 196.4 ns/op (+0.6% vs off)
+best on, every draw wins: 198.2 ns/op (+1.5% vs off)
+== round-4/A-readers.txt
+get_root  1 thread(s):   5526720 reads/s per thread,    5526720 in all
+get_root  2 thread(s):   2030592 reads/s per thread,    4061183 in all
+get_root  4 thread(s):   1014064 reads/s per thread,    4056256 in all
+get_root  8 thread(s):    268930 reads/s per thread,    2151442 in all
+shared    1 thread(s):  11410762 reads/s per thread,   11410762 in all
+shared    2 thread(s):  11275869 reads/s per thread,   22551738 in all
+shared    4 thread(s):  11260199 reads/s per thread,   45040794 in all
+shared    8 thread(s):  11257830 reads/s per thread,   90062638 in all
+cursor    1 thread(s):   1834885 reads/s per thread,    1834885 in all
+cursor    2 thread(s):   1536838 reads/s per thread,    3073676 in all
+cursor    4 thread(s):   1327626 reads/s per thread,    5310505 in all
+cursor    8 thread(s):    643718 reads/s per thread,    5149742 in all
+== round-4/A-scan.txt
+write   psitri::big::Transaction      576.1 ns/key
+scan    psitri::big::Cursor             35.7 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            42.9 ns/key  (1000000 keys)
+get     psitri::big::Tree              297.4 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.3 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              284.1 ns/key  (1000000 found)
+== round-4/A-write.txt
+rust write: 1000000 inserts in 0.555 s (1801413/s), 1000000 gets in 0.123 s (8100935/s), found 1000000
+== round-4/A-writers.txt
+insert 1 thread(s):   1870544 ops/s per thread,    1870544 in all
+update 1 thread(s):   2006037 ops/s per thread,    2006037 in all
+get    1 thread(s):  10807176 ops/s per thread,   10807176 in all
+insert 2 thread(s):   1584758 ops/s per thread,    3169516 in all
+update 2 thread(s):   1644907 ops/s per thread,    3289815 in all
+get    2 thread(s):  10538509 ops/s per thread,   21077018 in all
+insert 4 thread(s):    897878 ops/s per thread,    3591513 in all
+update 4 thread(s):    844819 ops/s per thread,    3379274 in all
+get    4 thread(s):   9703425 ops/s per thread,   38813700 in all
+insert 8 thread(s):    579153 ops/s per thread,    4633227 in all
+update 8 thread(s):    482794 ops/s per thread,    3862351 in all
+get    8 thread(s):   9419039 ops/s per thread,   75352315 in all
+== round-4/A1-get_cache.txt
+round 0 off: 693.2 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 679.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 685.7 ns/op (48000000 value bytes, backlog 44)
+round 0 on, every draw wins: 704.3 ns/op (48000000 value bytes, backlog 29322)
+round 1 off: 686.4 ns/op (48000000 value bytes, backlog 29322)
+round 1 on, no draw wins: 685.5 ns/op (48000000 value bytes, backlog 29322)
+round 1 on, initial difficulty: 684.9 ns/op (48000000 value bytes, backlog 29324)
+round 1 on, every draw wins: 702.5 ns/op (48000000 value bytes, backlog 30622)
+round 2 off: 695.0 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, no draw wins: 749.4 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, initial difficulty: 722.1 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, every draw wins: 743.3 ns/op (48000000 value bytes, backlog 30656)
+round 3 off: 700.8 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, no draw wins: 683.7 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, initial difficulty: 655.3 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, every draw wins: 681.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 659.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 659.9 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 658.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 680.5 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 659.6 ns/op (+0.0% vs off)
+best on, no draw wins: 659.9 ns/op (+0.0% vs off)
+best on, initial difficulty: 655.3 ns/op (-0.6% vs off)
+best on, every draw wins: 680.5 ns/op (+3.2% vs off)
+== round-4/A1-readers.txt
+get_root  1 thread(s):    655977 reads/s per thread,     655977 in all
+get_root  2 thread(s):    312432 reads/s per thread,     624865 in all
+get_root  4 thread(s):    152361 reads/s per thread,     609446 in all
+get_root  8 thread(s):     47669 reads/s per thread,     381354 in all
+shared    1 thread(s):   2061672 reads/s per thread,    2061672 in all
+shared    2 thread(s):   2093174 reads/s per thread,    4186347 in all
+shared    4 thread(s):   1868664 reads/s per thread,    7474656 in all
+shared    8 thread(s):   1595165 reads/s per thread,   12761317 in all
+cursor    1 thread(s):    319327 reads/s per thread,     319327 in all
+cursor    2 thread(s):    313316 reads/s per thread,     626632 in all
+cursor    4 thread(s):    210706 reads/s per thread,     842823 in all
+cursor    8 thread(s):    105903 reads/s per thread,     847226 in all
+== round-4/A1-scan.txt
+write   psitri::big::Transaction     3117.4 ns/key
+scan    psitri::big::Cursor            190.4 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it           223.2 ns/key  (1000000 keys)
+get     psitri::big::Tree             1452.8 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor            106.5 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree             1332.2 ns/key  (1000000 found)
+== round-4/A1-write.txt
+rust write: 1000000 inserts in 2.678 s (373367/s), 1000000 gets in 0.504 s (1984748/s), found 1000000
+== round-4/A1-writers.txt
+insert 1 thread(s):    353128 ops/s per thread,     353128 in all
+update 1 thread(s):    389322 ops/s per thread,     389322 in all
+get    1 thread(s):   1978482 ops/s per thread,    1978482 in all
+insert 2 thread(s):    272065 ops/s per thread,     544131 in all
+update 2 thread(s):    274482 ops/s per thread,     548964 in all
+get    2 thread(s):   1878973 ops/s per thread,    3757946 in all
+insert 4 thread(s):    211842 ops/s per thread,     847369 in all
+update 4 thread(s):    170101 ops/s per thread,     680405 in all
+get    4 thread(s):   1616754 ops/s per thread,    6467015 in all
+insert 8 thread(s):    106096 ops/s per thread,     848772 in all
+update 8 thread(s):     96434 ops/s per thread,     771474 in all
+get    8 thread(s):   1525450 ops/s per thread,   12203602 in all
+== round-4/R-get_cache.txt
+round 0 off: 684.0 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 649.7 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 660.1 ns/op (48000000 value bytes, backlog 55)
+round 0 on, every draw wins: 677.3 ns/op (48000000 value bytes, backlog 29384)
+round 1 off: 652.4 ns/op (48000000 value bytes, backlog 29384)
+round 1 on, no draw wins: 652.8 ns/op (48000000 value bytes, backlog 29384)
+round 1 on, initial difficulty: 657.9 ns/op (48000000 value bytes, backlog 29389)
+round 1 on, every draw wins: 684.4 ns/op (48000000 value bytes, backlog 30618)
+round 2 off: 662.2 ns/op (48000000 value bytes, backlog 30618)
+round 2 on, no draw wins: 651.5 ns/op (48000000 value bytes, backlog 30618)
+round 2 on, initial difficulty: 662.1 ns/op (48000000 value bytes, backlog 30618)
+round 2 on, every draw wins: 691.5 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 652.5 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 654.8 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 676.2 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 684.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 659.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 669.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 663.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 682.4 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 652.4 ns/op (+0.0% vs off)
+best on, no draw wins: 649.7 ns/op (-0.4% vs off)
+best on, initial difficulty: 657.9 ns/op (+0.8% vs off)
+best on, every draw wins: 677.3 ns/op (+3.8% vs off)
+== round-4/R-readers.txt
+get_root  1 thread(s):   5604922 reads/s per thread,    5604922 in all
+get_root  2 thread(s):   2041256 reads/s per thread,    4082511 in all
+get_root  4 thread(s):   1021732 reads/s per thread,    4086929 in all
+get_root  8 thread(s):    272555 reads/s per thread,    2180439 in all
+shared    1 thread(s):  11239102 reads/s per thread,   11239102 in all
+shared    2 thread(s):  11303500 reads/s per thread,   22607001 in all
+shared    4 thread(s):  11109346 reads/s per thread,   44437385 in all
+shared    8 thread(s):   8742961 reads/s per thread,   69943691 in all
+cursor    1 thread(s):   1322710 reads/s per thread,    1322710 in all
+cursor    2 thread(s):   1521732 reads/s per thread,    3043464 in all
+cursor    4 thread(s):    217839 reads/s per thread,     871357 in all
+cursor    8 thread(s):    121313 reads/s per thread,     970502 in all
+== round-4/R-scan.txt
+write   psitri::big::Transaction     3033.0 ns/key
+scan    psitri::big::Cursor            199.6 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it           221.6 ns/key  (1000000 keys)
+get     psitri::big::Tree             1528.9 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             95.5 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree             1370.0 ns/key  (1000000 found)
+== round-4/R-write.txt
+rust write: 1000000 inserts in 2.805 s (356445/s), 1000000 gets in 0.497 s (2011676/s), found 1000000
+== round-4/R-writers.txt
+insert 1 thread(s):    353775 ops/s per thread,     353775 in all
+update 1 thread(s):    387199 ops/s per thread,     387199 in all
+get    1 thread(s):   1981413 ops/s per thread,    1981413 in all
+insert 2 thread(s):    274577 ops/s per thread,     549154 in all
+update 2 thread(s):    277573 ops/s per thread,     555147 in all
+get    2 thread(s):   1831963 ops/s per thread,    3663925 in all
+insert 4 thread(s):    206440 ops/s per thread,     825759 in all
+update 4 thread(s):    176054 ops/s per thread,     704217 in all
+get    4 thread(s):   1620074 ops/s per thread,    6480295 in all
+insert 8 thread(s):     99118 ops/s per thread,     792947 in all
+update 8 thread(s):     90252 ops/s per thread,     722017 in all
+get    8 thread(s):   1578721 ops/s per thread,   12629771 in all
+== round-4/R1-get_cache.txt
+round 0 off: 702.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 677.1 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 677.6 ns/op (48000000 value bytes, backlog 45)
+round 0 on, every draw wins: 699.6 ns/op (48000000 value bytes, backlog 29425)
+round 1 off: 676.6 ns/op (48000000 value bytes, backlog 29425)
+round 1 on, no draw wins: 594.2 ns/op (48000000 value bytes, backlog 29425)
+round 1 on, initial difficulty: 192.4 ns/op (48000000 value bytes, backlog 29427)
+round 1 on, every draw wins: 200.9 ns/op (48000000 value bytes, backlog 30618)
+round 2 off: 193.4 ns/op (48000000 value bytes, backlog 30618)
+round 2 on, no draw wins: 192.9 ns/op (48000000 value bytes, backlog 30618)
+round 2 on, initial difficulty: 195.6 ns/op (48000000 value bytes, backlog 30618)
+round 2 on, every draw wins: 198.8 ns/op (48000000 value bytes, backlog 30656)
+round 3 off: 196.5 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, no draw wins: 192.3 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, initial difficulty: 194.5 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, every draw wins: 197.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 194.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 192.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 195.0 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 198.2 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 193.4 ns/op (+0.0% vs off)
+best on, no draw wins: 192.3 ns/op (-0.6% vs off)
+best on, initial difficulty: 192.4 ns/op (-0.5% vs off)
+best on, every draw wins: 197.2 ns/op (+2.0% vs off)
+== round-4/R1-readers.txt
+get_root  1 thread(s):    689297 reads/s per thread,     689297 in all
+get_root  2 thread(s):    306257 reads/s per thread,     612514 in all
+get_root  4 thread(s):    145374 reads/s per thread,     581498 in all
+get_root  8 thread(s):     46927 reads/s per thread,     375418 in all
+shared    1 thread(s):   2051806 reads/s per thread,    2051806 in all
+shared    2 thread(s):   1896685 reads/s per thread,    3793370 in all
+shared    4 thread(s):   1829190 reads/s per thread,    7316761 in all
+shared    8 thread(s):   1863626 reads/s per thread,   14909007 in all
+cursor    1 thread(s):    328314 reads/s per thread,     328314 in all
+cursor    2 thread(s):    309757 reads/s per thread,     619515 in all
+cursor    4 thread(s):    245728 reads/s per thread,     982911 in all
+cursor    8 thread(s):    121034 reads/s per thread,     968273 in all
+== round-4/R1-scan.txt
+write   psitri::big::Transaction     3199.5 ns/key
+scan    psitri::big::Cursor            197.5 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it           234.0 ns/key  (1000000 keys)
+get     psitri::big::Tree             1453.7 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor            105.7 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree             1336.9 ns/key  (1000000 found)
+== round-4/R1-write.txt
+rust write: 1000000 inserts in 2.688 s (372007/s), 1000000 gets in 0.505 s (1979900/s), found 1000000
+== round-4/R1-writers.txt
+insert 1 thread(s):    353185 ops/s per thread,     353185 in all
+update 1 thread(s):    385834 ops/s per thread,     385834 in all
+get    1 thread(s):   1975819 ops/s per thread,    1975819 in all
+insert 2 thread(s):    274393 ops/s per thread,     548786 in all
+update 2 thread(s):    270083 ops/s per thread,     540167 in all
+get    2 thread(s):   1853365 ops/s per thread,    3706729 in all
+insert 4 thread(s):    203334 ops/s per thread,     813336 in all
+update 4 thread(s):    208331 ops/s per thread,     833324 in all
+get    4 thread(s):   1617328 ops/s per thread,    6469312 in all
+insert 8 thread(s):    100700 ops/s per thread,     805601 in all
+update 8 thread(s):     93234 ops/s per thread,     745872 in all
+get    8 thread(s):   1582493 ops/s per thread,   12659947 in all
+== round-5/A-get_cache.txt
+round 0 off: 213.6 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 200.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 195.3 ns/op (48000000 value bytes, backlog 56)
+round 0 on, every draw wins: 196.3 ns/op (48000000 value bytes, backlog 29410)
+round 1 off: 192.0 ns/op (48000000 value bytes, backlog 29410)
+round 1 on, no draw wins: 197.7 ns/op (48000000 value bytes, backlog 29410)
+round 1 on, initial difficulty: 198.1 ns/op (48000000 value bytes, backlog 29415)
+round 1 on, every draw wins: 206.8 ns/op (48000000 value bytes, backlog 30620)
+round 2 off: 205.0 ns/op (48000000 value bytes, backlog 30620)
+round 2 on, no draw wins: 318.6 ns/op (48000000 value bytes, backlog 30620)
+round 2 on, initial difficulty: 306.7 ns/op (48000000 value bytes, backlog 30620)
+round 2 on, every draw wins: 208.4 ns/op (48000000 value bytes, backlog 30656)
+round 3 off: 200.7 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, no draw wins: 201.1 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, initial difficulty: 208.8 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, every draw wins: 207.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 204.5 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 208.8 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 208.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 216.6 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 192.0 ns/op (+0.0% vs off)
+best on, no draw wins: 197.7 ns/op (+3.0% vs off)
+best on, initial difficulty: 195.3 ns/op (+1.7% vs off)
+best on, every draw wins: 196.3 ns/op (+2.3% vs off)
+== round-5/A-readers.txt
+get_root  1 thread(s):   4469344 reads/s per thread,    4469344 in all
+get_root  2 thread(s):   1359652 reads/s per thread,    2719303 in all
+get_root  4 thread(s):    419196 reads/s per thread,    1676784 in all
+get_root  8 thread(s):    270792 reads/s per thread,    2166336 in all
+shared    1 thread(s):   4999734 reads/s per thread,    4999734 in all
+shared    2 thread(s):   6393129 reads/s per thread,   12786257 in all
+shared    4 thread(s):   6985096 reads/s per thread,   27940384 in all
+shared    8 thread(s):   4074957 reads/s per thread,   32599655 in all
+cursor    1 thread(s):    753975 reads/s per thread,     753975 in all
+cursor    2 thread(s):    736771 reads/s per thread,    1473541 in all
+cursor    4 thread(s):    685154 reads/s per thread,    2740617 in all
+cursor    8 thread(s):    256201 reads/s per thread,    2049609 in all
+== round-5/A-scan.txt
+write   psitri::big::Transaction     1066.9 ns/key
+scan    psitri::big::Cursor             49.3 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            57.2 ns/key  (1000000 keys)
+get     psitri::big::Tree              402.4 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             24.0 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              324.9 ns/key  (1000000 found)
+== round-5/A-write.txt
+rust write: 1000000 inserts in 0.571 s (1752550/s), 1000000 gets in 0.124 s (8062958/s), found 1000000
+== round-5/A-writers.txt
+insert 1 thread(s):    871488 ops/s per thread,     871488 in all
+update 1 thread(s):    955409 ops/s per thread,     955409 in all
+get    1 thread(s):   5502209 ops/s per thread,    5502209 in all
+insert 2 thread(s):   1129666 ops/s per thread,    2259333 in all
+update 2 thread(s):   1227035 ops/s per thread,    2454070 in all
+get    2 thread(s):   7138399 ops/s per thread,   14276799 in all
+insert 4 thread(s):    818363 ops/s per thread,    3273453 in all
+update 4 thread(s):    292169 ops/s per thread,    1168675 in all
+get    4 thread(s):   4053438 ops/s per thread,   16213753 in all
+insert 8 thread(s):    184507 ops/s per thread,    1476052 in all
+update 8 thread(s):    166209 ops/s per thread,    1329676 in all
+get    8 thread(s):   1476979 ops/s per thread,   11815834 in all
+== round-5/A1-get_cache.txt
+round 0 off: 276.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 235.3 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 256.8 ns/op (48000000 value bytes, backlog 49)
+round 0 on, every draw wins: 217.4 ns/op (48000000 value bytes, backlog 29393)
+round 1 off: 228.2 ns/op (48000000 value bytes, backlog 29393)
+round 1 on, no draw wins: 204.3 ns/op (48000000 value bytes, backlog 29393)
+round 1 on, initial difficulty: 203.3 ns/op (48000000 value bytes, backlog 29395)
+round 1 on, every draw wins: 208.2 ns/op (48000000 value bytes, backlog 30622)
+round 2 off: 206.3 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, no draw wins: 207.0 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, initial difficulty: 209.3 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, every draw wins: 286.0 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 315.8 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 211.8 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 210.9 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 216.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 213.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 220.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 240.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 335.4 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 206.3 ns/op (+0.0% vs off)
+best on, no draw wins: 204.3 ns/op (-1.0% vs off)
+best on, initial difficulty: 203.3 ns/op (-1.4% vs off)
+best on, every draw wins: 208.2 ns/op (+0.9% vs off)
+== round-5/A1-readers.txt
+get_root  1 thread(s):   4026069 reads/s per thread,    4026069 in all
+get_root  2 thread(s):   1298254 reads/s per thread,    2596508 in all
+get_root  4 thread(s):    529933 reads/s per thread,    2119733 in all
+get_root  8 thread(s):    111449 reads/s per thread,     891592 in all
+shared    1 thread(s):   5358995 reads/s per thread,    5358995 in all
+shared    2 thread(s):   7325447 reads/s per thread,   14650893 in all
+shared    4 thread(s):   7253761 reads/s per thread,   29015045 in all
+shared    8 thread(s):   3792168 reads/s per thread,   30337347 in all
+cursor    1 thread(s):    806962 reads/s per thread,     806962 in all
+cursor    2 thread(s):    742559 reads/s per thread,    1485119 in all
+cursor    4 thread(s):    715918 reads/s per thread,    2863673 in all
+cursor    8 thread(s):    308048 reads/s per thread,    2464385 in all
+== round-5/A1-scan.txt
+write   psitri::big::Transaction     1051.2 ns/key
+scan    psitri::big::Cursor             49.6 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            58.3 ns/key  (1000000 keys)
+get     psitri::big::Tree              373.6 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             27.2 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              334.7 ns/key  (1000000 found)
+== round-5/A1-write.txt
+rust write: 1000000 inserts in 0.613 s (1631477/s), 1000000 gets in 0.135 s (7408253/s), found 1000000
+== round-5/A1-writers.txt
+insert 1 thread(s):    618358 ops/s per thread,     618358 in all
+update 1 thread(s):    862777 ops/s per thread,     862777 in all
+get    1 thread(s):   5133992 ops/s per thread,    5133992 in all
+insert 2 thread(s):    972169 ops/s per thread,    1944338 in all
+update 2 thread(s):   1098013 ops/s per thread,    2196027 in all
+get    2 thread(s):   6982094 ops/s per thread,   13964188 in all
+insert 4 thread(s):    789656 ops/s per thread,    3158625 in all
+update 4 thread(s):    475528 ops/s per thread,    1902112 in all
+get    4 thread(s):   2474653 ops/s per thread,    9898612 in all
+insert 8 thread(s):    191004 ops/s per thread,    1528028 in all
+update 8 thread(s):    185361 ops/s per thread,    1482885 in all
+get    8 thread(s):   1651338 ops/s per thread,   13210704 in all
+== round-5/R-get_cache.txt
+round 0 off: 201.3 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 196.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 197.9 ns/op (48000000 value bytes, backlog 47)
+round 0 on, every draw wins: 201.3 ns/op (48000000 value bytes, backlog 29350)
+round 1 off: 196.2 ns/op (48000000 value bytes, backlog 29350)
+round 1 on, no draw wins: 194.7 ns/op (48000000 value bytes, backlog 29350)
+round 1 on, initial difficulty: 201.4 ns/op (48000000 value bytes, backlog 29355)
+round 1 on, every draw wins: 206.9 ns/op (48000000 value bytes, backlog 30613)
+round 2 off: 203.3 ns/op (48000000 value bytes, backlog 30613)
+round 2 on, no draw wins: 201.4 ns/op (48000000 value bytes, backlog 30613)
+round 2 on, initial difficulty: 207.0 ns/op (48000000 value bytes, backlog 30613)
+round 2 on, every draw wins: 218.9 ns/op (48000000 value bytes, backlog 30655)
+round 3 off: 207.2 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, no draw wins: 207.7 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, initial difficulty: 214.3 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, every draw wins: 217.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 215.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 214.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 224.5 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 223.4 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 196.2 ns/op (+0.0% vs off)
+best on, no draw wins: 194.7 ns/op (-0.8% vs off)
+best on, initial difficulty: 197.9 ns/op (+0.9% vs off)
+best on, every draw wins: 201.3 ns/op (+2.6% vs off)
+== round-5/R-readers.txt
+get_root  1 thread(s):   3766948 reads/s per thread,    3766948 in all
+get_root  2 thread(s):   1989773 reads/s per thread,    3979546 in all
+get_root  4 thread(s):    939212 reads/s per thread,    3756847 in all
+get_root  8 thread(s):    277884 reads/s per thread,    2223072 in all
+shared    1 thread(s):  11384814 reads/s per thread,   11384814 in all
+shared    2 thread(s):  11331214 reads/s per thread,   22662428 in all
+shared    4 thread(s):  11230464 reads/s per thread,   44921855 in all
+shared    8 thread(s):   8492924 reads/s per thread,   67943390 in all
+cursor    1 thread(s):   1818429 reads/s per thread,    1818429 in all
+cursor    2 thread(s):   1681986 reads/s per thread,    3363973 in all
+cursor    4 thread(s):   1381017 reads/s per thread,    5524069 in all
+cursor    8 thread(s):    668264 reads/s per thread,    5346112 in all
+== round-5/R-scan.txt
+write   psitri::big::Transaction     1029.1 ns/key
+scan    psitri::big::Cursor             46.8 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            53.6 ns/key  (1000000 keys)
+get     psitri::big::Tree              359.7 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             23.8 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              315.1 ns/key  (1000000 found)
+== round-5/R-write.txt
+rust write: 1000000 inserts in 0.554 s (1804058/s), 1000000 gets in 0.120 s (8346427/s), found 1000000
+== round-5/R-writers.txt
+insert 1 thread(s):   1874528 ops/s per thread,    1874528 in all
+update 1 thread(s):   2029926 ops/s per thread,    2029926 in all
+get    1 thread(s):  11011528 ops/s per thread,   11011528 in all
+insert 2 thread(s):   1572104 ops/s per thread,    3144207 in all
+update 2 thread(s):   1637888 ops/s per thread,    3275776 in all
+get    2 thread(s):   9937046 ops/s per thread,   19874091 in all
+insert 4 thread(s):   1136641 ops/s per thread,    4546565 in all
+update 4 thread(s):    663590 ops/s per thread,    2654361 in all
+get    4 thread(s):   1742957 ops/s per thread,    6971828 in all
+insert 8 thread(s):    258160 ops/s per thread,    2065278 in all
+update 8 thread(s):    208568 ops/s per thread,    1668542 in all
+get    8 thread(s):   1750146 ops/s per thread,   14001170 in all
+== round-5/R1-get_cache.txt
+round 0 off: 216.7 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 207.6 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 203.3 ns/op (48000000 value bytes, backlog 55)
+round 0 on, every draw wins: 199.8 ns/op (48000000 value bytes, backlog 29324)
+round 1 off: 200.2 ns/op (48000000 value bytes, backlog 29324)
+round 1 on, no draw wins: 204.4 ns/op (48000000 value bytes, backlog 29324)
+round 1 on, initial difficulty: 209.9 ns/op (48000000 value bytes, backlog 29332)
+round 1 on, every draw wins: 215.7 ns/op (48000000 value bytes, backlog 30605)
+round 2 off: 218.2 ns/op (48000000 value bytes, backlog 30605)
+round 2 on, no draw wins: 357.4 ns/op (48000000 value bytes, backlog 30605)
+round 2 on, initial difficulty: 269.9 ns/op (48000000 value bytes, backlog 30605)
+round 2 on, every draw wins: 207.6 ns/op (48000000 value bytes, backlog 30653)
+round 3 off: 205.3 ns/op (48000000 value bytes, backlog 30653)
+round 3 on, no draw wins: 207.0 ns/op (48000000 value bytes, backlog 30653)
+round 3 on, initial difficulty: 205.6 ns/op (48000000 value bytes, backlog 30653)
+round 3 on, every draw wins: 213.9 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 226.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 330.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 213.5 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 241.1 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 200.2 ns/op (+0.0% vs off)
+best on, no draw wins: 204.4 ns/op (+2.1% vs off)
+best on, initial difficulty: 203.3 ns/op (+1.5% vs off)
+best on, every draw wins: 199.8 ns/op (-0.2% vs off)
+== round-5/R1-readers.txt
+get_root  1 thread(s):   4867162 reads/s per thread,    4867162 in all
+get_root  2 thread(s):   1640512 reads/s per thread,    3281024 in all
+get_root  4 thread(s):    627372 reads/s per thread,    2509489 in all
+get_root  8 thread(s):    112580 reads/s per thread,     900637 in all
+shared    1 thread(s):   5072893 reads/s per thread,    5072893 in all
+shared    2 thread(s):   5095291 reads/s per thread,   10190583 in all
+shared    4 thread(s):   5100286 reads/s per thread,   20401146 in all
+shared    8 thread(s):   4028225 reads/s per thread,   32225797 in all
+cursor    1 thread(s):    793756 reads/s per thread,     793756 in all
+cursor    2 thread(s):    916839 reads/s per thread,    1833678 in all
+cursor    4 thread(s):    887095 reads/s per thread,    3548380 in all
+cursor    8 thread(s):    329638 reads/s per thread,    2637101 in all
+== round-5/R1-scan.txt
+write   psitri::big::Transaction     1112.0 ns/key
+scan    psitri::big::Cursor             50.5 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            55.2 ns/key  (1000000 keys)
+get     psitri::big::Tree              381.6 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             26.2 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              318.0 ns/key  (1000000 found)
+== round-5/R1-write.txt
+rust write: 1000000 inserts in 0.585 s (1709219/s), 1000000 gets in 0.126 s (7936700/s), found 1000000
+== round-5/R1-writers.txt
+insert 1 thread(s):    828030 ops/s per thread,     828030 in all
+update 1 thread(s):    906746 ops/s per thread,     906746 in all
+get    1 thread(s):   6374643 ops/s per thread,    6374643 in all
+insert 2 thread(s):   1220018 ops/s per thread,    2440036 in all
+update 2 thread(s):   1292284 ops/s per thread,    2584568 in all
+get    2 thread(s):   7013711 ops/s per thread,   14027421 in all
+insert 4 thread(s):    766696 ops/s per thread,    3066782 in all
+update 4 thread(s):    522946 ops/s per thread,    2091783 in all
+get    4 thread(s):   2147168 ops/s per thread,    8588673 in all
+insert 8 thread(s):    181168 ops/s per thread,    1449342 in all
+update 8 thread(s):    190784 ops/s per thread,    1526273 in all
+get    8 thread(s):   1987388 ops/s per thread,   15899107 in all
+== round-6/A-get_cache.txt
+round 0 off: 206.1 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 200.3 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 210.2 ns/op (48000000 value bytes, backlog 46)
+round 0 on, every draw wins: 195.0 ns/op (48000000 value bytes, backlog 29331)
+round 1 off: 195.9 ns/op (48000000 value bytes, backlog 29331)
+round 1 on, no draw wins: 210.1 ns/op (48000000 value bytes, backlog 29331)
+round 1 on, initial difficulty: 206.4 ns/op (48000000 value bytes, backlog 29335)
+round 1 on, every draw wins: 209.5 ns/op (48000000 value bytes, backlog 30628)
+round 2 off: 208.7 ns/op (48000000 value bytes, backlog 30628)
+round 2 on, no draw wins: 210.7 ns/op (48000000 value bytes, backlog 30628)
+round 2 on, initial difficulty: 216.2 ns/op (48000000 value bytes, backlog 30629)
+round 2 on, every draw wins: 220.2 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 217.5 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 216.9 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 224.0 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 228.5 ns/op (48000000 value bytes, backlog 30656)
+round 4 off: 230.6 ns/op (48000000 value bytes, backlog 30656)
+round 4 on, no draw wins: 235.9 ns/op (48000000 value bytes, backlog 30656)
+round 4 on, initial difficulty: 265.9 ns/op (48000000 value bytes, backlog 30656)
+round 4 on, every draw wins: 273.8 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 195.9 ns/op (+0.0% vs off)
+best on, no draw wins: 200.3 ns/op (+2.2% vs off)
+best on, initial difficulty: 206.4 ns/op (+5.4% vs off)
+best on, every draw wins: 195.0 ns/op (-0.4% vs off)
+== round-6/A-readers.txt
+get_root  1 thread(s):   4332720 reads/s per thread,    4332720 in all
+get_root  2 thread(s):   1066060 reads/s per thread,    2132120 in all
+get_root  4 thread(s):    349336 reads/s per thread,    1397345 in all
+get_root  8 thread(s):    157187 reads/s per thread,    1257493 in all
+shared    1 thread(s):   5620955 reads/s per thread,    5620955 in all
+shared    2 thread(s):   8847045 reads/s per thread,   17694091 in all
+shared    4 thread(s):   7874265 reads/s per thread,   31497058 in all
+shared    8 thread(s):   3903734 reads/s per thread,   31229870 in all
+cursor    1 thread(s):    686990 reads/s per thread,     686990 in all
+cursor    2 thread(s):    712211 reads/s per thread,    1424422 in all
+cursor    4 thread(s):    639493 reads/s per thread,    2557972 in all
+cursor    8 thread(s):    315845 reads/s per thread,    2526759 in all
+== round-6/A-scan.txt
+write   psitri::big::Transaction      975.4 ns/key
+scan    psitri::big::Cursor             45.9 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            51.3 ns/key  (1000000 keys)
+get     psitri::big::Tree              357.2 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             24.0 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              315.1 ns/key  (1000000 found)
+== round-6/A-write.txt
+rust write: 1000000 inserts in 0.558 s (1792048/s), 1000000 gets in 0.124 s (8089524/s), found 1000000
+== round-6/A-writers.txt
+insert 1 thread(s):    823374 ops/s per thread,     823374 in all
+update 1 thread(s):    914253 ops/s per thread,     914253 in all
+get    1 thread(s):   6415531 ops/s per thread,    6415531 in all
+insert 2 thread(s):   1283043 ops/s per thread,    2566086 in all
+update 2 thread(s):   1378269 ops/s per thread,    2756538 in all
+get    2 thread(s):   7714359 ops/s per thread,   15428717 in all
+insert 4 thread(s):    851028 ops/s per thread,    3404112 in all
+update 4 thread(s):    515123 ops/s per thread,    2060494 in all
+get    4 thread(s):   1778112 ops/s per thread,    7112447 in all
+insert 8 thread(s):    217443 ops/s per thread,    1739547 in all
+update 8 thread(s):    201828 ops/s per thread,    1614624 in all
+get    8 thread(s):   1750266 ops/s per thread,   14002128 in all
+== round-6/A1-get_cache.txt
+round 0 off: 213.5 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 202.0 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 199.7 ns/op (48000000 value bytes, backlog 45)
+round 0 on, every draw wins: 200.7 ns/op (48000000 value bytes, backlog 29358)
+round 1 off: 216.5 ns/op (48000000 value bytes, backlog 29358)
+round 1 on, no draw wins: 211.0 ns/op (48000000 value bytes, backlog 29358)
+round 1 on, initial difficulty: 210.5 ns/op (48000000 value bytes, backlog 29362)
+round 1 on, every draw wins: 216.9 ns/op (48000000 value bytes, backlog 30621)
+round 2 off: 207.9 ns/op (48000000 value bytes, backlog 30621)
+round 2 on, no draw wins: 261.3 ns/op (48000000 value bytes, backlog 30621)
+round 2 on, initial difficulty: 392.2 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, every draw wins: 215.4 ns/op (48000000 value bytes, backlog 30653)
+round 3 off: 207.8 ns/op (48000000 value bytes, backlog 30653)
+round 3 on, no draw wins: 208.0 ns/op (48000000 value bytes, backlog 30653)
+round 3 on, initial difficulty: 211.1 ns/op (48000000 value bytes, backlog 30653)
+round 3 on, every draw wins: 215.0 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 209.0 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 211.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 211.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 213.2 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 207.8 ns/op (+0.0% vs off)
+best on, no draw wins: 202.0 ns/op (-2.8% vs off)
+best on, initial difficulty: 199.7 ns/op (-3.9% vs off)
+best on, every draw wins: 200.7 ns/op (-3.4% vs off)
+== round-6/A1-readers.txt
+get_root  1 thread(s):   4428423 reads/s per thread,    4428423 in all
+get_root  2 thread(s):   1363587 reads/s per thread,    2727175 in all
+get_root  4 thread(s):    470114 reads/s per thread,    1880456 in all
+get_root  8 thread(s):    116536 reads/s per thread,     932289 in all
+shared    1 thread(s):   5379705 reads/s per thread,    5379705 in all
+shared    2 thread(s):   7659170 reads/s per thread,   15318339 in all
+shared    4 thread(s):   7957242 reads/s per thread,   31828966 in all
+shared    8 thread(s):   4122713 reads/s per thread,   32981703 in all
+cursor    1 thread(s):    733766 reads/s per thread,     733766 in all
+cursor    2 thread(s):    702200 reads/s per thread,    1404399 in all
+cursor    4 thread(s):    490753 reads/s per thread,    1963012 in all
+cursor    8 thread(s):    266810 reads/s per thread,    2134476 in all
+== round-6/A1-scan.txt
+write   psitri::big::Transaction     1022.9 ns/key
+scan    psitri::big::Cursor             46.6 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            52.9 ns/key  (1000000 keys)
+get     psitri::big::Tree              355.4 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             27.3 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              312.9 ns/key  (1000000 found)
+== round-6/A1-write.txt
+rust write: 1000000 inserts in 0.570 s (1754980/s), 1000000 gets in 0.126 s (7954147/s), found 1000000
+== round-6/A1-writers.txt
+insert 1 thread(s):    847917 ops/s per thread,     847917 in all
+update 1 thread(s):    912275 ops/s per thread,     912275 in all
+get    1 thread(s):   5086243 ops/s per thread,    5086243 in all
+insert 2 thread(s):    840058 ops/s per thread,    1680116 in all
+update 2 thread(s):    987570 ops/s per thread,    1975139 in all
+get    2 thread(s):   6024011 ops/s per thread,   12048022 in all
+insert 4 thread(s):    730044 ops/s per thread,    2920175 in all
+update 4 thread(s):    509653 ops/s per thread,    2038613 in all
+get    4 thread(s):   2726523 ops/s per thread,   10906092 in all
+insert 8 thread(s):    212296 ops/s per thread,    1698369 in all
+update 8 thread(s):    187766 ops/s per thread,    1502126 in all
+get    8 thread(s):   1577067 ops/s per thread,   12616539 in all
+== round-6/R-get_cache.txt
+round 0 off: 205.0 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 193.0 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 199.9 ns/op (48000000 value bytes, backlog 62)
+round 0 on, every draw wins: 203.6 ns/op (48000000 value bytes, backlog 29412)
+round 1 off: 192.5 ns/op (48000000 value bytes, backlog 29412)
+round 1 on, no draw wins: 193.9 ns/op (48000000 value bytes, backlog 29412)
+round 1 on, initial difficulty: 200.7 ns/op (48000000 value bytes, backlog 29413)
+round 1 on, every draw wins: 209.3 ns/op (48000000 value bytes, backlog 30625)
+round 2 off: 206.3 ns/op (48000000 value bytes, backlog 30625)
+round 2 on, no draw wins: 207.8 ns/op (48000000 value bytes, backlog 30625)
+round 2 on, initial difficulty: 214.5 ns/op (48000000 value bytes, backlog 30625)
+round 2 on, every draw wins: 219.0 ns/op (48000000 value bytes, backlog 30655)
+round 3 off: 214.4 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, no draw wins: 216.9 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, initial difficulty: 218.2 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, every draw wins: 231.8 ns/op (48000000 value bytes, backlog 30656)
+round 4 off: 232.4 ns/op (48000000 value bytes, backlog 30656)
+round 4 on, no draw wins: 230.7 ns/op (48000000 value bytes, backlog 30656)
+round 4 on, initial difficulty: 408.2 ns/op (48000000 value bytes, backlog 30656)
+round 4 on, every draw wins: 447.6 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 192.5 ns/op (+0.0% vs off)
+best on, no draw wins: 193.0 ns/op (+0.3% vs off)
+best on, initial difficulty: 199.9 ns/op (+3.9% vs off)
+best on, every draw wins: 203.6 ns/op (+5.8% vs off)
+== round-6/R-readers.txt
+get_root  1 thread(s):   2865354 reads/s per thread,    2865354 in all
+get_root  2 thread(s):    903523 reads/s per thread,    1807047 in all
+get_root  4 thread(s):    428200 reads/s per thread,    1712800 in all
+get_root  8 thread(s):    120367 reads/s per thread,     962937 in all
+shared    1 thread(s):   5416792 reads/s per thread,    5416792 in all
+shared    2 thread(s):   7659750 reads/s per thread,   15319500 in all
+shared    4 thread(s):   6507510 reads/s per thread,   26030040 in all
+shared    8 thread(s):   3267808 reads/s per thread,   26142463 in all
+cursor    1 thread(s):    773672 reads/s per thread,     773672 in all
+cursor    2 thread(s):    837120 reads/s per thread,    1674239 in all
+cursor    4 thread(s):    810549 reads/s per thread,    3242195 in all
+cursor    8 thread(s):    312282 reads/s per thread,    2498259 in all
+== round-6/R-scan.txt
+write   psitri::big::Transaction      980.6 ns/key
+scan    psitri::big::Cursor             46.2 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            50.9 ns/key  (1000000 keys)
+get     psitri::big::Tree              357.0 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             23.3 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              309.9 ns/key  (1000000 found)
+== round-6/R-write.txt
+rust write: 1000000 inserts in 0.555 s (1801739/s), 1000000 gets in 0.122 s (8174921/s), found 1000000
+== round-6/R-writers.txt
+insert 1 thread(s):    836865 ops/s per thread,     836865 in all
+update 1 thread(s):    902963 ops/s per thread,     902963 in all
+get    1 thread(s):   6817848 ops/s per thread,    6817848 in all
+insert 2 thread(s):   1297154 ops/s per thread,    2594307 in all
+update 2 thread(s):   1358196 ops/s per thread,    2716391 in all
+get    2 thread(s):   7257867 ops/s per thread,   14515735 in all
+insert 4 thread(s):    782304 ops/s per thread,    3129216 in all
+update 4 thread(s):    482598 ops/s per thread,    1930392 in all
+get    4 thread(s):   1843979 ops/s per thread,    7375915 in all
+insert 8 thread(s):    205534 ops/s per thread,    1644272 in all
+update 8 thread(s):    201058 ops/s per thread,    1608467 in all
+get    8 thread(s):   1730752 ops/s per thread,   13846017 in all
+== round-6/R1-get_cache.txt
+round 0 off: 242.5 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 231.3 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 209.7 ns/op (48000000 value bytes, backlog 47)
+round 0 on, every draw wins: 212.1 ns/op (48000000 value bytes, backlog 29328)
+round 1 off: 206.4 ns/op (48000000 value bytes, backlog 29328)
+round 1 on, no draw wins: 206.6 ns/op (48000000 value bytes, backlog 29328)
+round 1 on, initial difficulty: 210.4 ns/op (48000000 value bytes, backlog 29334)
+round 1 on, every draw wins: 227.3 ns/op (48000000 value bytes, backlog 30618)
+round 2 off: 222.4 ns/op (48000000 value bytes, backlog 30618)
+round 2 on, no draw wins: 359.7 ns/op (48000000 value bytes, backlog 30618)
+round 2 on, initial difficulty: 435.6 ns/op (48000000 value bytes, backlog 30618)
+round 2 on, every draw wins: 224.3 ns/op (48000000 value bytes, backlog 30655)
+round 3 off: 196.1 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, no draw wins: 194.3 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, initial difficulty: 194.0 ns/op (48000000 value bytes, backlog 30655)
+round 3 on, every draw wins: 198.9 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 207.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 208.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 211.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 230.1 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 196.1 ns/op (+0.0% vs off)
+best on, no draw wins: 194.3 ns/op (-0.9% vs off)
+best on, initial difficulty: 194.0 ns/op (-1.1% vs off)
+best on, every draw wins: 198.9 ns/op (+1.4% vs off)
+== round-6/R1-readers.txt
+get_root  1 thread(s):   4670788 reads/s per thread,    4670788 in all
+get_root  2 thread(s):   1415409 reads/s per thread,    2830818 in all
+get_root  4 thread(s):    482140 reads/s per thread,    1928559 in all
+get_root  8 thread(s):    196430 reads/s per thread,    1571443 in all
+shared    1 thread(s):   5219087 reads/s per thread,    5219087 in all
+shared    2 thread(s):   6222913 reads/s per thread,   12445825 in all
+shared    4 thread(s):   7056875 reads/s per thread,   28227501 in all
+shared    8 thread(s):   4121897 reads/s per thread,   32975175 in all
+cursor    1 thread(s):    750582 reads/s per thread,     750582 in all
+cursor    2 thread(s):    781786 reads/s per thread,    1563572 in all
+cursor    4 thread(s):    773842 reads/s per thread,    3095366 in all
+cursor    8 thread(s):    327192 reads/s per thread,    2617536 in all
+== round-6/R1-scan.txt
+write   psitri::big::Transaction     1080.2 ns/key
+scan    psitri::big::Cursor             47.2 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            55.6 ns/key  (1000000 keys)
+get     psitri::big::Tree              367.4 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             27.0 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              332.3 ns/key  (1000000 found)
+== round-6/R1-write.txt
+rust write: 1000000 inserts in 0.567 s (1764709/s), 1000000 gets in 0.128 s (7785471/s), found 1000000
+== round-6/R1-writers.txt
+insert 1 thread(s):    835383 ops/s per thread,     835383 in all
+update 1 thread(s):    913742 ops/s per thread,     913742 in all
+get    1 thread(s):   6409538 ops/s per thread,    6409538 in all
+insert 2 thread(s):   1299753 ops/s per thread,    2599506 in all
+update 2 thread(s):   1366498 ops/s per thread,    2732996 in all
+get    2 thread(s):   7633895 ops/s per thread,   15267790 in all
+insert 4 thread(s):    912243 ops/s per thread,    3648971 in all
+update 4 thread(s):    552627 ops/s per thread,    2210507 in all
+get    4 thread(s):   2081491 ops/s per thread,    8325964 in all
+insert 8 thread(s):    176644 ops/s per thread,    1413153 in all
+update 8 thread(s):    194821 ops/s per thread,    1558565 in all
+get    8 thread(s):   1867514 ops/s per thread,   14940110 in all
+== round-7/A-get_cache.txt
+round 0 off: 203.5 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 198.1 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 198.2 ns/op (48000000 value bytes, backlog 47)
+round 0 on, every draw wins: 207.0 ns/op (48000000 value bytes, backlog 29326)
+round 1 off: 197.9 ns/op (48000000 value bytes, backlog 29326)
+round 1 on, no draw wins: 197.6 ns/op (48000000 value bytes, backlog 29326)
+round 1 on, initial difficulty: 198.1 ns/op (48000000 value bytes, backlog 29330)
+round 1 on, every draw wins: 206.0 ns/op (48000000 value bytes, backlog 30622)
+round 2 off: 220.8 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, no draw wins: 295.3 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, initial difficulty: 237.2 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, every draw wins: 350.9 ns/op (48000000 value bytes, backlog 30656)
+round 3 off: 225.6 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, no draw wins: 221.5 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, initial difficulty: 219.4 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, every draw wins: 235.5 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 222.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 224.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 390.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 355.5 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 197.9 ns/op (+0.0% vs off)
+best on, no draw wins: 197.6 ns/op (-0.1% vs off)
+best on, initial difficulty: 198.1 ns/op (+0.1% vs off)
+best on, every draw wins: 206.0 ns/op (+4.1% vs off)
+== round-7/A-readers.txt
+get_root  1 thread(s):   5288371 reads/s per thread,    5288371 in all
+get_root  2 thread(s):   1714034 reads/s per thread,    3428068 in all
+get_root  4 thread(s):    639014 reads/s per thread,    2556054 in all
+get_root  8 thread(s):    140300 reads/s per thread,    1122399 in all
+shared    1 thread(s):   4528095 reads/s per thread,    4528095 in all
+shared    2 thread(s):   5098632 reads/s per thread,   10197263 in all
+shared    4 thread(s):   5097286 reads/s per thread,   20389145 in all
+shared    8 thread(s):   3863063 reads/s per thread,   30904505 in all
+cursor    1 thread(s):    782019 reads/s per thread,     782019 in all
+cursor    2 thread(s):    977235 reads/s per thread,    1954471 in all
+cursor    4 thread(s):    897593 reads/s per thread,    3590372 in all
+cursor    8 thread(s):    347102 reads/s per thread,    2776818 in all
+== round-7/A-scan.txt
+write   psitri::big::Transaction      978.4 ns/key
+scan    psitri::big::Cursor             45.2 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            54.0 ns/key  (1000000 keys)
+get     psitri::big::Tree              441.7 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.7 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              292.1 ns/key  (1000000 found)
+== round-7/A-write.txt
+rust write: 1000000 inserts in 0.560 s (1786408/s), 1000000 gets in 0.121 s (8286709/s), found 1000000
+== round-7/A-writers.txt
+insert 1 thread(s):    830849 ops/s per thread,     830849 in all
+update 1 thread(s):    896640 ops/s per thread,     896640 in all
+get    1 thread(s):   6606402 ops/s per thread,    6606402 in all
+insert 2 thread(s):   1191205 ops/s per thread,    2382409 in all
+update 2 thread(s):   1325306 ops/s per thread,    2650612 in all
+get    2 thread(s):   7333487 ops/s per thread,   14666973 in all
+insert 4 thread(s):    825164 ops/s per thread,    3300658 in all
+update 4 thread(s):    553238 ops/s per thread,    2212953 in all
+get    4 thread(s):   2414129 ops/s per thread,    9656518 in all
+insert 8 thread(s):    212597 ops/s per thread,    1700775 in all
+update 8 thread(s):    193068 ops/s per thread,    1544546 in all
+get    8 thread(s):   1833192 ops/s per thread,   14665535 in all
+== round-7/A1-get_cache.txt
+round 0 off: 201.2 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 196.7 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 192.4 ns/op (48000000 value bytes, backlog 37)
+round 0 on, every draw wins: 198.4 ns/op (48000000 value bytes, backlog 29397)
+round 1 off: 197.8 ns/op (48000000 value bytes, backlog 29397)
+round 1 on, no draw wins: 195.3 ns/op (48000000 value bytes, backlog 29397)
+round 1 on, initial difficulty: 200.2 ns/op (48000000 value bytes, backlog 29400)
+round 1 on, every draw wins: 207.2 ns/op (48000000 value bytes, backlog 30623)
+round 2 off: 200.0 ns/op (48000000 value bytes, backlog 30623)
+round 2 on, no draw wins: 202.5 ns/op (48000000 value bytes, backlog 30623)
+round 2 on, initial difficulty: 206.6 ns/op (48000000 value bytes, backlog 30623)
+round 2 on, every draw wins: 206.1 ns/op (48000000 value bytes, backlog 30656)
+round 3 off: 207.6 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, no draw wins: 208.8 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, initial difficulty: 211.8 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, every draw wins: 381.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 245.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 205.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 205.8 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 205.8 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 197.8 ns/op (+0.0% vs off)
+best on, no draw wins: 195.3 ns/op (-1.3% vs off)
+best on, initial difficulty: 192.4 ns/op (-2.7% vs off)
+best on, every draw wins: 198.4 ns/op (+0.3% vs off)
+== round-7/A1-readers.txt
+get_root  1 thread(s):   4167109 reads/s per thread,    4167109 in all
+get_root  2 thread(s):   1363312 reads/s per thread,    2726623 in all
+get_root  4 thread(s):    503467 reads/s per thread,    2013867 in all
+get_root  8 thread(s):    107293 reads/s per thread,     858345 in all
+shared    1 thread(s):   5745421 reads/s per thread,    5745421 in all
+shared    2 thread(s):   8068918 reads/s per thread,   16137835 in all
+shared    4 thread(s):   6882948 reads/s per thread,   27531790 in all
+shared    8 thread(s):   3668961 reads/s per thread,   29351686 in all
+cursor    1 thread(s):    835402 reads/s per thread,     835402 in all
+cursor    2 thread(s):    902837 reads/s per thread,    1805674 in all
+cursor    4 thread(s):    832793 reads/s per thread,    3331174 in all
+cursor    8 thread(s):    323923 reads/s per thread,    2591387 in all
+== round-7/A1-scan.txt
+write   psitri::big::Transaction     1012.3 ns/key
+scan    psitri::big::Cursor             46.4 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            49.9 ns/key  (1000000 keys)
+get     psitri::big::Tree              344.4 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             25.4 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              306.6 ns/key  (1000000 found)
+== round-7/A1-write.txt
+rust write: 1000000 inserts in 0.557 s (1795107/s), 1000000 gets in 0.122 s (8215169/s), found 1000000
+== round-7/A1-writers.txt
+insert 1 thread(s):    824603 ops/s per thread,     824603 in all
+update 1 thread(s):    937549 ops/s per thread,     937549 in all
+get    1 thread(s):   7975466 ops/s per thread,    7975466 in all
+insert 2 thread(s):   1359168 ops/s per thread,    2718336 in all
+update 2 thread(s):   1329524 ops/s per thread,    2659049 in all
+get    2 thread(s):   6917981 ops/s per thread,   13835962 in all
+insert 4 thread(s):    744876 ops/s per thread,    2979506 in all
+update 4 thread(s):    461876 ops/s per thread,    1847505 in all
+get    4 thread(s):   2059068 ops/s per thread,    8236271 in all
+insert 8 thread(s):    234679 ops/s per thread,    1877432 in all
+update 8 thread(s):    197985 ops/s per thread,    1583878 in all
+get    8 thread(s):   1809990 ops/s per thread,   14479924 in all
+== round-7/R-get_cache.txt
+round 0 off: 199.8 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 197.2 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 197.4 ns/op (48000000 value bytes, backlog 60)
+round 0 on, every draw wins: 203.8 ns/op (48000000 value bytes, backlog 29357)
+round 1 off: 200.2 ns/op (48000000 value bytes, backlog 29357)
+round 1 on, no draw wins: 202.4 ns/op (48000000 value bytes, backlog 29357)
+round 1 on, initial difficulty: 202.3 ns/op (48000000 value bytes, backlog 29364)
+round 1 on, every draw wins: 206.3 ns/op (48000000 value bytes, backlog 30609)
+round 2 off: 203.0 ns/op (48000000 value bytes, backlog 30609)
+round 2 on, no draw wins: 202.5 ns/op (48000000 value bytes, backlog 30609)
+round 2 on, initial difficulty: 205.6 ns/op (48000000 value bytes, backlog 30609)
+round 2 on, every draw wins: 212.4 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 209.0 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 212.7 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 216.8 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 218.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 218.5 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 213.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 221.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 224.3 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 199.8 ns/op (+0.0% vs off)
+best on, no draw wins: 197.2 ns/op (-1.3% vs off)
+best on, initial difficulty: 197.4 ns/op (-1.2% vs off)
+best on, every draw wins: 203.8 ns/op (+2.0% vs off)
+== round-7/R-readers.txt
+get_root  1 thread(s):   5289718 reads/s per thread,    5289718 in all
+get_root  2 thread(s):   1808955 reads/s per thread,    3617910 in all
+get_root  4 thread(s):    812568 reads/s per thread,    3250272 in all
+get_root  8 thread(s):    134498 reads/s per thread,    1075986 in all
+shared    1 thread(s):   4976640 reads/s per thread,    4976640 in all
+shared    2 thread(s):   5019607 reads/s per thread,   10039214 in all
+shared    4 thread(s):   4630062 reads/s per thread,   18520250 in all
+shared    8 thread(s):   2562910 reads/s per thread,   20503281 in all
+cursor    1 thread(s):    836450 reads/s per thread,     836450 in all
+cursor    2 thread(s):    798644 reads/s per thread,    1597289 in all
+cursor    4 thread(s):    746464 reads/s per thread,    2985856 in all
+cursor    8 thread(s):    302860 reads/s per thread,    2422878 in all
+== round-7/R-scan.txt
+write   psitri::big::Transaction      933.5 ns/key
+scan    psitri::big::Cursor             43.9 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            49.6 ns/key  (1000000 keys)
+get     psitri::big::Tree              346.8 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             23.4 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              310.4 ns/key  (1000000 found)
+== round-7/R-write.txt
+rust write: 1000000 inserts in 0.554 s (1805723/s), 1000000 gets in 0.122 s (8171047/s), found 1000000
+== round-7/R-writers.txt
+insert 1 thread(s):    603730 ops/s per thread,     603730 in all
+update 1 thread(s):    897369 ops/s per thread,     897369 in all
+get    1 thread(s):   4960461 ops/s per thread,    4960461 in all
+insert 2 thread(s):    961403 ops/s per thread,    1922807 in all
+update 2 thread(s):   1095707 ops/s per thread,    2191414 in all
+get    2 thread(s):   6976654 ops/s per thread,   13953309 in all
+insert 4 thread(s):    852726 ops/s per thread,    3410903 in all
+update 4 thread(s):    540750 ops/s per thread,    2163000 in all
+get    4 thread(s):   2357940 ops/s per thread,    9431758 in all
+insert 8 thread(s):    268630 ops/s per thread,    2149043 in all
+update 8 thread(s):    202464 ops/s per thread,    1619711 in all
+get    8 thread(s):   1382320 ops/s per thread,   11058558 in all
+== round-7/R1-get_cache.txt
+round 0 off: 203.0 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 194.7 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 193.9 ns/op (48000000 value bytes, backlog 52)
+round 0 on, every draw wins: 201.4 ns/op (48000000 value bytes, backlog 29381)
+round 1 off: 194.2 ns/op (48000000 value bytes, backlog 29381)
+round 1 on, no draw wins: 199.9 ns/op (48000000 value bytes, backlog 29381)
+round 1 on, initial difficulty: 212.6 ns/op (48000000 value bytes, backlog 29385)
+round 1 on, every draw wins: 206.9 ns/op (48000000 value bytes, backlog 30612)
+round 2 off: 211.1 ns/op (48000000 value bytes, backlog 30612)
+round 2 on, no draw wins: 208.9 ns/op (48000000 value bytes, backlog 30612)
+round 2 on, initial difficulty: 215.6 ns/op (48000000 value bytes, backlog 30613)
+round 2 on, every draw wins: 218.9 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 217.9 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 218.6 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 346.8 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 458.8 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 268.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 198.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 196.8 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 200.1 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 194.2 ns/op (+0.0% vs off)
+best on, no draw wins: 194.7 ns/op (+0.2% vs off)
+best on, initial difficulty: 193.9 ns/op (-0.2% vs off)
+best on, every draw wins: 200.1 ns/op (+3.0% vs off)
+== round-7/R1-readers.txt
+get_root  1 thread(s):   5029128 reads/s per thread,    5029128 in all
+get_root  2 thread(s):   1863537 reads/s per thread,    3727073 in all
+get_root  4 thread(s):    854832 reads/s per thread,    3419327 in all
+get_root  8 thread(s):    142353 reads/s per thread,    1138827 in all
+shared    1 thread(s):   5024367 reads/s per thread,    5024367 in all
+shared    2 thread(s):   4276320 reads/s per thread,    8552640 in all
+shared    4 thread(s):   4359476 reads/s per thread,   17437905 in all
+shared    8 thread(s):   2368598 reads/s per thread,   18948783 in all
+cursor    1 thread(s):    791001 reads/s per thread,     791001 in all
+cursor    2 thread(s):    928493 reads/s per thread,    1856985 in all
+cursor    4 thread(s):    893877 reads/s per thread,    3575507 in all
+cursor    8 thread(s):    335726 reads/s per thread,    2685807 in all
+== round-7/R1-scan.txt
+write   psitri::big::Transaction      957.0 ns/key
+scan    psitri::big::Cursor             44.9 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            52.2 ns/key  (1000000 keys)
+get     psitri::big::Tree              348.4 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             25.3 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              313.0 ns/key  (1000000 found)
+== round-7/R1-write.txt
+rust write: 1000000 inserts in 0.556 s (1797204/s), 1000000 gets in 0.121 s (8271641/s), found 1000000
+== round-7/R1-writers.txt
+insert 1 thread(s):    804556 ops/s per thread,     804556 in all
+update 1 thread(s):    913436 ops/s per thread,     913436 in all
+get    1 thread(s):   5454581 ops/s per thread,    5454581 in all
+insert 2 thread(s):   1032274 ops/s per thread,    2064547 in all
+update 2 thread(s):   1136936 ops/s per thread,    2273871 in all
+get    2 thread(s):   6128823 ops/s per thread,   12257646 in all
+insert 4 thread(s):    685430 ops/s per thread,    2741720 in all
+update 4 thread(s):    404410 ops/s per thread,    1617638 in all
+get    4 thread(s):   2331928 ops/s per thread,    9327712 in all
+insert 8 thread(s):    191268 ops/s per thread,    1530143 in all
+update 8 thread(s):    198916 ops/s per thread,    1591330 in all
+get    8 thread(s):   1710783 ops/s per thread,   13686264 in all
+== round-8/A-get_cache.txt
+round 0 off: 374.2 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 199.0 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 203.3 ns/op (48000000 value bytes, backlog 48)
+round 0 on, every draw wins: 203.5 ns/op (48000000 value bytes, backlog 28660)
+round 1 off: 192.5 ns/op (48000000 value bytes, backlog 28660)
+round 1 on, no draw wins: 195.2 ns/op (48000000 value bytes, backlog 28660)
+round 1 on, initial difficulty: 196.1 ns/op (48000000 value bytes, backlog 28665)
+round 1 on, every draw wins: 203.4 ns/op (48000000 value bytes, backlog 30582)
+round 2 off: 199.9 ns/op (48000000 value bytes, backlog 30582)
+round 2 on, no draw wins: 204.9 ns/op (48000000 value bytes, backlog 30582)
+round 2 on, initial difficulty: 201.9 ns/op (48000000 value bytes, backlog 30583)
+round 2 on, every draw wins: 204.7 ns/op (48000000 value bytes, backlog 30656)
+round 3 off: 205.0 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, no draw wins: 205.3 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, initial difficulty: 205.2 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, every draw wins: 217.8 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 213.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 217.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 217.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 223.8 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 192.5 ns/op (+0.0% vs off)
+best on, no draw wins: 195.2 ns/op (+1.4% vs off)
+best on, initial difficulty: 196.1 ns/op (+1.9% vs off)
+best on, every draw wins: 203.4 ns/op (+5.7% vs off)
+== round-8/A-readers.txt
+get_root  1 thread(s):   5003407 reads/s per thread,    5003407 in all
+get_root  2 thread(s):   1674842 reads/s per thread,    3349685 in all
+get_root  4 thread(s):    647901 reads/s per thread,    2591604 in all
+get_root  8 thread(s):    116718 reads/s per thread,     933745 in all
+shared    1 thread(s):   5000165 reads/s per thread,    5000165 in all
+shared    2 thread(s):   5022561 reads/s per thread,   10045121 in all
+shared    4 thread(s):   5051970 reads/s per thread,   20207882 in all
+shared    8 thread(s):   4031184 reads/s per thread,   32249470 in all
+cursor    1 thread(s):    812662 reads/s per thread,     812662 in all
+cursor    2 thread(s):    897819 reads/s per thread,    1795638 in all
+cursor    4 thread(s):    960421 reads/s per thread,    3841685 in all
+cursor    8 thread(s):    336786 reads/s per thread,    2694291 in all
+== round-8/A-scan.txt
+write   psitri::big::Transaction     1092.1 ns/key
+scan    psitri::big::Cursor             55.0 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            65.8 ns/key  (1000000 keys)
+get     psitri::big::Tree              428.3 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             26.0 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              347.8 ns/key  (1000000 found)
+== round-8/A-write.txt
+rust write: 1000000 inserts in 0.608 s (1645605/s), 1000000 gets in 0.145 s (6885349/s), found 1000000
+== round-8/A-writers.txt
+insert 1 thread(s):    825977 ops/s per thread,     825977 in all
+update 1 thread(s):    881911 ops/s per thread,     881911 in all
+get    1 thread(s):   7164187 ops/s per thread,    7164187 in all
+insert 2 thread(s):   1333379 ops/s per thread,    2666757 in all
+update 2 thread(s):   1347474 ops/s per thread,    2694948 in all
+get    2 thread(s):   6988719 ops/s per thread,   13977439 in all
+insert 4 thread(s):    584432 ops/s per thread,    2337728 in all
+update 4 thread(s):    413240 ops/s per thread,    1652960 in all
+get    4 thread(s):   2418413 ops/s per thread,    9673653 in all
+insert 8 thread(s):    171447 ops/s per thread,    1371578 in all
+update 8 thread(s):    195927 ops/s per thread,    1567418 in all
+get    8 thread(s):   2109347 ops/s per thread,   16874776 in all
+== round-8/A1-get_cache.txt
+round 0 off: 209.2 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 202.4 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 198.0 ns/op (48000000 value bytes, backlog 40)
+round 0 on, every draw wins: 200.5 ns/op (48000000 value bytes, backlog 29308)
+round 1 off: 197.1 ns/op (48000000 value bytes, backlog 29308)
+round 1 on, no draw wins: 196.9 ns/op (48000000 value bytes, backlog 29308)
+round 1 on, initial difficulty: 200.3 ns/op (48000000 value bytes, backlog 29312)
+round 1 on, every draw wins: 209.9 ns/op (48000000 value bytes, backlog 30605)
+round 2 off: 205.3 ns/op (48000000 value bytes, backlog 30605)
+round 2 on, no draw wins: 207.8 ns/op (48000000 value bytes, backlog 30605)
+round 2 on, initial difficulty: 205.4 ns/op (48000000 value bytes, backlog 30605)
+round 2 on, every draw wins: 220.8 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 208.5 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 208.9 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 223.4 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 228.0 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 318.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 209.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 209.7 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 211.1 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 197.1 ns/op (+0.0% vs off)
+best on, no draw wins: 196.9 ns/op (-0.1% vs off)
+best on, initial difficulty: 198.0 ns/op (+0.5% vs off)
+best on, every draw wins: 200.5 ns/op (+1.7% vs off)
+== round-8/A1-readers.txt
+get_root  1 thread(s):   4323658 reads/s per thread,    4323658 in all
+get_root  2 thread(s):   1300073 reads/s per thread,    2600145 in all
+get_root  4 thread(s):    493085 reads/s per thread,    1972339 in all
+get_root  8 thread(s):    113871 reads/s per thread,     910968 in all
+shared    1 thread(s):   6168927 reads/s per thread,    6168927 in all
+shared    2 thread(s):   8975404 reads/s per thread,   17950808 in all
+shared    4 thread(s):   7724778 reads/s per thread,   30899113 in all
+shared    8 thread(s):   3838377 reads/s per thread,   30707015 in all
+cursor    1 thread(s):    800542 reads/s per thread,     800542 in all
+cursor    2 thread(s):    817173 reads/s per thread,    1634346 in all
+cursor    4 thread(s):    833405 reads/s per thread,    3333620 in all
+cursor    8 thread(s):    336840 reads/s per thread,    2694718 in all
+== round-8/A1-scan.txt
+write   psitri::big::Transaction     1104.3 ns/key
+scan    psitri::big::Cursor             47.3 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            50.7 ns/key  (1000000 keys)
+get     psitri::big::Tree              355.6 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             25.4 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              300.6 ns/key  (1000000 found)
+== round-8/A1-write.txt
+rust write: 1000000 inserts in 0.550 s (1817443/s), 1000000 gets in 0.121 s (8294691/s), found 1000000
+== round-8/A1-writers.txt
+insert 1 thread(s):    821542 ops/s per thread,     821542 in all
+update 1 thread(s):   1011355 ops/s per thread,    1011355 in all
+get    1 thread(s):   8527007 ops/s per thread,    8527007 in all
+insert 2 thread(s):   1438613 ops/s per thread,    2877225 in all
+update 2 thread(s):   1424135 ops/s per thread,    2848270 in all
+get    2 thread(s):   7551935 ops/s per thread,   15103870 in all
+insert 4 thread(s):    771400 ops/s per thread,    3085598 in all
+update 4 thread(s):    466457 ops/s per thread,    1865827 in all
+get    4 thread(s):   2098291 ops/s per thread,    8393166 in all
+insert 8 thread(s):    219871 ops/s per thread,    1758971 in all
+update 8 thread(s):    197998 ops/s per thread,    1583981 in all
+get    8 thread(s):   1982669 ops/s per thread,   15861348 in all
+== round-8/R-get_cache.txt
+round 0 off: 205.4 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 198.6 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 200.7 ns/op (48000000 value bytes, backlog 44)
+round 0 on, every draw wins: 203.5 ns/op (48000000 value bytes, backlog 29319)
+round 1 off: 200.2 ns/op (48000000 value bytes, backlog 29319)
+round 1 on, no draw wins: 200.1 ns/op (48000000 value bytes, backlog 29319)
+round 1 on, initial difficulty: 200.8 ns/op (48000000 value bytes, backlog 29325)
+round 1 on, every draw wins: 208.1 ns/op (48000000 value bytes, backlog 30607)
+round 2 off: 203.0 ns/op (48000000 value bytes, backlog 30607)
+round 2 on, no draw wins: 202.1 ns/op (48000000 value bytes, backlog 30607)
+round 2 on, initial difficulty: 204.4 ns/op (48000000 value bytes, backlog 30607)
+round 2 on, every draw wins: 207.7 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 206.6 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 207.6 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 209.1 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 215.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 210.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 223.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 234.5 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 227.6 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 200.2 ns/op (+0.0% vs off)
+best on, no draw wins: 198.6 ns/op (-0.8% vs off)
+best on, initial difficulty: 200.7 ns/op (+0.3% vs off)
+best on, every draw wins: 203.5 ns/op (+1.7% vs off)
+== round-8/R-readers.txt
+get_root  1 thread(s):   4806478 reads/s per thread,    4806478 in all
+get_root  2 thread(s):   1489203 reads/s per thread,    2978406 in all
+get_root  4 thread(s):    552371 reads/s per thread,    2209486 in all
+get_root  8 thread(s):    105563 reads/s per thread,     844503 in all
+shared    1 thread(s):   5036844 reads/s per thread,    5036844 in all
+shared    2 thread(s):   7319058 reads/s per thread,   14638115 in all
+shared    4 thread(s):   7609957 reads/s per thread,   30439826 in all
+shared    8 thread(s):   4293396 reads/s per thread,   34347166 in all
+cursor    1 thread(s):    771613 reads/s per thread,     771613 in all
+cursor    2 thread(s):    659810 reads/s per thread,    1319621 in all
+cursor    4 thread(s):    785353 reads/s per thread,    3141410 in all
+cursor    8 thread(s):    328038 reads/s per thread,    2624303 in all
+== round-8/R-scan.txt
+write   psitri::big::Transaction      922.6 ns/key
+scan    psitri::big::Cursor             43.3 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            50.3 ns/key  (1000000 keys)
+get     psitri::big::Tree              342.2 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             23.4 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              292.9 ns/key  (1000000 found)
+== round-8/R-write.txt
+rust write: 1000000 inserts in 0.548 s (1824624/s), 1000000 gets in 0.121 s (8250658/s), found 1000000
+== round-8/R-writers.txt
+insert 1 thread(s):    829618 ops/s per thread,     829618 in all
+update 1 thread(s):    978426 ops/s per thread,     978426 in all
+get    1 thread(s):   8226594 ops/s per thread,    8226594 in all
+insert 2 thread(s):   1400233 ops/s per thread,    2800467 in all
+update 2 thread(s):   1438095 ops/s per thread,    2876191 in all
+get    2 thread(s):   7712093 ops/s per thread,   15424186 in all
+insert 4 thread(s):    832506 ops/s per thread,    3330024 in all
+update 4 thread(s):    499579 ops/s per thread,    1998317 in all
+get    4 thread(s):   2044618 ops/s per thread,    8178472 in all
+insert 8 thread(s):    212423 ops/s per thread,    1699381 in all
+update 8 thread(s):    203580 ops/s per thread,    1628642 in all
+get    8 thread(s):   2060981 ops/s per thread,   16487845 in all
+== round-8/R1-get_cache.txt
+round 0 off: 209.0 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 204.6 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 206.6 ns/op (48000000 value bytes, backlog 42)
+round 0 on, every draw wins: 208.6 ns/op (48000000 value bytes, backlog 29357)
+round 1 off: 198.9 ns/op (48000000 value bytes, backlog 29357)
+round 1 on, no draw wins: 196.7 ns/op (48000000 value bytes, backlog 29357)
+round 1 on, initial difficulty: 196.9 ns/op (48000000 value bytes, backlog 29361)
+round 1 on, every draw wins: 220.8 ns/op (48000000 value bytes, backlog 30608)
+round 2 off: 212.9 ns/op (48000000 value bytes, backlog 30608)
+round 2 on, no draw wins: 208.2 ns/op (48000000 value bytes, backlog 30608)
+round 2 on, initial difficulty: 211.8 ns/op (48000000 value bytes, backlog 30608)
+round 2 on, every draw wins: 212.0 ns/op (48000000 value bytes, backlog 30657)
+round 3 off: 211.6 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, no draw wins: 210.2 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, initial difficulty: 213.2 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, every draw wins: 214.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 215.8 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 227.0 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 230.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 279.2 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 198.9 ns/op (+0.0% vs off)
+best on, no draw wins: 196.7 ns/op (-1.1% vs off)
+best on, initial difficulty: 196.9 ns/op (-1.0% vs off)
+best on, every draw wins: 208.6 ns/op (+4.9% vs off)
+== round-8/R1-readers.txt
+get_root  1 thread(s):   5038522 reads/s per thread,    5038522 in all
+get_root  2 thread(s):   1686496 reads/s per thread,    3372993 in all
+get_root  4 thread(s):    671413 reads/s per thread,    2685650 in all
+get_root  8 thread(s):    115500 reads/s per thread,     924002 in all
+shared    1 thread(s):   5199441 reads/s per thread,    5199441 in all
+shared    2 thread(s):   5691023 reads/s per thread,   11382046 in all
+shared    4 thread(s):   6212757 reads/s per thread,   24851028 in all
+shared    8 thread(s):   3746866 reads/s per thread,   29974929 in all
+cursor    1 thread(s):    827168 reads/s per thread,     827168 in all
+cursor    2 thread(s):    878637 reads/s per thread,    1757274 in all
+cursor    4 thread(s):    760605 reads/s per thread,    3042420 in all
+cursor    8 thread(s):    303114 reads/s per thread,    2424914 in all
+== round-8/R1-scan.txt
+write   psitri::big::Transaction     1097.1 ns/key
+scan    psitri::big::Cursor             47.2 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            54.4 ns/key  (1000000 keys)
+get     psitri::big::Tree              364.3 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             26.6 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              327.9 ns/key  (1000000 found)
+== round-8/R1-write.txt
+rust write: 1000000 inserts in 0.560 s (1786671/s), 1000000 gets in 0.122 s (8202380/s), found 1000000
+== round-8/R1-writers.txt
+insert 1 thread(s):    812997 ops/s per thread,     812997 in all
+update 1 thread(s):    768888 ops/s per thread,     768888 in all
+get    1 thread(s):   5023905 ops/s per thread,    5023905 in all
+insert 2 thread(s):    952188 ops/s per thread,    1904376 in all
+update 2 thread(s):   1046952 ops/s per thread,    2093905 in all
+get    2 thread(s):   5830540 ops/s per thread,   11661079 in all
+insert 4 thread(s):    669867 ops/s per thread,    2679466 in all
+update 4 thread(s):    461459 ops/s per thread,    1845836 in all
+get    4 thread(s):   2914763 ops/s per thread,   11659050 in all
+insert 8 thread(s):    185507 ops/s per thread,    1484057 in all
+update 8 thread(s):    198027 ops/s per thread,    1584220 in all
+get    8 thread(s):   2278063 ops/s per thread,   18224501 in all
+== round-9/A-get_cache.txt
+round 0 off: 217.0 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 199.6 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 199.7 ns/op (48000000 value bytes, backlog 53)
+round 0 on, every draw wins: 200.1 ns/op (48000000 value bytes, backlog 29328)
+round 1 off: 195.0 ns/op (48000000 value bytes, backlog 29328)
+round 1 on, no draw wins: 191.6 ns/op (48000000 value bytes, backlog 29328)
+round 1 on, initial difficulty: 196.1 ns/op (48000000 value bytes, backlog 29335)
+round 1 on, every draw wins: 201.9 ns/op (48000000 value bytes, backlog 30612)
+round 2 off: 199.2 ns/op (48000000 value bytes, backlog 30612)
+round 2 on, no draw wins: 203.4 ns/op (48000000 value bytes, backlog 30612)
+round 2 on, initial difficulty: 199.6 ns/op (48000000 value bytes, backlog 30612)
+round 2 on, every draw wins: 205.3 ns/op (48000000 value bytes, backlog 30656)
+round 3 off: 204.0 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, no draw wins: 202.5 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, initial difficulty: 205.6 ns/op (48000000 value bytes, backlog 30656)
+round 3 on, every draw wins: 207.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 202.5 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 204.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 202.5 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 211.9 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 195.0 ns/op (+0.0% vs off)
+best on, no draw wins: 191.6 ns/op (-1.7% vs off)
+best on, initial difficulty: 196.1 ns/op (+0.5% vs off)
+best on, every draw wins: 200.1 ns/op (+2.6% vs off)
+== round-9/A-readers.txt
+get_root  1 thread(s):   4964712 reads/s per thread,    4964712 in all
+get_root  2 thread(s):   1597400 reads/s per thread,    3194800 in all
+get_root  4 thread(s):    635403 reads/s per thread,    2541613 in all
+get_root  8 thread(s):    115948 reads/s per thread,     927586 in all
+shared    1 thread(s):   5020162 reads/s per thread,    5020162 in all
+shared    2 thread(s):   5108880 reads/s per thread,   10217760 in all
+shared    4 thread(s):   5086205 reads/s per thread,   20344819 in all
+shared    8 thread(s):   3186554 reads/s per thread,   25492431 in all
+cursor    1 thread(s):    820710 reads/s per thread,     820710 in all
+cursor    2 thread(s):    816681 reads/s per thread,    1633363 in all
+cursor    4 thread(s):    760329 reads/s per thread,    3041316 in all
+cursor    8 thread(s):    337750 reads/s per thread,    2702004 in all
+== round-9/A-scan.txt
+write   psitri::big::Transaction     1129.0 ns/key
+scan    psitri::big::Cursor             49.6 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            59.1 ns/key  (1000000 keys)
+get     psitri::big::Tree              373.2 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             25.3 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              310.5 ns/key  (1000000 found)
+== round-9/A-write.txt
+rust write: 1000000 inserts in 0.600 s (1666008/s), 1000000 gets in 0.131 s (7653632/s), found 1000000
+== round-9/A-writers.txt
+insert 1 thread(s):    830419 ops/s per thread,     830419 in all
+update 1 thread(s):   1047730 ops/s per thread,    1047730 in all
+get    1 thread(s):   8583353 ops/s per thread,    8583353 in all
+insert 2 thread(s):   1436691 ops/s per thread,    2873383 in all
+update 2 thread(s):   1471595 ops/s per thread,    2943191 in all
+get    2 thread(s):   7676355 ops/s per thread,   15352709 in all
+insert 4 thread(s):    834635 ops/s per thread,    3338539 in all
+update 4 thread(s):    488727 ops/s per thread,    1954906 in all
+get    4 thread(s):   2081270 ops/s per thread,    8325081 in all
+insert 8 thread(s):    192507 ops/s per thread,    1540052 in all
+update 8 thread(s):    186935 ops/s per thread,    1495478 in all
+get    8 thread(s):   1813297 ops/s per thread,   14506378 in all
+== round-9/A1-get_cache.txt
+round 0 off: 213.1 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 207.0 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 208.5 ns/op (48000000 value bytes, backlog 51)
+round 0 on, every draw wins: 208.7 ns/op (48000000 value bytes, backlog 29398)
+round 1 off: 212.0 ns/op (48000000 value bytes, backlog 29398)
+round 1 on, no draw wins: 201.9 ns/op (48000000 value bytes, backlog 29398)
+round 1 on, initial difficulty: 201.3 ns/op (48000000 value bytes, backlog 29401)
+round 1 on, every draw wins: 204.4 ns/op (48000000 value bytes, backlog 30622)
+round 2 off: 205.1 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, no draw wins: 205.0 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, initial difficulty: 203.3 ns/op (48000000 value bytes, backlog 30622)
+round 2 on, every draw wins: 206.7 ns/op (48000000 value bytes, backlog 30657)
+round 3 off: 205.8 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, no draw wins: 202.6 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, initial difficulty: 208.2 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, every draw wins: 207.3 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 207.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 206.8 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 208.9 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 275.5 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 205.1 ns/op (+0.0% vs off)
+best on, no draw wins: 201.9 ns/op (-1.6% vs off)
+best on, initial difficulty: 201.3 ns/op (-1.9% vs off)
+best on, every draw wins: 204.4 ns/op (-0.4% vs off)
+== round-9/A1-readers.txt
+get_root  1 thread(s):   4254349 reads/s per thread,    4254349 in all
+get_root  2 thread(s):   1736277 reads/s per thread,    3472555 in all
+get_root  4 thread(s):    744057 reads/s per thread,    2976227 in all
+get_root  8 thread(s):    129305 reads/s per thread,    1034442 in all
+shared    1 thread(s):   5017204 reads/s per thread,    5017204 in all
+shared    2 thread(s):   5485265 reads/s per thread,   10970529 in all
+shared    4 thread(s):   6349225 reads/s per thread,   25396900 in all
+shared    8 thread(s):   4373931 reads/s per thread,   34991444 in all
+cursor    1 thread(s):    828136 reads/s per thread,     828136 in all
+cursor    2 thread(s):    935274 reads/s per thread,    1870547 in all
+cursor    4 thread(s):    952025 reads/s per thread,    3808101 in all
+cursor    8 thread(s):    350839 reads/s per thread,    2806712 in all
+== round-9/A1-scan.txt
+write   psitri::big::Transaction     1093.9 ns/key
+scan    psitri::big::Cursor             46.5 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            53.2 ns/key  (1000000 keys)
+get     psitri::big::Tree              358.6 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             26.7 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              317.9 ns/key  (1000000 found)
+== round-9/A1-write.txt
+rust write: 1000000 inserts in 0.556 s (1798331/s), 1000000 gets in 0.121 s (8248009/s), found 1000000
+== round-9/A1-writers.txt
+insert 1 thread(s):    818745 ops/s per thread,     818745 in all
+update 1 thread(s):    974609 ops/s per thread,     974609 in all
+get    1 thread(s):   8050234 ops/s per thread,    8050234 in all
+insert 2 thread(s):   1397709 ops/s per thread,    2795417 in all
+update 2 thread(s):   1370059 ops/s per thread,    2740118 in all
+get    2 thread(s):   7415748 ops/s per thread,   14831496 in all
+insert 4 thread(s):    805801 ops/s per thread,    3223205 in all
+update 4 thread(s):    533654 ops/s per thread,    2134615 in all
+get    4 thread(s):   2603105 ops/s per thread,   10412418 in all
+insert 8 thread(s):    223735 ops/s per thread,    1789882 in all
+update 8 thread(s):    198769 ops/s per thread,    1590154 in all
+get    8 thread(s):   2215042 ops/s per thread,   17720339 in all
+== round-9/R-get_cache.txt
+round 0 off: 209.6 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 199.9 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 200.4 ns/op (48000000 value bytes, backlog 58)
+round 0 on, every draw wins: 203.1 ns/op (48000000 value bytes, backlog 28652)
+round 1 off: 201.7 ns/op (48000000 value bytes, backlog 28652)
+round 1 on, no draw wins: 228.2 ns/op (48000000 value bytes, backlog 28652)
+round 1 on, initial difficulty: 219.7 ns/op (48000000 value bytes, backlog 28657)
+round 1 on, every draw wins: 222.1 ns/op (48000000 value bytes, backlog 30579)
+round 2 off: 212.6 ns/op (48000000 value bytes, backlog 30579)
+round 2 on, no draw wins: 212.7 ns/op (48000000 value bytes, backlog 30579)
+round 2 on, initial difficulty: 209.8 ns/op (48000000 value bytes, backlog 30580)
+round 2 on, every draw wins: 216.1 ns/op (48000000 value bytes, backlog 30654)
+round 3 off: 232.4 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, no draw wins: 218.9 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, initial difficulty: 224.1 ns/op (48000000 value bytes, backlog 30654)
+round 3 on, every draw wins: 230.1 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 228.0 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 225.0 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 228.5 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 261.1 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 201.7 ns/op (+0.0% vs off)
+best on, no draw wins: 199.9 ns/op (-0.9% vs off)
+best on, initial difficulty: 200.4 ns/op (-0.7% vs off)
+best on, every draw wins: 203.1 ns/op (+0.7% vs off)
+== round-9/R-readers.txt
+get_root  1 thread(s):   5106341 reads/s per thread,    5106341 in all
+get_root  2 thread(s):   1717017 reads/s per thread,    3434033 in all
+get_root  4 thread(s):    689188 reads/s per thread,    2756751 in all
+get_root  8 thread(s):    115998 reads/s per thread,     927985 in all
+shared    1 thread(s):   4990362 reads/s per thread,    4990362 in all
+shared    2 thread(s):   5975763 reads/s per thread,   11951526 in all
+shared    4 thread(s):   6974156 reads/s per thread,   27896622 in all
+shared    8 thread(s):   4313821 reads/s per thread,   34510569 in all
+cursor    1 thread(s):    789308 reads/s per thread,     789308 in all
+cursor    2 thread(s):    795699 reads/s per thread,    1591399 in all
+cursor    4 thread(s):    829183 reads/s per thread,    3316734 in all
+cursor    8 thread(s):    329026 reads/s per thread,    2632212 in all
+== round-9/R-scan.txt
+write   psitri::big::Transaction     1005.9 ns/key
+scan    psitri::big::Cursor             46.2 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            51.6 ns/key  (1000000 keys)
+get     psitri::big::Tree              352.7 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             23.4 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              297.5 ns/key  (1000000 found)
+== round-9/R-write.txt
+rust write: 1000000 inserts in 0.549 s (1821023/s), 1000000 gets in 0.124 s (8074984/s), found 1000000
+== round-9/R-writers.txt
+insert 1 thread(s):    826196 ops/s per thread,     826196 in all
+update 1 thread(s):    970753 ops/s per thread,     970753 in all
+get    1 thread(s):   8106274 ops/s per thread,    8106274 in all
+insert 2 thread(s):   1364064 ops/s per thread,    2728128 in all
+update 2 thread(s):   1433952 ops/s per thread,    2867904 in all
+get    2 thread(s):   7754597 ops/s per thread,   15509195 in all
+insert 4 thread(s):    817136 ops/s per thread,    3268544 in all
+update 4 thread(s):    511669 ops/s per thread,    2046674 in all
+get    4 thread(s):   2096028 ops/s per thread,    8384114 in all
+insert 8 thread(s):    222442 ops/s per thread,    1779536 in all
+update 8 thread(s):    200861 ops/s per thread,    1606888 in all
+get    8 thread(s):   2098238 ops/s per thread,   16785907 in all
+== round-9/R1-get_cache.txt
+round 0 off: 202.7 ns/op (48000000 value bytes, backlog 0)
+round 0 on, no draw wins: 197.3 ns/op (48000000 value bytes, backlog 0)
+round 0 on, initial difficulty: 197.1 ns/op (48000000 value bytes, backlog 54)
+round 0 on, every draw wins: 201.2 ns/op (48000000 value bytes, backlog 29390)
+round 1 off: 198.2 ns/op (48000000 value bytes, backlog 29390)
+round 1 on, no draw wins: 197.2 ns/op (48000000 value bytes, backlog 29390)
+round 1 on, initial difficulty: 198.2 ns/op (48000000 value bytes, backlog 29396)
+round 1 on, every draw wins: 205.5 ns/op (48000000 value bytes, backlog 30617)
+round 2 off: 204.8 ns/op (48000000 value bytes, backlog 30617)
+round 2 on, no draw wins: 205.5 ns/op (48000000 value bytes, backlog 30617)
+round 2 on, initial difficulty: 208.4 ns/op (48000000 value bytes, backlog 30617)
+round 2 on, every draw wins: 209.5 ns/op (48000000 value bytes, backlog 30657)
+round 3 off: 207.7 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, no draw wins: 206.5 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, initial difficulty: 207.9 ns/op (48000000 value bytes, backlog 30657)
+round 3 on, every draw wins: 209.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 off: 208.6 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, no draw wins: 209.2 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, initial difficulty: 211.4 ns/op (48000000 value bytes, backlog 30657)
+round 4 on, every draw wins: 212.2 ns/op (48000000 value bytes, backlog 30657)
+keys 1000000, reads 2000000
+best off: 198.2 ns/op (+0.0% vs off)
+best on, no draw wins: 197.2 ns/op (-0.5% vs off)
+best on, initial difficulty: 197.1 ns/op (-0.5% vs off)
+best on, every draw wins: 201.2 ns/op (+1.5% vs off)
+== round-9/R1-readers.txt
+get_root  1 thread(s):   4930218 reads/s per thread,    4930218 in all
+get_root  2 thread(s):   1671244 reads/s per thread,    3342487 in all
+get_root  4 thread(s):    655532 reads/s per thread,    2622128 in all
+get_root  8 thread(s):    114832 reads/s per thread,     918655 in all
+shared    1 thread(s):   5142784 reads/s per thread,    5142784 in all
+shared    2 thread(s):   6958084 reads/s per thread,   13916169 in all
+shared    4 thread(s):   7522895 reads/s per thread,   30091581 in all
+shared    8 thread(s):   4517616 reads/s per thread,   36140930 in all
+cursor    1 thread(s):    675066 reads/s per thread,     675066 in all
+cursor    2 thread(s):    775765 reads/s per thread,    1551530 in all
+cursor    4 thread(s):    628704 reads/s per thread,    2514815 in all
+cursor    8 thread(s):    311436 reads/s per thread,    2491491 in all
+== round-9/R1-scan.txt
+write   psitri::big::Transaction     1007.2 ns/key
+scan    psitri::big::Cursor             45.3 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            51.0 ns/key  (1000000 keys)
+get     psitri::big::Tree              388.1 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             23.9 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              294.7 ns/key  (1000000 found)
+== round-9/R1-write.txt
+rust write: 1000000 inserts in 0.553 s (1808084/s), 1000000 gets in 0.119 s (8419062/s), found 1000000
+== round-9/R1-writers.txt
+insert 1 thread(s):    851438 ops/s per thread,     851438 in all
+update 1 thread(s):    954153 ops/s per thread,     954153 in all
+get    1 thread(s):   5827772 ops/s per thread,    5827772 in all
+insert 2 thread(s):   1163555 ops/s per thread,    2327109 in all
+update 2 thread(s):   1308473 ops/s per thread,    2616946 in all
+get    2 thread(s):   7503439 ops/s per thread,   15006878 in all
+insert 4 thread(s):    905986 ops/s per thread,    3623945 in all
+update 4 thread(s):    609380 ops/s per thread,    2437521 in all
+get    4 thread(s):   2630338 ops/s per thread,   10521351 in all
+insert 8 thread(s):    259881 ops/s per thread,    2079047 in all
+update 8 thread(s):    210597 ops/s per thread,    1684774 in all
+get    8 thread(s):   2054878 ops/s per thread,   16439028 in all

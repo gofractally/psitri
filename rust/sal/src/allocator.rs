@@ -371,7 +371,7 @@ pub struct Reader<'a> {
     writing: PtrAddress,
     /// The reading session's part in the read cache ([`crate::read_cache`]):
     /// none for a store opened read-only and for the compactor's own reads.
-    cache: Option<&'a crate::read_cache::SessionCache>,
+    cache: Option<&'a crate::read_cache::SessionCache<'a>>,
 }
 impl<'a> Reader<'a> {
     pub(crate) fn new(alloc: &'a Allocator, writing: PtrAddress) -> Self {
@@ -381,7 +381,7 @@ impl<'a> Reader<'a> {
             cache: None,
         }
     }
-    pub(crate) fn sampling(mut self, cache: &'a crate::read_cache::SessionCache) -> Self {
+    pub(crate) fn sampling(mut self, cache: &'a crate::read_cache::SessionCache<'a>) -> Self {
         self.cache = Some(cache);
         self
     }
@@ -1371,6 +1371,23 @@ impl Allocator {
     pub fn health_reader(&self) -> HealthReader {
         HealthReader::new(Arc::clone(&self.health))
     }
+    /// One row per session number, as [`HealthReader::session_io`].
+    pub fn session_io_rows(&self, out: &mut [crate::SessionIoRow]) -> usize {
+        self.health.io.rows(out)
+    }
+    /// As [`HealthReader::segment_reads`].
+    pub fn segment_reads(&self, out: &mut [f64]) {
+        self.health.io.segment_reads(out)
+    }
+    /// The I/O counters of session number `session`.
+    pub(crate) fn session_io(&self, session: u32) -> &crate::session_io::SessionIo {
+        self.health.io.session(session)
+    }
+    /// Whether segment `seg` is pinned now, by its state word.
+    pub(crate) fn segment_is_pinned(&self, seg: u32) -> bool {
+        (seg as u64) < self.segment_count() as u64
+            && self.meta_flags(seg).load(Relaxed) & state::segment_meta::PINNED != 0
+    }
     /// What the health figures report as `prior_shutdown`: the engine says
     /// what it found in the `shutdown` record before it opened the store (the
     /// record says "open" from then on).
@@ -1949,7 +1966,15 @@ impl Allocator {
     /// `alloc_session_num`: one of the 64 session numbers (a bit of
     /// `session_data::free_sessions`), and with it a read lock and the session's
     /// slots in the mapped state.
-    pub(crate) fn begin_session(&self) -> Result<u32> {
+    ///
+    /// `kind` is what the session is for, stored in the number's I/O block
+    /// ([`crate::session_io`]) as soon as the number is had. (Taking the
+    /// number acquires what giving it back released: the kind stored here
+    /// comes after the last owner's clearing of it, on every machine. Between
+    /// the taking and the store a sampler sees the number in use with no
+    /// kind, as it does between the clearing and the giving back in
+    /// `end_session`.)
+    pub(crate) fn begin_session(&self, kind: crate::SessionKind) -> Result<u32> {
         if self.read_only() || self.rw().closed {
             return Err(Error::InvalidArgument(
                 "sessions exist on a store that is open for writing and not closed".into(),
@@ -1964,19 +1989,22 @@ impl Allocator {
                 ));
             }
             let n = bits.trailing_zeros();
-            match free.compare_exchange_weak(bits, bits & !(1u64 << n), Relaxed, Relaxed) {
+            match free.compare_exchange_weak(bits, bits & !(1u64 << n), Acquire, Relaxed) {
                 Ok(_) => break n,
                 Err(now) => bits = now,
             }
         };
+        self.session_io(num).set_kind(Some(kind));
         self.rw().sessions.fetch_add(1, Relaxed);
         Ok(num)
     }
     /// `release_session_num`.
     pub(crate) fn end_session(&self, num: u32) {
+        self.session_io(num).set_kind(None);
+        // (released: see `begin_session`)
         self.header
             .atomic_u64(state::session_data::FREE_SESSIONS)
-            .fetch_or(1u64 << num, Relaxed);
+            .fetch_or(1u64 << num, Release);
         self.rw().sessions.fetch_sub(1, Relaxed);
     }
     /// `session_data::next_session_segment_seq`.

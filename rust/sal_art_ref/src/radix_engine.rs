@@ -1379,7 +1379,7 @@ impl<'a> ReadSession<'a> {
                 ));
             }
             let alloc: &'a Allocator = &self.db.alloc;
-            let mut ses = AllocatorSession::new(alloc)?;
+            let mut ses = AllocatorSession::new_of_kind(alloc, sal::SessionKind::Read)?;
             // C++ `read_session`: dropping a snapshot must never run the dead
             // lineage's teardown on the reader's thread: every last reference
             // this session gives up goes to the release thread

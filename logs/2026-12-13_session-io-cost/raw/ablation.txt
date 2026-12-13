@@ -1,0 +1,507 @@
+== rounds.txt
+round 1 15:19:15 load { 5.58 5.87 6.30 }
+round 2 15:20:23 load { 7.31 6.33 6.44 }
+round 3 15:21:30 load { 7.94 6.68 6.56 }
+round 4 15:22:37 load { 7.67 6.89 6.65 }
+round 5 15:23:45 load { 7.94 7.13 6.76 }
+done 15:24:52 load { 8.03 7.34 6.86 }
+== round-1/A-readers.txt
+get_root  1 thread(s):   5370937 reads/s per thread,    5370937 in all
+get_root  2 thread(s):   2033613 reads/s per thread,    4067225 in all
+get_root  4 thread(s):   1009539 reads/s per thread,    4038154 in all
+get_root  8 thread(s):    267687 reads/s per thread,    2141495 in all
+shared    1 thread(s):  11532925 reads/s per thread,   11532925 in all
+shared    2 thread(s):  11342113 reads/s per thread,   22684226 in all
+shared    4 thread(s):  11231150 reads/s per thread,   44924601 in all
+shared    8 thread(s):  11244991 reads/s per thread,   89959931 in all
+cursor    1 thread(s):   1840870 reads/s per thread,    1840870 in all
+cursor    2 thread(s):   1711457 reads/s per thread,    3422915 in all
+cursor    4 thread(s):   1366058 reads/s per thread,    5464234 in all
+cursor    8 thread(s):    640867 reads/s per thread,    5126935 in all
+== round-1/A-scan.txt
+write   psitri::big::Transaction      558.7 ns/key
+scan    psitri::big::Cursor             36.8 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            43.4 ns/key  (1000000 keys)
+get     psitri::big::Tree              289.1 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.3 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              283.4 ns/key  (1000000 found)
+== round-1/B-readers.txt
+get_root  1 thread(s):   5186854 reads/s per thread,    5186854 in all
+get_root  2 thread(s):   2190796 reads/s per thread,    4381593 in all
+get_root  4 thread(s):   1035408 reads/s per thread,    4141634 in all
+get_root  8 thread(s):    281792 reads/s per thread,    2254336 in all
+shared    1 thread(s):  11367573 reads/s per thread,   11367573 in all
+shared    2 thread(s):  11154467 reads/s per thread,   22308933 in all
+shared    4 thread(s):  10501593 reads/s per thread,   42006371 in all
+shared    8 thread(s):  10499841 reads/s per thread,   83998726 in all
+cursor    1 thread(s):   1845538 reads/s per thread,    1845538 in all
+cursor    2 thread(s):   1707807 reads/s per thread,    3415615 in all
+cursor    4 thread(s):   1422913 reads/s per thread,    5691654 in all
+cursor    8 thread(s):    655397 reads/s per thread,    5243179 in all
+== round-1/B-scan.txt
+write   psitri::big::Transaction      552.6 ns/key
+scan    psitri::big::Cursor             37.4 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            41.8 ns/key  (1000000 keys)
+get     psitri::big::Tree              283.4 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             20.7 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              260.8 ns/key  (1000000 found)
+== round-1/E1-readers.txt
+get_root  1 thread(s):   5210952 reads/s per thread,    5210952 in all
+get_root  2 thread(s):   2067264 reads/s per thread,    4134529 in all
+get_root  4 thread(s):   1012739 reads/s per thread,    4050957 in all
+get_root  8 thread(s):    266108 reads/s per thread,    2128864 in all
+shared    1 thread(s):  11311294 reads/s per thread,   11311294 in all
+shared    2 thread(s):  11103554 reads/s per thread,   22207109 in all
+shared    4 thread(s):  10732287 reads/s per thread,   42929149 in all
+shared    8 thread(s):  10780966 reads/s per thread,   86247726 in all
+cursor    1 thread(s):   1864679 reads/s per thread,    1864679 in all
+cursor    2 thread(s):   1676806 reads/s per thread,    3353611 in all
+cursor    4 thread(s):   1404691 reads/s per thread,    5618765 in all
+cursor    8 thread(s):    632195 reads/s per thread,    5057558 in all
+== round-1/E1-scan.txt
+write   psitri::big::Transaction      570.8 ns/key
+scan    psitri::big::Cursor             38.1 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            43.8 ns/key  (1000000 keys)
+get     psitri::big::Tree              285.6 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.1 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              265.7 ns/key  (1000000 found)
+== round-1/E2-readers.txt
+get_root  1 thread(s):   4493138 reads/s per thread,    4493138 in all
+get_root  2 thread(s):   2074992 reads/s per thread,    4149983 in all
+get_root  4 thread(s):    997592 reads/s per thread,    3990368 in all
+get_root  8 thread(s):    261974 reads/s per thread,    2095789 in all
+shared    1 thread(s):  11012692 reads/s per thread,   11012692 in all
+shared    2 thread(s):  10845937 reads/s per thread,   21691875 in all
+shared    4 thread(s):  10576569 reads/s per thread,   42306278 in all
+shared    8 thread(s):   9444654 reads/s per thread,   75557232 in all
+cursor    1 thread(s):   1838822 reads/s per thread,    1838822 in all
+cursor    2 thread(s):   1668424 reads/s per thread,    3336847 in all
+cursor    4 thread(s):   1481805 reads/s per thread,    5927220 in all
+cursor    8 thread(s):    604324 reads/s per thread,    4834591 in all
+== round-1/E2-scan.txt
+write   psitri::big::Transaction      572.8 ns/key
+scan    psitri::big::Cursor             36.7 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            41.5 ns/key  (1000000 keys)
+get     psitri::big::Tree              289.8 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             20.9 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              277.7 ns/key  (1000000 found)
+== round-1/E3-readers.txt
+get_root  1 thread(s):   4055075 reads/s per thread,    4055075 in all
+get_root  2 thread(s):   2044233 reads/s per thread,    4088466 in all
+get_root  4 thread(s):    983557 reads/s per thread,    3934229 in all
+get_root  8 thread(s):    265374 reads/s per thread,    2122996 in all
+shared    1 thread(s):  10825818 reads/s per thread,   10825818 in all
+shared    2 thread(s):  10693134 reads/s per thread,   21386268 in all
+shared    4 thread(s):  10508551 reads/s per thread,   42034204 in all
+shared    8 thread(s):  10468025 reads/s per thread,   83744196 in all
+cursor    1 thread(s):   1869227 reads/s per thread,    1869227 in all
+cursor    2 thread(s):   1507953 reads/s per thread,    3015906 in all
+cursor    4 thread(s):   1355735 reads/s per thread,    5422941 in all
+cursor    8 thread(s):    639490 reads/s per thread,    5115922 in all
+== round-1/E3-scan.txt
+write   psitri::big::Transaction      577.1 ns/key
+scan    psitri::big::Cursor             36.5 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            40.6 ns/key  (1000000 keys)
+get     psitri::big::Tree              292.2 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.2 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              279.4 ns/key  (1000000 found)
+== round-2/A-readers.txt
+get_root  1 thread(s):   5141555 reads/s per thread,    5141555 in all
+get_root  2 thread(s):   2032470 reads/s per thread,    4064940 in all
+get_root  4 thread(s):   1011413 reads/s per thread,    4045650 in all
+get_root  8 thread(s):    267756 reads/s per thread,    2142050 in all
+shared    1 thread(s):  11451805 reads/s per thread,   11451805 in all
+shared    2 thread(s):  11255601 reads/s per thread,   22511202 in all
+shared    4 thread(s):  11080330 reads/s per thread,   44321318 in all
+shared    8 thread(s):  11148481 reads/s per thread,   89187845 in all
+cursor    1 thread(s):   1813927 reads/s per thread,    1813927 in all
+cursor    2 thread(s):   1625506 reads/s per thread,    3251012 in all
+cursor    4 thread(s):   1355627 reads/s per thread,    5422506 in all
+cursor    8 thread(s):    626637 reads/s per thread,    5013097 in all
+== round-2/A-scan.txt
+write   psitri::big::Transaction      565.5 ns/key
+scan    psitri::big::Cursor             36.2 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            43.5 ns/key  (1000000 keys)
+get     psitri::big::Tree              302.5 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.4 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              288.7 ns/key  (1000000 found)
+== round-2/B-readers.txt
+get_root  1 thread(s):   4388091 reads/s per thread,    4388091 in all
+get_root  2 thread(s):   2146397 reads/s per thread,    4292795 in all
+get_root  4 thread(s):   1026364 reads/s per thread,    4105455 in all
+get_root  8 thread(s):    280524 reads/s per thread,    2244189 in all
+shared    1 thread(s):  10856984 reads/s per thread,   10856984 in all
+shared    2 thread(s):  10743783 reads/s per thread,   21487567 in all
+shared    4 thread(s):  10634821 reads/s per thread,   42539283 in all
+shared    8 thread(s):  10484536 reads/s per thread,   83876289 in all
+cursor    1 thread(s):   1819951 reads/s per thread,    1819951 in all
+cursor    2 thread(s):   1590446 reads/s per thread,    3180892 in all
+cursor    4 thread(s):   1387394 reads/s per thread,    5549575 in all
+cursor    8 thread(s):    642421 reads/s per thread,    5139368 in all
+== round-2/B-scan.txt
+write   psitri::big::Transaction      564.3 ns/key
+scan    psitri::big::Cursor             37.8 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            43.7 ns/key  (1000000 keys)
+get     psitri::big::Tree              307.1 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.1 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              283.2 ns/key  (1000000 found)
+== round-2/E1-readers.txt
+get_root  1 thread(s):   5065859 reads/s per thread,    5065859 in all
+get_root  2 thread(s):   2044832 reads/s per thread,    4089663 in all
+get_root  4 thread(s):   1003818 reads/s per thread,    4015271 in all
+get_root  8 thread(s):    267991 reads/s per thread,    2143927 in all
+shared    1 thread(s):  11192008 reads/s per thread,   11192008 in all
+shared    2 thread(s):  11091628 reads/s per thread,   22183257 in all
+shared    4 thread(s):  10937872 reads/s per thread,   43751488 in all
+shared    8 thread(s):  11019237 reads/s per thread,   88153896 in all
+cursor    1 thread(s):   1833384 reads/s per thread,    1833384 in all
+cursor    2 thread(s):   1704774 reads/s per thread,    3409549 in all
+cursor    4 thread(s):   1430929 reads/s per thread,    5723714 in all
+cursor    8 thread(s):    643816 reads/s per thread,    5150524 in all
+== round-2/E1-scan.txt
+write   psitri::big::Transaction      577.4 ns/key
+scan    psitri::big::Cursor             38.0 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            42.4 ns/key  (1000000 keys)
+get     psitri::big::Tree              290.7 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             20.8 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              281.2 ns/key  (1000000 found)
+== round-2/E2-readers.txt
+get_root  1 thread(s):   4827526 reads/s per thread,    4827526 in all
+get_root  2 thread(s):   2167900 reads/s per thread,    4335799 in all
+get_root  4 thread(s):   1012056 reads/s per thread,    4048224 in all
+get_root  8 thread(s):    282187 reads/s per thread,    2257499 in all
+shared    1 thread(s):  10870910 reads/s per thread,   10870910 in all
+shared    2 thread(s):  10764631 reads/s per thread,   21529262 in all
+shared    4 thread(s):  10560868 reads/s per thread,   42243473 in all
+shared    8 thread(s):  10563296 reads/s per thread,   84506368 in all
+cursor    1 thread(s):   1814711 reads/s per thread,    1814711 in all
+cursor    2 thread(s):   1678364 reads/s per thread,    3356729 in all
+cursor    4 thread(s):   1382861 reads/s per thread,    5531445 in all
+cursor    8 thread(s):    661995 reads/s per thread,    5295960 in all
+== round-2/E2-scan.txt
+write   psitri::big::Transaction      570.3 ns/key
+scan    psitri::big::Cursor             36.8 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            41.1 ns/key  (1000000 keys)
+get     psitri::big::Tree              299.3 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.1 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              280.6 ns/key  (1000000 found)
+== round-2/E3-readers.txt
+get_root  1 thread(s):   4818363 reads/s per thread,    4818363 in all
+get_root  2 thread(s):   2018616 reads/s per thread,    4037233 in all
+get_root  4 thread(s):    998275 reads/s per thread,    3993102 in all
+get_root  8 thread(s):    266703 reads/s per thread,    2133625 in all
+shared    1 thread(s):  10904105 reads/s per thread,   10904105 in all
+shared    2 thread(s):  10778780 reads/s per thread,   21557561 in all
+shared    4 thread(s):  10583233 reads/s per thread,   42332931 in all
+shared    8 thread(s):  10548973 reads/s per thread,   84391781 in all
+cursor    1 thread(s):   1811493 reads/s per thread,    1811493 in all
+cursor    2 thread(s):   1657934 reads/s per thread,    3315869 in all
+cursor    4 thread(s):   1363967 reads/s per thread,    5455868 in all
+cursor    8 thread(s):    654305 reads/s per thread,    5234442 in all
+== round-2/E3-scan.txt
+write   psitri::big::Transaction      568.1 ns/key
+scan    psitri::big::Cursor             36.8 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            41.0 ns/key  (1000000 keys)
+get     psitri::big::Tree              301.3 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.1 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              279.5 ns/key  (1000000 found)
+== round-3/A-readers.txt
+get_root  1 thread(s):   5162378 reads/s per thread,    5162378 in all
+get_root  2 thread(s):   2023223 reads/s per thread,    4046445 in all
+get_root  4 thread(s):   1009617 reads/s per thread,    4038469 in all
+get_root  8 thread(s):    269445 reads/s per thread,    2155560 in all
+shared    1 thread(s):  11620556 reads/s per thread,   11620556 in all
+shared    2 thread(s):  11367394 reads/s per thread,   22734788 in all
+shared    4 thread(s):  11176097 reads/s per thread,   44704388 in all
+shared    8 thread(s):  11309968 reads/s per thread,   90479740 in all
+cursor    1 thread(s):   1860409 reads/s per thread,    1860409 in all
+cursor    2 thread(s):   1781283 reads/s per thread,    3562566 in all
+cursor    4 thread(s):   1458086 reads/s per thread,    5832345 in all
+cursor    8 thread(s):    662167 reads/s per thread,    5297335 in all
+== round-3/A-scan.txt
+write   psitri::big::Transaction      558.2 ns/key
+scan    psitri::big::Cursor             36.9 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            42.8 ns/key  (1000000 keys)
+get     psitri::big::Tree              299.6 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.2 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              285.0 ns/key  (1000000 found)
+== round-3/B-readers.txt
+get_root  1 thread(s):   4876351 reads/s per thread,    4876351 in all
+get_root  2 thread(s):   2022797 reads/s per thread,    4045595 in all
+get_root  4 thread(s):    994272 reads/s per thread,    3977089 in all
+get_root  8 thread(s):    263933 reads/s per thread,    2111465 in all
+shared    1 thread(s):  10788641 reads/s per thread,   10788641 in all
+shared    2 thread(s):  10662494 reads/s per thread,   21324989 in all
+shared    4 thread(s):  10572673 reads/s per thread,   42290694 in all
+shared    8 thread(s):  10509630 reads/s per thread,   84077036 in all
+cursor    1 thread(s):   1836562 reads/s per thread,    1836562 in all
+cursor    2 thread(s):   1674167 reads/s per thread,    3348335 in all
+cursor    4 thread(s):   1376240 reads/s per thread,    5504961 in all
+cursor    8 thread(s):    651294 reads/s per thread,    5210352 in all
+== round-3/B-scan.txt
+write   psitri::big::Transaction      563.2 ns/key
+scan    psitri::big::Cursor             37.7 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            42.1 ns/key  (1000000 keys)
+get     psitri::big::Tree              302.8 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.8 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              278.1 ns/key  (1000000 found)
+== round-3/E1-readers.txt
+get_root  1 thread(s):   5079569 reads/s per thread,    5079569 in all
+get_root  2 thread(s):   2034857 reads/s per thread,    4069713 in all
+get_root  4 thread(s):   1006572 reads/s per thread,    4026289 in all
+get_root  8 thread(s):    268672 reads/s per thread,    2149374 in all
+shared    1 thread(s):  11149464 reads/s per thread,   11149464 in all
+shared    2 thread(s):  10953477 reads/s per thread,   21906954 in all
+shared    4 thread(s):  10707120 reads/s per thread,   42828479 in all
+shared    8 thread(s):  10878680 reads/s per thread,   87029443 in all
+cursor    1 thread(s):   1818388 reads/s per thread,    1818388 in all
+cursor    2 thread(s):   1647546 reads/s per thread,    3295093 in all
+cursor    4 thread(s):   1364639 reads/s per thread,    5458555 in all
+cursor    8 thread(s):    653377 reads/s per thread,    5227016 in all
+== round-3/E1-scan.txt
+write   psitri::big::Transaction      575.3 ns/key
+scan    psitri::big::Cursor             38.9 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            42.9 ns/key  (1000000 keys)
+get     psitri::big::Tree              298.9 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.6 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              275.6 ns/key  (1000000 found)
+== round-3/E2-readers.txt
+get_root  1 thread(s):   4643782 reads/s per thread,    4643782 in all
+get_root  2 thread(s):   2028223 reads/s per thread,    4056447 in all
+get_root  4 thread(s):   1004911 reads/s per thread,    4019645 in all
+get_root  8 thread(s):    267494 reads/s per thread,    2139951 in all
+shared    1 thread(s):  10807048 reads/s per thread,   10807048 in all
+shared    2 thread(s):  10727271 reads/s per thread,   21454543 in all
+shared    4 thread(s):  10528024 reads/s per thread,   42112097 in all
+shared    8 thread(s):  10582149 reads/s per thread,   84657188 in all
+cursor    1 thread(s):   1856288 reads/s per thread,    1856288 in all
+cursor    2 thread(s):   1695479 reads/s per thread,    3390959 in all
+cursor    4 thread(s):   1424183 reads/s per thread,    5696731 in all
+cursor    8 thread(s):    645404 reads/s per thread,    5163231 in all
+== round-3/E2-scan.txt
+write   psitri::big::Transaction      667.0 ns/key
+scan    psitri::big::Cursor             37.8 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            41.9 ns/key  (1000000 keys)
+get     psitri::big::Tree              298.9 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             20.6 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              272.1 ns/key  (1000000 found)
+== round-3/E3-readers.txt
+get_root  1 thread(s):   4675772 reads/s per thread,    4675772 in all
+get_root  2 thread(s):   2028877 reads/s per thread,    4057754 in all
+get_root  4 thread(s):   1002059 reads/s per thread,    4008237 in all
+get_root  8 thread(s):    266999 reads/s per thread,    2135995 in all
+shared    1 thread(s):  10824545 reads/s per thread,   10824545 in all
+shared    2 thread(s):  10723975 reads/s per thread,   21447949 in all
+shared    4 thread(s):  10521774 reads/s per thread,   42087094 in all
+shared    8 thread(s):  10495048 reads/s per thread,   83960380 in all
+cursor    1 thread(s):   1821362 reads/s per thread,    1821362 in all
+cursor    2 thread(s):   1699117 reads/s per thread,    3398235 in all
+cursor    4 thread(s):   1463564 reads/s per thread,    5854256 in all
+cursor    8 thread(s):    639526 reads/s per thread,    5116209 in all
+== round-3/E3-scan.txt
+write   psitri::big::Transaction      571.6 ns/key
+scan    psitri::big::Cursor             37.0 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            41.4 ns/key  (1000000 keys)
+get     psitri::big::Tree              311.7 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.3 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              284.9 ns/key  (1000000 found)
+== round-4/A-readers.txt
+get_root  1 thread(s):   5467027 reads/s per thread,    5467027 in all
+get_root  2 thread(s):   2012186 reads/s per thread,    4024372 in all
+get_root  4 thread(s):   1010580 reads/s per thread,    4042321 in all
+get_root  8 thread(s):    269311 reads/s per thread,    2154489 in all
+shared    1 thread(s):  11582305 reads/s per thread,   11582305 in all
+shared    2 thread(s):  11483269 reads/s per thread,   22966539 in all
+shared    4 thread(s):  11245872 reads/s per thread,   44983487 in all
+shared    8 thread(s):  10129815 reads/s per thread,   81038519 in all
+cursor    1 thread(s):   1828600 reads/s per thread,    1828600 in all
+cursor    2 thread(s):   1615830 reads/s per thread,    3231661 in all
+cursor    4 thread(s):   1397046 reads/s per thread,    5588184 in all
+cursor    8 thread(s):    637298 reads/s per thread,    5098387 in all
+== round-4/A-scan.txt
+write   psitri::big::Transaction      579.3 ns/key
+scan    psitri::big::Cursor             36.9 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            42.0 ns/key  (1000000 keys)
+get     psitri::big::Tree              304.9 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.4 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              286.7 ns/key  (1000000 found)
+== round-4/B-readers.txt
+get_root  1 thread(s):   4992173 reads/s per thread,    4992173 in all
+get_root  2 thread(s):   2141390 reads/s per thread,    4282779 in all
+get_root  4 thread(s):   1028686 reads/s per thread,    4114743 in all
+get_root  8 thread(s):    279308 reads/s per thread,    2234460 in all
+shared    1 thread(s):  10861132 reads/s per thread,   10861132 in all
+shared    2 thread(s):  10830879 reads/s per thread,   21661758 in all
+shared    4 thread(s):  10628033 reads/s per thread,   42512131 in all
+shared    8 thread(s):   8433809 reads/s per thread,   67470474 in all
+cursor    1 thread(s):   1777164 reads/s per thread,    1777164 in all
+cursor    2 thread(s):   1664458 reads/s per thread,    3328915 in all
+cursor    4 thread(s):   1438367 reads/s per thread,    5753466 in all
+cursor    8 thread(s):    648859 reads/s per thread,    5190868 in all
+== round-4/B-scan.txt
+write   psitri::big::Transaction      576.8 ns/key
+scan    psitri::big::Cursor             38.2 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            44.7 ns/key  (1000000 keys)
+get     psitri::big::Tree              297.6 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.4 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              285.4 ns/key  (1000000 found)
+== round-4/E1-readers.txt
+get_root  1 thread(s):   4941037 reads/s per thread,    4941037 in all
+get_root  2 thread(s):   2023842 reads/s per thread,    4047684 in all
+get_root  4 thread(s):   1004611 reads/s per thread,    4018444 in all
+get_root  8 thread(s):    267684 reads/s per thread,    2141473 in all
+shared    1 thread(s):  11096749 reads/s per thread,   11096749 in all
+shared    2 thread(s):  10930745 reads/s per thread,   21861490 in all
+shared    4 thread(s):  10708319 reads/s per thread,   42833276 in all
+shared    8 thread(s):  10798216 reads/s per thread,   86385732 in all
+cursor    1 thread(s):   1857660 reads/s per thread,    1857660 in all
+cursor    2 thread(s):   1756756 reads/s per thread,    3513513 in all
+cursor    4 thread(s):   1374900 reads/s per thread,    5499599 in all
+cursor    8 thread(s):    638576 reads/s per thread,    5108605 in all
+== round-4/E1-scan.txt
+write   psitri::big::Transaction      557.5 ns/key
+scan    psitri::big::Cursor             38.3 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            43.6 ns/key  (1000000 keys)
+get     psitri::big::Tree              299.4 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.6 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              289.7 ns/key  (1000000 found)
+== round-4/E2-readers.txt
+get_root  1 thread(s):   5283449 reads/s per thread,    5283449 in all
+get_root  2 thread(s):   2009566 reads/s per thread,    4019132 in all
+get_root  4 thread(s):   1004078 reads/s per thread,    4016312 in all
+get_root  8 thread(s):    266854 reads/s per thread,    2134834 in all
+shared    1 thread(s):  10877111 reads/s per thread,   10877111 in all
+shared    2 thread(s):  10759008 reads/s per thread,   21518016 in all
+shared    4 thread(s):  10584850 reads/s per thread,   42339401 in all
+shared    8 thread(s):   9918333 reads/s per thread,   79346663 in all
+cursor    1 thread(s):   1831100 reads/s per thread,    1831100 in all
+cursor    2 thread(s):   1756756 reads/s per thread,    3513512 in all
+cursor    4 thread(s):   1385912 reads/s per thread,    5543648 in all
+cursor    8 thread(s):    633855 reads/s per thread,    5070840 in all
+== round-4/E2-scan.txt
+write   psitri::big::Transaction      574.3 ns/key
+scan    psitri::big::Cursor             37.0 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            40.5 ns/key  (1000000 keys)
+get     psitri::big::Tree              306.6 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.3 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              288.7 ns/key  (1000000 found)
+== round-4/E3-readers.txt
+get_root  1 thread(s):   4794559 reads/s per thread,    4794559 in all
+get_root  2 thread(s):   2013062 reads/s per thread,    4026125 in all
+get_root  4 thread(s):   1001012 reads/s per thread,    4004050 in all
+get_root  8 thread(s):    267275 reads/s per thread,    2138201 in all
+shared    1 thread(s):  10810600 reads/s per thread,   10810600 in all
+shared    2 thread(s):  10562483 reads/s per thread,   21124966 in all
+shared    4 thread(s):  10390863 reads/s per thread,   41563453 in all
+shared    8 thread(s):  10474200 reads/s per thread,   83793600 in all
+cursor    1 thread(s):   1814796 reads/s per thread,    1814796 in all
+cursor    2 thread(s):   1644827 reads/s per thread,    3289654 in all
+cursor    4 thread(s):   1372020 reads/s per thread,    5488080 in all
+cursor    8 thread(s):    640816 reads/s per thread,    5126525 in all
+== round-4/E3-scan.txt
+write   psitri::big::Transaction      570.3 ns/key
+scan    psitri::big::Cursor             36.5 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            41.1 ns/key  (1000000 keys)
+get     psitri::big::Tree              317.4 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.7 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              284.5 ns/key  (1000000 found)
+== round-5/A-readers.txt
+get_root  1 thread(s):   5055762 reads/s per thread,    5055762 in all
+get_root  2 thread(s):   2016439 reads/s per thread,    4032878 in all
+get_root  4 thread(s):   1007006 reads/s per thread,    4028024 in all
+get_root  8 thread(s):    267547 reads/s per thread,    2140373 in all
+shared    1 thread(s):  11509196 reads/s per thread,   11509196 in all
+shared    2 thread(s):  11441393 reads/s per thread,   22882787 in all
+shared    4 thread(s):  11149061 reads/s per thread,   44596243 in all
+shared    8 thread(s):  11229625 reads/s per thread,   89837001 in all
+cursor    1 thread(s):   1824893 reads/s per thread,    1824893 in all
+cursor    2 thread(s):   1634304 reads/s per thread,    3268607 in all
+cursor    4 thread(s):   1341714 reads/s per thread,    5366855 in all
+cursor    8 thread(s):    648316 reads/s per thread,    5186529 in all
+== round-5/A-scan.txt
+write   psitri::big::Transaction      569.4 ns/key
+scan    psitri::big::Cursor             35.7 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            43.1 ns/key  (1000000 keys)
+get     psitri::big::Tree              306.0 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.6 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              289.0 ns/key  (1000000 found)
+== round-5/B-readers.txt
+get_root  1 thread(s):   4840764 reads/s per thread,    4840764 in all
+get_root  2 thread(s):   2027657 reads/s per thread,    4055313 in all
+get_root  4 thread(s):   1009157 reads/s per thread,    4036628 in all
+get_root  8 thread(s):    265175 reads/s per thread,    2121400 in all
+shared    1 thread(s):  10969824 reads/s per thread,   10969824 in all
+shared    2 thread(s):  10756920 reads/s per thread,   21513841 in all
+shared    4 thread(s):  10591515 reads/s per thread,   42366058 in all
+shared    8 thread(s):  10585510 reads/s per thread,   84684081 in all
+cursor    1 thread(s):   1821004 reads/s per thread,    1821004 in all
+cursor    2 thread(s):   1660771 reads/s per thread,    3321543 in all
+cursor    4 thread(s):   1402628 reads/s per thread,    5610510 in all
+cursor    8 thread(s):    635341 reads/s per thread,    5082731 in all
+== round-5/B-scan.txt
+write   psitri::big::Transaction      570.7 ns/key
+scan    psitri::big::Cursor             38.0 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            42.6 ns/key  (1000000 keys)
+get     psitri::big::Tree              308.3 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.1 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              289.8 ns/key  (1000000 found)
+== round-5/E1-readers.txt
+get_root  1 thread(s):   5034416 reads/s per thread,    5034416 in all
+get_root  2 thread(s):   2016781 reads/s per thread,    4033563 in all
+get_root  4 thread(s):   1004335 reads/s per thread,    4017339 in all
+get_root  8 thread(s):    267306 reads/s per thread,    2138448 in all
+shared    1 thread(s):  11144092 reads/s per thread,   11144092 in all
+shared    2 thread(s):  10971940 reads/s per thread,   21943881 in all
+shared    4 thread(s):  10790836 reads/s per thread,   43163345 in all
+shared    8 thread(s):  10792372 reads/s per thread,   86338976 in all
+cursor    1 thread(s):   1818229 reads/s per thread,    1818229 in all
+cursor    2 thread(s):   1655625 reads/s per thread,    3311250 in all
+cursor    4 thread(s):   1367003 reads/s per thread,    5468010 in all
+cursor    8 thread(s):    636174 reads/s per thread,    5089392 in all
+== round-5/E1-scan.txt
+write   psitri::big::Transaction      564.6 ns/key
+scan    psitri::big::Cursor             38.0 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            43.0 ns/key  (1000000 keys)
+get     psitri::big::Tree              307.0 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.7 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              276.1 ns/key  (1000000 found)
+== round-5/E2-readers.txt
+get_root  1 thread(s):   4391891 reads/s per thread,    4391891 in all
+get_root  2 thread(s):   1994750 reads/s per thread,    3989499 in all
+get_root  4 thread(s):   1010566 reads/s per thread,    4042263 in all
+get_root  8 thread(s):    266228 reads/s per thread,    2129821 in all
+shared    1 thread(s):  10832198 reads/s per thread,   10832198 in all
+shared    2 thread(s):  10691548 reads/s per thread,   21383097 in all
+shared    4 thread(s):  10558312 reads/s per thread,   42233250 in all
+shared    8 thread(s):   9507387 reads/s per thread,   76059092 in all
+cursor    1 thread(s):   1832628 reads/s per thread,    1832628 in all
+cursor    2 thread(s):   1691759 reads/s per thread,    3383519 in all
+cursor    4 thread(s):   1392511 reads/s per thread,    5570045 in all
+cursor    8 thread(s):    584330 reads/s per thread,    4674639 in all
+== round-5/E2-scan.txt
+write   psitri::big::Transaction      563.4 ns/key
+scan    psitri::big::Cursor             36.9 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            42.3 ns/key  (1000000 keys)
+get     psitri::big::Tree              296.7 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             21.5 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              285.1 ns/key  (1000000 found)
+== round-5/E3-readers.txt
+get_root  1 thread(s):   4844460 reads/s per thread,    4844460 in all
+get_root  2 thread(s):   2006807 reads/s per thread,    4013613 in all
+get_root  4 thread(s):   1005829 reads/s per thread,    4023315 in all
+get_root  8 thread(s):    276955 reads/s per thread,    2215641 in all
+shared    1 thread(s):  10872375 reads/s per thread,   10872375 in all
+shared    2 thread(s):  10711164 reads/s per thread,   21422327 in all
+shared    4 thread(s):  10481120 reads/s per thread,   41924478 in all
+shared    8 thread(s):  10508895 reads/s per thread,   84071159 in all
+cursor    1 thread(s):   1822515 reads/s per thread,    1822515 in all
+cursor    2 thread(s):   1669709 reads/s per thread,    3339417 in all
+cursor    4 thread(s):   1484123 reads/s per thread,    5936490 in all
+cursor    8 thread(s):    637881 reads/s per thread,    5103046 in all
+== round-5/E3-scan.txt
+write   psitri::big::Transaction      560.8 ns/key
+scan    psitri::big::Cursor             36.6 ns/key  (1000000 keys, 16000000 bytes)
+scan    MergedCursor over it            40.7 ns/key  (1000000 keys)
+get     psitri::big::Tree              317.5 ns/key  (1000000 found)
+scan    sal_art_ref::Cursor             22.2 ns/key  (1000000 keys, 16000000 bytes)
+get     sal_art_ref::Tree              281.5 ns/key  (1000000 found)

@@ -354,11 +354,18 @@ impl Database {
     /// thread that writes; each root has one writer at a time
     /// ([`WriteSession::start_transaction`]).
     pub fn start_write_session(&self) -> Result<WriteSession<'_>> {
+        self.start_session_for(sal::SessionKind::Write)
+    }
+    /// A session as [`Database::start_write_session`] makes it, that the
+    /// store's health figures count as one for `kind`
+    /// ([`AllocatorSession::new_of_kind`]): the public interface reads
+    /// through sessions of this type too, and has one of its own.
+    pub fn start_session_for(&self, kind: sal::SessionKind) -> Result<WriteSession<'_>> {
         let sync = self
             .writer_sync()
             .ok_or_else(|| Error::InvalidArgument("the database is open read-only".into()))?;
         Ok(WriteSession {
-            ses: AllocatorSession::new(&self.alloc)?,
+            ses: AllocatorSession::new_of_kind(&self.alloc, kind)?,
             sync,
             snapshots: Snapshots::default(),
             scratch: None,
@@ -476,6 +483,21 @@ impl<'db> WriteSession<'db> {
     #[inline(always)]
     pub fn count_operation(&self, op: sal::SessionOperation, count: u64) {
         self.ses.count_operation(op, count);
+    }
+    /// Counts `bytes` of keys and values handed to the caller of the public
+    /// interface in this session's I/O counters
+    /// ([`AllocatorSession::count_user_read`]). As with `count_operation`,
+    /// the types of this crate count nothing by themselves.
+    #[inline(always)]
+    pub fn count_user_read(&self, bytes: u64) {
+        self.ses.count_user_read(bytes);
+    }
+    /// Counts `bytes` of keys and values the caller of the public interface
+    /// gave in a write that succeeded
+    /// ([`AllocatorSession::count_user_write`]).
+    #[inline(always)]
+    pub fn count_user_write(&self, bytes: u64) {
+        self.ses.count_user_write(bytes);
     }
 
     /// C++ `start_transaction(root)`: a transaction on root `index`, working on

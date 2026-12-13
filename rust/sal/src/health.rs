@@ -315,6 +315,25 @@ pub struct StoreHealth {
     /// not that (the store asks for four times its limit), nor the second
     /// (with no limit the store asks for the filesystem's capacity).
     pub max_database_size_bytes: u64,
+
+    // ── added for gofractally/psitri#63 (appended; the C++ `store_health` does
+    // not have these yet) ─────────────────────────────────────────────────────
+    /// What the sessions read, wrote and allocated, summed over the 64
+    /// session numbers ([`crate::session_io`]): bytes of keys and values
+    /// handed to callers and given by them, bytes the allocation positions
+    /// advanced by (against the bytes given: the write amplification), and
+    /// the estimated reads that found their object in a pinned segment and in
+    /// another. Since the store was opened; all 0 on a store opened read-only
+    /// (it has no sessions).
+    pub io: crate::SessionIoCounts,
+    /// Session numbers in use now by what they were started for
+    /// ([`crate::SessionKind`]): readers, writers, and the store's own
+    /// threads. Together: `sessions` (the figures of a sample are loaded one
+    /// after another, so while sessions start and end the three need not add
+    /// up to it).
+    pub read_sessions: u32,
+    pub write_sessions: u32,
+    pub background_sessions: u32,
 }
 
 /// C++ `sal::segment_health`: one segment's meta as it lies in the header.
@@ -337,6 +356,9 @@ const PRIOR_UNKNOWN: u8 = 255;
 /// What a [`HealthReader`] and its allocator share.
 pub(crate) struct HealthShared {
     header: MemRegion,
+    /// The sessions' I/O counters ([`crate::session_io`]): process memory,
+    /// alive as long as this value.
+    pub(crate) io: crate::session_io::SessionIoTable,
     /// `session_ops.bin`; empty for a store opened read-only.
     session_ops: MemRegion,
     /// The control-block allocator's header file and where its
@@ -377,6 +399,7 @@ impl HealthShared {
     ) -> HealthShared {
         HealthShared {
             header,
+            io: Default::default(),
             session_ops,
             ptrs,
             gate: AtomicU32::new(0),
@@ -595,6 +618,11 @@ impl HealthShared {
                 );
             }
         }
+        let (io, [read, write, background]) = self.io.totals();
+        out.io = io;
+        out.read_sessions = read;
+        out.write_sessions = write;
+        out.background_sessions = background;
         out
     }
     pub(crate) fn segments(&self, out: &mut [SegmentHealth]) -> usize {
@@ -644,5 +672,19 @@ impl HealthReader {
         let n = self.shared.segments(out);
         self.shared.leave();
         Some(n)
+    }
+    /// One row per session number (the first 64 of `out`): what the number is
+    /// in use for and its I/O counters ([`crate::session_io`]). Returns how
+    /// many were written. Process memory that lives as long as this handle:
+    /// it answers after the store was dropped too, with the last figures.
+    pub fn session_io(&self, out: &mut [crate::SessionIoRow]) -> usize {
+        self.shared.io.rows(out)
+    }
+    /// Estimated reads of each of the first `out.len()` segments since the
+    /// store was opened, from the reads the read cache sampled
+    /// ([`crate::session_io`]), summed over the sessions. Two readings give
+    /// the reads of each segment in between.
+    pub fn segment_reads(&self, out: &mut [f64]) {
+        self.shared.io.segment_reads(out)
     }
 }

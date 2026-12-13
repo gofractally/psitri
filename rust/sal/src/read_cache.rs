@@ -48,13 +48,16 @@ use std::time::Duration;
 /// What a session holds for the read cache: its generator and which queue is
 /// its own. Read and written by the session's thread only (the atomic is for
 /// the type to be `Sync`, as a [`crate::Reader`] is; it is never contended).
-pub struct SessionCache {
+pub struct SessionCache<'a> {
     rng: AtomicU64,
     session: u32,
+    /// The session's I/O counters ([`crate::session_io`]): a read that wins
+    /// the draw is counted there as hot or cold.
+    io: &'a crate::session_io::SessionIo,
 }
 
-impl SessionCache {
-    pub(crate) fn new(session: u32) -> SessionCache {
+impl<'a> SessionCache<'a> {
+    pub(crate) fn new(session: u32, io: &'a crate::session_io::SessionIo) -> SessionCache<'a> {
         // (Any seed that differs between sessions: nothing of the store's
         // format depends on the sequence.)
         let time = std::time::SystemTime::now()
@@ -65,7 +68,12 @@ impl SessionCache {
         SessionCache {
             rng: AtomicU64::new(seed),
             session,
+            io,
         }
+    }
+    #[inline(always)]
+    pub(crate) fn io(&self) -> &'a crate::session_io::SessionIo {
+        self.io
     }
 
     /// The next number of the session's generator (splitmix64: one addition
@@ -102,16 +110,30 @@ impl SessionCache {
         {
             return;
         }
-        self.won(alloc, address, word);
+        self.won(alloc, address, word, size as u32);
     }
 
     /// The draw was won (rare: the difficulty sees to that).
     #[cold]
     #[inline(never)]
-    fn won(&self, alloc: &Allocator, address: PtrAddress, word: ControlBlockData) {
+    fn won(&self, alloc: &Allocator, address: PtrAddress, word: ControlBlockData, size: u32) {
+        if word.is_custom() {
+            return;
+        }
+        // The measurement of gofractally/psitri#63, here because this read has
+        // left the fast path already: it stands for one over its chance of
+        // winning reads of an object that lay in a pinned segment, or in
+        // another one ([`crate::session_io`]).
+        let segment = word.loc().segment();
+        self.io.sampled_read(
+            segment,
+            alloc.segment_is_pinned(segment),
+            crate::session_io::reads_per_win(alloc.cache_difficulty_now(), size),
+            size as u64,
+        );
         // Only an object below its segment's modify boundary: one that a
         // writer may still change in place is not the compactor's to move.
-        if word.is_custom() || !alloc.is_read_only_loc(word.loc()) {
+        if !alloc.is_read_only_loc(word.loc()) {
             return;
         }
         let Some(cb) = alloc.control_blocks().control_block(address) else {

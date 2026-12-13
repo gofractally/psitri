@@ -152,6 +152,7 @@ impl Allocator {
         // back, and pinned segments over the budget stop being pinned
         self.recycle_segments()?;
         let mut ses = AllocatorSession::new(self)?;
+        ses.set_kind(crate::SessionKind::Background);
         let result = crate::read_cache::promote_rcache_data(self, &mut ses, &mut stats);
         let finished = ses.finish();
         result.and(finished).map(|()| stats)
@@ -163,6 +164,7 @@ impl Allocator {
     /// tests; the compactor thread chooses by the configured thresholds.
     pub fn compact_now(&self, min_freed: u32) -> Result<CompactStats> {
         let mut ses = AllocatorSession::new(self)?;
+        ses.set_kind(crate::SessionKind::Background);
         let mut stats = CompactStats::default();
         // the segments there are now: not the ones this pass fills
         // (`qualifies` decides, with the caller's threshold for both kinds)
@@ -204,6 +206,8 @@ fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
     let Ok(mut ses) = AllocatorSession::new(alloc) else {
         return; // all 64 session numbers are taken: nothing to compact with
     };
+    // (what the health figures count it as; its reads go on as they did)
+    ses.set_kind(crate::SessionKind::Background);
     let mut stats = CompactStats::default();
     let mut promoted = crate::read_cache::PromoteStats::default();
     while thread.yield_for(Duration::ZERO) {

@@ -1384,6 +1384,7 @@ impl<'a> ReadSession<'a> {
             // lineage's teardown on the reader's thread: every last reference
             // this session gives up goes to the release thread
             ses.set_defer_destroy(true);
+            ses.set_kind(sal::SessionKind::Read);
             self.ses = Some(ses);
         }
         Ok(self.ses.as_mut().expect("just made"))

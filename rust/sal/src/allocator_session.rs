@@ -161,8 +161,9 @@ pub struct AllocatorSession<'a> {
     /// once in 64 allocations, and at every sync.
     clock_ms: u64,
     clock_uses: u32,
-    /// This session's part in the read cache: its generator and its queue.
-    cache: crate::read_cache::SessionCache,
+    /// This session's part in the read cache: its generator and its queue;
+    /// and its I/O counters ([`crate::session_io`]).
+    cache: crate::read_cache::SessionCache<'a>,
     /// `_background`: the compactor's session. Its reads are not a user's
     /// and are not sampled for the read cache.
     background: bool,
@@ -201,7 +202,7 @@ impl<'a> AllocatorSession<'a> {
             seg_promises: 0,
             clock_ms: now_msec(),
             clock_uses: 0,
-            cache: crate::read_cache::SessionCache::new(session_num),
+            cache: crate::read_cache::SessionCache::new(session_num, sega.session_io(session_num)),
             background: false,
             defer_destroy: false,
             ended: false,
@@ -227,6 +228,26 @@ impl<'a> AllocatorSession<'a> {
     pub fn count_operation(&self, op: crate::health::SessionOperation, count: u64) {
         let counter = &self.op_row[op as usize];
         counter.store(counter.load(Relaxed).wrapping_add(count), Relaxed);
+    }
+    /// C++ `allocator_session::count_user_read`: the engine handed `bytes` of
+    /// keys and values to its caller. Added to this session's own block of
+    /// [`crate::session_io`] with a load and a store, as `count_operation`
+    /// adds to its row.
+    #[inline(always)]
+    pub fn count_user_read(&self, bytes: u64) {
+        self.cache.io().user_read(bytes);
+    }
+    /// C++ `allocator_session::count_user_write`: the engine's caller gave
+    /// `bytes` of keys and values to write (a removal: its key).
+    #[inline(always)]
+    pub fn count_user_write(&self, bytes: u64) {
+        self.cache.io().user_write(bytes);
+    }
+    /// C++ `allocator_session::set_kind`: says what this session is for
+    /// (a session is a writer's until told otherwise). Only what
+    /// [`crate::StoreHealth`] counts as read and write sessions goes by it.
+    pub fn set_kind(&self, kind: crate::SessionKind) {
+        self.cache.io().set_kind(Some(kind));
     }
     /// C++ `allocator_session::count_sync`: a `segment_sync` of this session
     /// has returned. It writes a sync header exactly when it moves the
@@ -715,6 +736,7 @@ impl<'a> AllocatorSession<'a> {
     /// thread's): its reads are not sampled for the read cache.
     pub(crate) fn set_background(&mut self) {
         self.background = true;
+        self.set_kind(crate::SessionKind::Background);
     }
 
     /// `release(adr)`: gives up one reference. The last one destroys the object:

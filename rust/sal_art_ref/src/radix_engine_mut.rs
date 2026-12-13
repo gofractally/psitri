@@ -477,6 +477,25 @@ impl<'db> WriteSession<'db> {
     pub fn count_operation(&self, op: sal::SessionOperation, count: u64) {
         self.ses.count_operation(op, count);
     }
+    /// Counts `bytes` of keys and values handed to the caller of the public
+    /// interface in this session's I/O counters
+    /// ([`AllocatorSession::count_user_read`]). As with `count_operation`,
+    /// the types of this crate count nothing by themselves.
+    #[inline(always)]
+    pub fn count_user_read(&self, bytes: u64) {
+        self.ses.count_user_read(bytes);
+    }
+    /// Counts `bytes` of keys and values the caller of the public interface
+    /// gave to write ([`AllocatorSession::count_user_write`]).
+    #[inline(always)]
+    pub fn count_user_write(&self, bytes: u64) {
+        self.ses.count_user_write(bytes);
+    }
+    /// Says what the session is for ([`AllocatorSession::set_kind`]): the
+    /// public interface reads through sessions of this type too.
+    pub fn set_kind(&self, kind: sal::SessionKind) {
+        self.ses.set_kind(kind);
+    }
 
     /// C++ `start_transaction(root)`: a transaction on root `index`, working on
     /// the tree as committed. A root has one transaction at a time: while

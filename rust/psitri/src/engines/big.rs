@@ -846,19 +846,30 @@ impl SessionCore {
             let reader = db.allocator().read_only_reader().ok_or_else(closed)?;
             return f(reader, &mut 0);
         }
-        let through = |state: &mut State<'_>| {
-            ops.record(&state.ws);
-            let mut handed = 0;
-            let result = f(state.ws.reader(), &mut handed);
-            if handed != 0 {
-                state.ws.count_user_read(handed);
-            }
-            result
-        };
+        // (two closures, one for each session: each is entered from one place)
         if self.gate.entered_by_caller() {
-            return self.db.aux.with(&self.db, through);
+            return self
+                .db
+                .aux
+                .with(&self.db, |state| Self::read_through(state, ops, f));
         }
-        self.gate.with(&self.db, through)
+        self.gate
+            .with(&self.db, |state| Self::read_through(state, ops, f))
+    }
+    /// The read `f` inside the entry of the session `state` is of.
+    #[inline(always)]
+    fn read_through<R>(
+        state: &mut State<'_>,
+        ops: &mut Ops,
+        f: impl for<'r> FnOnce(Reader<'r>, &mut u64) -> Result<R>,
+    ) -> Result<R> {
+        ops.record(&state.ws);
+        let mut handed = 0;
+        let result = f(state.ws.reader(), &mut handed);
+        if handed != 0 {
+            state.ws.count_user_read(handed);
+        }
+        result
     }
     /// Counts what a handle that is going away still owes (operations, and
     /// bytes it handed over): through this session if nobody is inside it,

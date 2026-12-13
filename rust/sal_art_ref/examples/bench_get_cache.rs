@@ -1,10 +1,12 @@
 //! What the read cache costs a reader: random point reads of root 0 of a
 //! database opened for writing (where reads are sampled), with the cache off,
 //! with it on at a difficulty no draw wins (the sampling alone: one random
-//! number and one comparison for every object a read passes through), and
-//! with it on at the initial difficulty (one draw in 1024 per cache line
-//! wins: marks and queue pushes as well). The compactor does not run, so
-//! nothing is promoted: this measures the read path only.
+//! number and one comparison for every object a read passes through), with
+//! it on at the initial difficulty (one draw in 1024 per cache line wins:
+//! marks and queue pushes as well), and with it on at the easiest difficulty
+//! (every read of an object of one cache line wins: what a store that is
+//! hardly read relaxes to). The compactor does not run, so nothing is
+//! promoted: this measures the read path only.
 //!
 //!   cargo run --release --example bench_get_cache -- <dir>/db <reads>
 //!
@@ -64,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         window_sec: was.window_sec.max(1),
         pinned_cache_mb: 64,
     };
-    let modes: [(&str, bool, Option<u64>); 3] = [
+    let modes: [(&str, bool, Option<u64>); 4] = [
         ("off", false, None),
         ("on, no draw wins", true, Some(u64::MAX)),
         (
@@ -72,9 +74,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             true,
             Some(u64::MAX - u64::MAX / 1024),
         ),
+        // the easiest odds an idle store relaxes to: a read of an object of
+        // one cache line always wins
+        ("on, every draw wins", true, Some(0)),
     ];
     // interleaved rounds, so that drift of the machine falls on every mode alike
-    let mut best = [f64::MAX; 3];
+    let mut best = [f64::MAX; 4];
     for round in 0..5 {
         for (i, (name, enabled, difficulty)) in modes.iter().enumerate() {
             db.set_read_cache_settings(ReadCacheSettings {

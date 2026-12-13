@@ -129,6 +129,53 @@ fn user_bytes_are_the_keys_and_values_handed_over_and_given() {
     db.close().unwrap();
 }
 
+/// A cursor that still owes its session counts when it is dropped settles
+/// them inside the session and leaves the session as it found it: holding no
+/// read lock. (A session that kept one while it sits idle would keep every
+/// segment the compactor empties from being used again.)
+#[test]
+fn a_cursor_that_settles_at_its_drop_leaves_no_read_lock() {
+    let scratch = Scratch::new("io-settle-lock");
+    let db = open(&scratch.path().join("db"));
+    let ws = db.start_write_session().unwrap();
+    {
+        let mut tx = ws.start_transaction(0).unwrap();
+        for i in 0..200 {
+            tx.upsert(&key(i), &value(i)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let rs = db.start_read_session().unwrap();
+    let mut read = 0u64;
+    {
+        let mut c = rs.create_cursor(0).unwrap();
+        assert!(c.seek_begin().unwrap());
+        loop {
+            read += c.key().len() as u64;
+            read += c.value().unwrap().unwrap().len() as u64;
+            if !c.next().unwrap() {
+                break;
+            }
+        }
+        // (the last steps and values came from what the cursor had read
+        // ahead: it owes them, and settles at its drop)
+    }
+    assert_eq!(io(&db).0, read);
+    // The writer's segment is closed and compacted: an emptied segment goes
+    // to the recycle queue, behind whatever position a session holds locked.
+    drop(ws);
+    let stats = db.compact_now(0).unwrap();
+    assert!(stats.segments > 0, "{stats:?}");
+    let h = db.health().unwrap();
+    assert_eq!(
+        h.oldest_reader_lag, 0,
+        "a session holds a read lock: {} segments wait",
+        h.recycled_queue_depth
+    );
+    drop(rs);
+    db.close().unwrap();
+}
+
 #[test]
 fn a_write_is_counted_when_it_was_made() {
     let scratch = Scratch::new("io-user-writes");

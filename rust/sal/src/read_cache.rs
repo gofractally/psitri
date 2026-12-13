@@ -107,10 +107,11 @@ impl<'a> SessionCache<'a> {
             return;
         }
         let random = self.next() ^ address.0 as u64;
+        if size > cache_difficulty::MAX_CACHEABLE_OBJECT_SIZE as usize {
+            return;
+        }
         let difficulty = alloc.cache_difficulty_now();
-        if size > cache_difficulty::MAX_CACHEABLE_OBJECT_SIZE as usize
-            || !cache_difficulty::should_cache(difficulty, random, size as u32)
-        {
+        if !cache_difficulty::should_cache(difficulty, random, size as u32) {
             return;
         }
         self.won(alloc, address, word, size as u32, difficulty);
@@ -135,7 +136,9 @@ impl<'a> SessionCache<'a> {
         // left the fast path already: it stands for one over the chance it
         // had of winning (against the difficulty it was drawn against) reads
         // of an object that lay in a pinned segment, or in another one
-        // ([`crate::session_io`], which says what this costs the read).
+        // ([`crate::session_io`], which says what this costs the read). An
+        // object above its segment's modify boundary is counted too: the
+        // cache leaves it alone (below), but it was read where it lies.
         let segment = word.loc().segment();
         self.io.sampled_read(
             segment,

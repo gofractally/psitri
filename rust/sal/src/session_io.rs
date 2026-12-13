@@ -61,10 +61,19 @@
 //! copies and promotions, with their sync headers) are told apart from those
 //! of the users' sessions, whatever numbers the sessions had.
 //!
-//! One thing moves a position back: the compactor gives back a copy it could
-//! not publish because the object was released or moved meanwhile. Those bytes
-//! stay counted (they were written, and a total that never decreases is worth
-//! more to a sampler than those few bytes).
+//! Within one use of a segment, one thing moves its position back: the
+//! compactor gives back a copy it could not publish because the object was
+//! released or moved meanwhile. Those bytes stay counted (they were written,
+//! and a total that never decreases is worth more to a sampler than those few
+//! bytes). A segment that is emptied and given out again starts at 0 again:
+//! that is another use, not a move back, and changes no count. What recovery
+//! does to a position when the store is opened is no session's and is not
+//! counted.
+//!
+//! What a sync leaves unused is part of the advance (the position is past
+//! it), and it can be most of a segment: a session that ends closes its
+//! segment wherever it stands. Bytes actually written, objects and sync
+//! headers, are `allocated_bytes` less `StoreHealth::sync_padding_bytes`.
 //!
 //! (The positions themselves are in the segments' footers, in the segment
 //! file. A sampler that read them there would touch a page of every segment
@@ -81,18 +90,21 @@
 //! another place. A read that loses the read cache's draw touches no memory
 //! for the cache, and it touches none for these counters either. A read that
 //! wins the draw (rare while the store is busy: the difficulty sees to that)
-//! already leaves the fast path. There it now also loads the segment's state
-//! word for the `pinned` flag, works out how many reads it stands for (`1 /
-//! p`, `p` being the chance it had of winning, [`reads_per_win`]: an object of
-//! `c` cache lines wins with `(gap / c + 1) / 2^64`; one integer and one
-//! floating-point division), and adds that to five words of the block and to
-//! one word of the session's table by segment. The sums are unbiased
-//! estimates of the reads (and of their bytes) that found their object in a
-//! pinned segment and in another one. They cover the objects the read cache
-//! considers at all: those of at most 4,096 bytes, read through a session
+//! already leaves the fast path. There it now also loads the number of
+//! segments and the segment's state word (for the `pinned` flag), works out
+//! how many reads it stands for (`1 / p`, `p` being the chance it had of
+//! winning, [`reads_per_win`]: an object of `c` cache lines wins with `(gap /
+//! c + 1) / 2^64`; one integer and one floating-point division), and adds to
+//! three words of the block (the sample, the reads, their bytes) and to one
+//! word of the session's table by segment, which it reaches through two
+//! pointers. The sums are unbiased estimates of the reads (and of their
+//! bytes) that found their object in a pinned segment and in another one.
+//! They cover the reads the read cache draws for at all: of objects of at
+//! most 4,096 bytes whose control block is an ordinary one, through a session
 //! that samples for the cache (every session but the compactor's and the
-//! release thread's) while the read cache is on. `read_samples` is the number
-//! of draws won, which says how much evidence is behind an estimate.
+//! release thread's; not the reads a session makes while it initializes or
+//! changes an object), while the read cache is on. `read_samples` is the
+//! number of draws won, which says how much evidence is behind an estimate.
 //!
 //! When the difficulty is at its easiest (a store whose reads do not fill the
 //! cache's budget), every read of a small object wins, and pays this at every
@@ -101,9 +113,9 @@
 //! The same reads are added to a table of the session's own by segment
 //! ([`SessionIoTable::segment_reads`] merges the 64 tables): reads per
 //! segment, for a picture of where the reads go. A table is made in pieces of
-//! 8 KiB (1,024 segments) the first time its session samples a read in their
-//! range: two allocations, once per session number and range, on that winning
-//! read.
+//! 8 KiB on the winning read that first needs them: its directory once per
+//! session number, and a piece for each range of 1,024 segments the number's
+//! sessions sample a read in.
 //!
 //! The estimates are kept as `f64` (in the bits of an atomic word): `1 / p`
 //! is not a whole number, and rounding it would bias the sums where draws are
@@ -115,6 +127,8 @@ use core::sync::atomic::{AtomicPtr, AtomicU64};
 
 /// Session numbers (`session_data::session_cap`).
 pub const SESSION_CAP: usize = 64;
+const _: () =
+    assert!(SESSION_CAP == crate::mapped_memory::allocator_state::session_data::SESSION_CAP);
 
 /// What a session number is in use for, as whoever started the session said
 /// ([`crate::AllocatorSession::new_of_kind`]).
@@ -192,7 +206,8 @@ impl SessionIoCounts {
 /// One session number as a sampler sees it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct SessionIoRow {
-    /// What the number is in use for now; `None`: it is free.
+    /// What the number is in use for now; `None`: it is free (or was taken
+    /// this instant, and its session has not said yet).
     pub kind: Option<SessionKind>,
     /// Its counters. They are those of every session that has had the number
     /// since the store was opened.
@@ -559,7 +574,7 @@ mod tests {
         assert_eq!(sum.read_samples, 5);
         assert_eq!(sum.hot_reads, 2050);
         assert_eq!(sum.hot_read_bytes, 1024 * 256 + 1024 * 128 + 256);
-        // (each session's estimate to the nearest whole number: 512 and 1)
+        // (512 and 1.25, summed and then given to the nearest whole number)
         assert_eq!(sum.cold_reads, 513);
         assert_eq!(sum.cold_read_bytes, 512 * 4096 + 160);
         let mut reads = vec![9.0; 5001];
@@ -577,8 +592,7 @@ mod tests {
         assert_eq!(table.totals().0.read_samples, 6);
     }
 
-    /// The numbers the C++ `sal::reads_per_win` must give too
-    /// (`libraries/sal/test`).
+    /// (The numbers a C++ `sal::reads_per_win` is to give too.)
     #[test]
     fn reads_per_win_is_one_over_the_chance_of_the_draw() {
         const TWO_64: f64 = 18_446_744_073_709_551_616.0;

@@ -1967,8 +1967,12 @@ impl Allocator {
     /// `session_data::free_sessions`), and with it a read lock and the session's
     /// slots in the mapped state.
     ///
-    /// `kind` is what the session is for, in the number's I/O block
-    /// ([`crate::session_io`]) from before the number counts as in use.
+    /// `kind` is what the session is for, stored in the number's I/O block
+    /// ([`crate::session_io`]) as soon as the number is had. (Taking the
+    /// number acquires what giving it back released: the kind stored here
+    /// comes after the last owner's clearing of it, on every machine. Between
+    /// the taking and the store a sampler sees the number in use with no
+    /// kind.)
     pub(crate) fn begin_session(&self, kind: crate::SessionKind) -> Result<u32> {
         if self.read_only() || self.rw().closed {
             return Err(Error::InvalidArgument(
@@ -1984,7 +1988,7 @@ impl Allocator {
                 ));
             }
             let n = bits.trailing_zeros();
-            match free.compare_exchange_weak(bits, bits & !(1u64 << n), Relaxed, Relaxed) {
+            match free.compare_exchange_weak(bits, bits & !(1u64 << n), Acquire, Relaxed) {
                 Ok(_) => break n,
                 Err(now) => bits = now,
             }
@@ -1996,9 +2000,10 @@ impl Allocator {
     /// `release_session_num`.
     pub(crate) fn end_session(&self, num: u32) {
         self.session_io(num).set_kind(None);
+        // (released: see `begin_session`)
         self.header
             .atomic_u64(state::session_data::FREE_SESSIONS)
-            .fetch_or(1u64 << num, Relaxed);
+            .fetch_or(1u64 << num, Release);
         self.rw().sessions.fetch_sub(1, Relaxed);
     }
     /// `session_data::next_session_segment_seq`.

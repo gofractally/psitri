@@ -188,10 +188,12 @@ impl<'a> AllocatorSession<'a> {
         Self::new_of_kind(sega, crate::SessionKind::Write)
     }
     /// A session that is for `kind`: what [`crate::StoreHealth`] counts it as
-    /// (`read_sessions`, `write_sessions`, `background_sessions`) from its
-    /// first moment to its last, and whose allocations are a background
-    /// session's or a user's ([`crate::session_io`]). Nothing else goes by
-    /// it: any session can read and write.
+    /// (`read_sessions`, `write_sessions`, `background_sessions`) for as long
+    /// as it has its number (a sampler can see the number in use an instant
+    /// before the kind is there, never with another kind), and whose
+    /// allocations are a background session's or a user's
+    /// ([`crate::session_io`]). Nothing else goes by it: any session can read
+    /// and write.
     pub fn new_of_kind(sega: &'a Allocator, kind: crate::SessionKind) -> Result<Self> {
         let session_num = sega.begin_session(kind)?;
         let rlock = sega.session_rlock(session_num);
@@ -242,9 +244,9 @@ impl<'a> AllocatorSession<'a> {
         let counter = &self.op_row[op as usize];
         counter.store(counter.load(Relaxed).wrapping_add(count), Relaxed);
     }
-    /// The engine handed `bytes` of keys and values to its caller. Added to this session's own block of
-    /// [`crate::session_io`] with a load and a store, as `count_operation`
-    /// adds to its row.
+    /// The engine handed `bytes` of keys and values to its caller. Added to
+    /// this session's own block of [`crate::session_io`] with a load and a
+    /// store, as `count_operation` adds to its row.
     #[inline(always)]
     pub fn count_user_read(&self, bytes: u64) {
         self.cache.io().user_read(bytes);
@@ -257,6 +259,8 @@ impl<'a> AllocatorSession<'a> {
     }
     /// This session moved the allocation position of its segment by `bytes`
     /// ([`crate::session_io`]: a load and a store on the session's own block).
+    /// Called where the position is stored (a sync that fails after it has
+    /// moved the position has still moved it).
     #[inline(always)]
     fn count_allocated(&self, bytes: u32) {
         crate::session_io::allocated(self.allocated, bytes as u64);
@@ -268,7 +272,6 @@ impl<'a> AllocatorSession<'a> {
     /// (`StoreHealth::syncs`, `sync_padding_bytes`). Measurement only.
     fn count_sync(&self, pos_before: u32, pos_after: u32) {
         if pos_after != pos_before {
-            self.count_allocated(pos_after - pos_before);
             let region = (pos_after - pos_before) as u64;
             let [syncs, padding] = self.sync_row;
             syncs.store(syncs.load(Relaxed).wrapping_add(1), Relaxed);
@@ -1279,6 +1282,7 @@ impl<'a> AllocatorSession<'a> {
                 Self::require_header_room(alloc_pos, GRAIN)?;
                 self.write_sync_header(seg, alloc_pos, GRAIN, user_data);
                 s.set_alloc_pos(alloc_pos + GRAIN);
+                self.count_allocated(GRAIN);
                 if st.flushes_pages() {
                     let page_pos = alloc_pos & !(page - 1);
                     self.sega.segs_file().msync(
@@ -1295,6 +1299,7 @@ impl<'a> AllocatorSession<'a> {
             Self::require_header_room(alloc_pos, GRAIN)?;
             self.write_sync_header(seg, alloc_pos, GRAIN, user_data);
             s.set_alloc_pos(alloc_pos + GRAIN);
+            self.count_allocated(GRAIN);
             s.set_first_write_pos(SEG);
             // (a boundary left mid-page by a sync without protection: the page
             // it is in holds only committed data below it, and is protected whole)
@@ -1330,6 +1335,7 @@ impl<'a> AllocatorSession<'a> {
         self.write_sync_header(seg, alloc_pos, new_alloc_pos - alloc_pos, user_data);
         s.set_first_write_pos(next_pos);
         s.set_alloc_pos(new_alloc_pos);
+        self.count_allocated(new_alloc_pos - alloc_pos);
         // (rounded down to its page: see the terminal case above)
         let from = cur_fwp_pos & !(page - 1);
         self.protect_and_flush(seg, from, (next_pos - from) as u64, st, protects)?;

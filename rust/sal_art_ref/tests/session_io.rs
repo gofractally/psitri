@@ -86,11 +86,18 @@ fn a_sampled_read_is_hot_or_cold_by_the_segment_its_object_lay_in() {
         // Every read of an object of one cache line wins the draw, every
         // other one of two lines, and so on: each win stands for as many
         // reads as it takes to win once.
+        //
+        // (The draws are random, and the session's generator is seeded from
+        // the clock: what is asserted of them below is many standard
+        // deviations inside what the least favourable tree gives. Each of the
+        // 20,000 reads resolves at least its leaf, a page of 16 cache lines:
+        // 1,250 wins expected of the leaves alone, give or take 34; and an
+        // estimate of 20,000 reads of them, give or take 550.)
         db.allocator().set_read_cache_difficulty(0);
         read(&db, 4000, 20_000);
         let h = db.health();
         let io = h.io;
-        assert!(io.read_samples >= 20_000, "{what}: {io:?}");
+        assert!(io.read_samples >= 600, "{what}: {io:?}");
         let (reads, bytes, none) = if pinned_mb == 0 {
             (
                 io.cold_reads,
@@ -105,14 +112,16 @@ fn a_sampled_read_is_hot_or_cold_by_the_segment_its_object_lay_in() {
             )
         };
         assert_eq!(none, 0, "{what}: {io:?}");
-        // a read passes through the root and at least a leaf; no object
+        // a read resolves at least a leaf; a win stands for at least one
+        // read; an object is at least a grain of 64 bytes, and none that is
         // sampled is larger than the cache takes
         assert!(
-            reads >= 40_000 && reads >= io.read_samples,
+            reads >= 15_000 && reads >= io.read_samples,
             "{what}: {io:?}"
         );
         assert!(
-            bytes >= reads * 128 && bytes <= reads * 4096,
+            bytes as f64 >= reads as f64 * 64.0 - 64.0
+                && bytes as f64 <= reads as f64 * 4096.0 + 4096.0,
             "{what}: {io:?}"
         );
 
@@ -132,11 +141,16 @@ fn a_sampled_read_is_hot_or_cold_by_the_segment_its_object_lay_in() {
             }
         }
 
-        // At the odds a busy store has (one draw in 1024 for each cache line)
-        // few reads are sampled, and the estimate comes to the same reads:
-        // 200,000 more reads are ten times what was read before.
+        // At harder odds (one draw in 16 for each cache line) fewer reads are
+        // sampled, each standing for more, and the estimate comes to the same
+        // reads: 200,000 more reads are ten times what was read before.
+        //
+        // (A leaf wins one draw in 256 here: 781 wins expected of the leaves
+        // alone, give or take 28, and their part of the estimate is good to
+        // 3.6 %; with the 2.7 % of the count above, the ratio below is good
+        // to 4.5 % where the tree is least favourable, and 30 % is asked.)
         db.allocator()
-            .set_read_cache_difficulty(u64::MAX - u64::MAX / 1024);
+            .set_read_cache_difficulty(u64::MAX - u64::MAX / 16);
         read(&db, 4000, 200_000);
         let after = db.health().io;
         let more_samples = after.read_samples - io.read_samples;
@@ -146,7 +160,7 @@ fn a_sampled_read_is_hot_or_cold_by_the_segment_its_object_lay_in() {
             after.hot_reads - io.hot_reads
         };
         assert!(
-            more_samples > 200 && more_samples < 5_000,
+            more_samples > 400 && more_samples < 100_000,
             "{what}: {more_samples} samples of 200,000 reads"
         );
         let ratio = more_reads as f64 / (10.0 * reads as f64);

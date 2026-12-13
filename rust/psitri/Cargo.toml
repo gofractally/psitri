@@ -7,5 +7,11 @@ description = "psitri's public interface (libraries/psitri_api): the engine cont
 
 [dependencies]
 adb = { path = "../adb" }
-sal = { path = "../sal" }
-sal_art_ref = { path = "../sal_art_ref" }
+sal = { path = "../sal", default-features = false }
+sal_art_ref = { path = "../sal_art_ref", default-features = false }
+
+[features]
+default = ["user-read-bytes"]
+# sal's feature of the same name: `--no-default-features` builds the engine
+# without the count of the bytes its reads hand over.
+user-read-bytes = ["sal/user-read-bytes", "sal_art_ref/user-read-bytes"]

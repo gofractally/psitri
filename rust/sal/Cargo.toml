@@ -8,3 +8,11 @@ description = "psitri's segment allocator (libraries/sal): the layout of its map
 [dependencies]
 libc.workspace = true
 xxhash-rust.workspace = true
+
+[features]
+default = ["user-read-bytes"]
+# `session_io`'s `user_read_bytes`: the bytes the public reads hand to their
+# caller are counted. Without it the count is compiled out and stays 0, which
+# is for measuring what the count costs a read
+# (logs/2026-12-13_session-io-cost).
+user-read-bytes = []

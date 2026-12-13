@@ -6,8 +6,13 @@ rust-version.workspace = true
 description = "psitri's Large Engine (libraries/sal_art_ref, psitri::big_engine): node formats, a read-only reader and a writer"
 
 [dependencies]
-sal = { path = "../sal" }
+sal = { path = "../sal", default-features = false }
 
 [dev-dependencies]
 # tests/interop.rs takes an exclusive flock to stand in for a C++ writer
 libc.workspace = true
+
+[features]
+default = ["user-read-bytes"]
+# sal's feature of the same name.
+user-read-bytes = ["sal/user-read-bytes"]

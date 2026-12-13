@@ -247,10 +247,15 @@ impl<'a> AllocatorSession<'a> {
     }
     /// The engine handed `bytes` of keys and values to its caller. Added to
     /// this session's own block of [`crate::session_io`] with a load and a
-    /// store, as `count_operation` adds to its row.
+    /// store, as `count_operation` adds to its row. (Compiled out without
+    /// the feature `user-read-bytes`, which is on by default: the count then
+    /// stays 0.)
     #[inline(always)]
     pub fn count_user_read(&self, bytes: u64) {
+        #[cfg(feature = "user-read-bytes")]
         self.cache.io().user_read(bytes);
+        #[cfg(not(feature = "user-read-bytes"))]
+        let _ = bytes;
     }
     /// The engine's caller gave `bytes` of keys and values in a write that
     /// succeeded (a removal: its key).

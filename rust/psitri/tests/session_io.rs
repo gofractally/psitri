@@ -24,6 +24,16 @@ fn io(db: &big::Database) -> (u64, u64) {
     (io.user_read_bytes, io.user_write_bytes)
 }
 
+/// What `user_read_bytes` shows of `read` bytes handed over: all of them, or
+/// nothing where the count is compiled out (the feature `user-read-bytes`).
+fn counted(read: u64) -> u64 {
+    if cfg!(feature = "user-read-bytes") {
+        read
+    } else {
+        0
+    }
+}
+
 #[test]
 fn user_bytes_are_the_keys_and_values_handed_over_and_given() {
     let scratch = Scratch::new("io-user-bytes");
@@ -68,10 +78,10 @@ fn user_bytes_are_the_keys_and_values_handed_over_and_given() {
         read += 5;
         assert_eq!(tx.remove(b"typed").unwrap(), 0);
         written += 5;
-        assert_eq!(io(&db), (read, written));
+        assert_eq!(io(&db), (counted(read), written));
         tx.commit().unwrap();
     }
-    assert_eq!(io(&db), (read, written));
+    assert_eq!(io(&db), (counted(read), written));
 
     let rs = db.start_read_session().unwrap();
     {
@@ -117,13 +127,13 @@ fn user_bytes_are_the_keys_and_values_handed_over_and_given() {
         assert!(c.value_size().unwrap().is_some());
     }
     // the cursor is gone: what it still owed its session is counted
-    assert_eq!(io(&db), (read, written));
+    assert_eq!(io(&db), (counted(read), written));
 
     // a tree read directly
     let tree = rs.get_root(0).unwrap();
     assert!(tree.get_with(&key(40), |_| {}).unwrap());
     read += value(40).len() as u64;
-    assert_eq!(io(&db), (read, written));
+    assert_eq!(io(&db), (counted(read), written));
 
     drop((tree, rs, ws));
     db.close().unwrap();
@@ -160,7 +170,7 @@ fn a_cursor_that_settles_at_its_drop_leaves_no_read_lock() {
         // (the last steps and values came from what the cursor had read
         // ahead: it owes them, and settles at its drop)
     }
-    assert_eq!(io(&db).0, read);
+    assert_eq!(io(&db).0, counted(read));
     // The writer's segment is closed and compacted: an emptied segment goes
     // to the recycle queue, behind whatever position a session holds locked.
     drop(ws);

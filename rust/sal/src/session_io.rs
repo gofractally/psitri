@@ -41,6 +41,10 @@
 //! | `allocated_bytes`, `background_allocated_bytes` | the session's thread | wherever the session moves the allocation position of its segment: by how much |
 //! | `read_samples`, `hot_*`, `cold_*`, the heat table | the session's thread | a read that won the read cache's draw ([`crate::read_cache`]): off the path of a read that loses it |
 //!
+//! (`user_read_bytes` is counted with the crate's feature `user-read-bytes`,
+//! which is on by default. Without it that count is compiled out and stays
+//! 0: a build for measuring what the count costs a read.)
+//!
 //! # Bytes allocated: the advance of the allocation positions
 //!
 //! A segment is written from its start; its allocation position is where the
@@ -317,6 +321,7 @@ unsafe fn piece<T>(slot: &AtomicPtr<T>) -> &T {
 
 impl SessionIo {
     /// The engine handed `bytes` of keys and values to its caller.
+    #[cfg_attr(not(feature = "user-read-bytes"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn user_read(&self, bytes: u64) {
         add(&self.user_read_bytes, bytes);

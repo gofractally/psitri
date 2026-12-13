@@ -385,18 +385,6 @@ impl<'a> Reader<'a> {
         self.cache = Some(cache);
         self
     }
-    /// The engine hands `bytes` of keys and values it read through this
-    /// reader to its caller: counted in the reading session's own block
-    /// ([`crate::session_io`]; a load and a store). Nothing is counted
-    /// through a reader that does not sample for the read cache: that of a
-    /// store opened read-only (it has no sessions) and those of the
-    /// compactor and the release thread (they have no user).
-    #[inline(always)]
-    pub fn count_user_read(&self, bytes: usize) {
-        if let Some(cache) = self.cache {
-            cache.io().user_read(bytes as u64);
-        }
-    }
     /// The store (roots, statistics). Objects are read through `resolve`.
     #[inline(always)]
     pub fn allocator(&self) -> &'a Allocator {

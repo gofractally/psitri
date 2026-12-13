@@ -341,12 +341,10 @@ impl Clone for OwedBytes {
     }
 }
 impl OwedBytes {
-    /// Counts them as read through `reader`'s session; nothing is owed after.
+    /// What is owed, to be counted now; nothing is owed after.
     #[inline(always)]
-    fn record(&mut self, reader: Reader<'_>) {
-        if self.0 != 0 {
-            reader.count_user_read(std::mem::take(&mut self.0) as usize);
-        }
+    fn take(&mut self) -> u64 {
+        std::mem::take(&mut self.0)
     }
 }
 
@@ -823,24 +821,44 @@ impl SessionCore {
     /// `ops` is counted in the row of the session the read goes through (see
     /// [`Ops`]); a database opened read-only has no session and counts nothing.
     fn read<R>(&self, ops: &mut Ops, f: impl for<'r> FnOnce(Reader<'r>) -> Result<R>) -> Result<R> {
+        self.read_counted(ops, |reader, _| f(reader))
+    }
+    /// [`SessionCore::read`] for a read that hands keys or values to the
+    /// caller: `f` adds their bytes to its second argument, and they are
+    /// counted as read by the user in the I/O counters of the session the
+    /// read went through (`sal::session_io`, gofractally/psitri#63: a load
+    /// and a store on that session's own block), inside the entry of the
+    /// session, as `ops` is. A database opened read-only counts nothing.
+    ///
+    /// (The bytes come back out of `f` instead of being counted through the
+    /// reader it is given: a reader that is used again after the read has to
+    /// be kept, which costs a point read more than the counting does.)
+    fn read_counted<R>(
+        &self,
+        ops: &mut Ops,
+        f: impl for<'r> FnOnce(Reader<'r>, &mut u64) -> Result<R>,
+    ) -> Result<R> {
         if let Some(db) = &self.reader_of {
             *ops = Ops::default();
             if self.db.is_closed() {
                 return Err(closed());
             }
             let reader = db.allocator().read_only_reader().ok_or_else(closed)?;
-            return f(reader);
+            return f(reader, &mut 0);
         }
-        if self.gate.entered_by_caller() {
-            return self.db.aux.with(&self.db, |state| {
-                ops.record(&state.ws);
-                f(state.ws.reader())
-            });
-        }
-        self.gate.with(&self.db, |state| {
+        let through = |state: &mut State<'_>| {
             ops.record(&state.ws);
-            f(state.ws.reader())
-        })
+            let mut handed = 0;
+            let result = f(state.ws.reader(), &mut handed);
+            if handed != 0 {
+                state.ws.count_user_read(handed);
+            }
+            result
+        };
+        if self.gate.entered_by_caller() {
+            return self.db.aux.with(&self.db, through);
+        }
+        self.gate.with(&self.db, through)
     }
     /// Counts what a handle that is going away still owes (operations, and
     /// bytes it handed over): through this session if nobody is inside it,
@@ -852,7 +870,7 @@ impl SessionCore {
         }
         let mut record = |state: &mut State<'_>| {
             ops.record(&state.ws);
-            bytes.record(state.ws.reader());
+            state.ws.count_user_read(bytes.take());
         };
         let gate = match self.gate.try_enter() {
             Some(mut entered) => {
@@ -1535,7 +1553,7 @@ fn read_range(
     offset: u64,
     length: u64,
 ) -> Result<bool> {
-    session.read(&mut Ops::of(op), |reader| {
+    session.read_counted(&mut Ops::of(op), |reader, handed| {
         let tree = sa::Tree::at(reader, root);
         // A whole read goes the way whole reads always went.
         let value = if offset == 0 && length == READ_ALL {
@@ -1545,7 +1563,7 @@ fn read_range(
         };
         Ok(match value {
             Some(bytes) => {
-                reader.count_user_read(bytes.len());
+                *handed += bytes.len() as u64;
                 callback(&bytes);
                 true
             }
@@ -1558,18 +1576,18 @@ fn read_range(
 /// holds a nested tree is said to hold one. A typed value is an error, as in
 /// `get`.
 ///
-/// The value handed to `callback` is counted as read by the user in the
-/// session `reader` reads through.
+/// The bytes of the value handed to `callback` are added to `handed`, for
+/// the caller to count as read by the user.
 fn point_of(
-    reader: Reader<'_>,
-    root: PtrAddress,
+    tree: sa::Tree<'_>,
     key: &[u8],
     callback: impl FnOnce(&[u8]),
+    handed: &mut u64,
 ) -> Result<PointRead> {
-    Ok(match sa::Tree::at(reader, root).get_any(key)? {
+    Ok(match tree.get_any(key)? {
         None => PointRead::NotFound,
         Some(sa::Value::Bytes(bytes)) => {
-            reader.count_user_read(bytes.len());
+            *handed += bytes.len() as u64;
             callback(&bytes);
             PointRead::Found
         }
@@ -1586,8 +1604,8 @@ fn read_point(
     key: &[u8],
     callback: impl FnOnce(&[u8]),
 ) -> Result<PointRead> {
-    session.read(&mut Ops::of(op), |reader| {
-        point_of(reader, root, key, callback)
+    session.read_counted(&mut Ops::of(op), |reader, handed| {
+        point_of(sa::Tree::at(reader, root), key, callback, handed)
     })
 }
 fn read_any(
@@ -1600,14 +1618,14 @@ fn read_any(
         Value(AnyValue),
         Subtree(PtrAddress),
     }
-    let found = session.read(&mut Ops::of(op), |reader| {
+    let found = session.read_counted(&mut Ops::of(op), |reader, handed| {
         Ok(sa::Tree::at(reader, root).get_any(key)?.map(|v| match v {
             sa::Value::Bytes(b) => {
-                reader.count_user_read(b.len());
+                *handed += b.len() as u64;
                 Found::Value(AnyValue::Bytes(b.into_owned()))
             }
             sa::Value::Typed { typenum, token } => {
-                reader.count_user_read(token.len());
+                *handed += token.len() as u64;
                 Found::Value(AnyValue::Typed {
                     typenum,
                     token: token.to_vec(),
@@ -1771,19 +1789,22 @@ impl Cursor {
     ) -> Result<bool> {
         let root = self.tree.address();
         let (ahead, owed_bytes) = (&mut self.ahead, &mut self.owed_bytes);
-        let landed = self.tree.session.read(&mut self.owed, |reader| {
-            owed_bytes.record(reader);
-            let mut c = sa::Tree::at(reader, root).cursor();
-            Ok(match f(&mut c)? {
-                true => {
-                    ahead.clear();
-                    ahead.push(&c);
-                    reader.count_user_read(c.key().len());
-                    Ok(())
-                }
-                false => Err(if c.is_rend() { Place::Rend } else { Place::End }),
-            })
-        });
+        let landed = self
+            .tree
+            .session
+            .read_counted(&mut self.owed, |reader, handed| {
+                *handed += owed_bytes.take();
+                let mut c = sa::Tree::at(reader, root).cursor();
+                Ok(match f(&mut c)? {
+                    true => {
+                        ahead.clear();
+                        ahead.push(&c);
+                        *handed += ahead.key_len(0);
+                        Ok(())
+                    }
+                    false => Err(if c.is_rend() { Place::Rend } else { Place::End }),
+                })
+            });
         self.batch = 0;
         self.forward = forward;
         match landed {
@@ -1833,28 +1854,31 @@ impl Cursor {
         let key = self.ahead.key(self.at);
         let (next, owed_bytes) = (&mut self.spare, &mut self.owed_bytes);
         next.clear();
-        let read = self.tree.session.read(&mut self.owed, |reader| {
-            owed_bytes.record(reader);
-            let mut c = sa::Tree::at(reader, root).cursor();
-            if !c.find(key)? {
-                return Err(Error::corrupt(
-                    "a cursor's key is no longer in the tree the cursor holds",
-                ));
-            }
-            let mut exhausted = false;
-            while next.entries.len() < batch {
-                if !(if forward { c.next() } else { c.prev() })? {
-                    exhausted = true;
-                    break;
+        let read = self
+            .tree
+            .session
+            .read_counted(&mut self.owed, |reader, handed| {
+                *handed += owed_bytes.take();
+                let mut c = sa::Tree::at(reader, root).cursor();
+                if !c.find(key)? {
+                    return Err(Error::corrupt(
+                        "a cursor's key is no longer in the tree the cursor holds",
+                    ));
                 }
-                next.push(&c);
-            }
-            if !next.entries.is_empty() {
-                // the entry the step ends on
-                reader.count_user_read(next.key_len(0) as usize);
-            }
-            Ok(exhausted)
-        });
+                let mut exhausted = false;
+                while next.entries.len() < batch {
+                    if !(if forward { c.next() } else { c.prev() })? {
+                        exhausted = true;
+                        break;
+                    }
+                    next.push(&c);
+                }
+                if !next.entries.is_empty() {
+                    // the entry the step ends on
+                    *handed += next.key_len(0);
+                }
+                Ok(exhausted)
+            });
         match read {
             Ok(exhausted) => {
                 self.forward = forward;
@@ -1875,25 +1899,27 @@ impl Cursor {
     }
     /// Reads at the entry the cursor is on, through a `sal_art_ref` cursor put
     /// there.
-    /// (`f` also gets the reader it reads through: what it hands to the
-    /// caller it counts there, [`Reader::count_user_read`].)
+    /// (`f` adds the bytes of what it hands to the caller to its second
+    /// argument: [`SessionCore::read_counted`].)
     fn here<R>(
         &mut self,
-        f: impl for<'a> FnOnce(Reader<'a>, &sa::Cursor<'a>) -> Result<R>,
+        f: impl for<'a> FnOnce(&sa::Cursor<'a>, &mut u64) -> Result<R>,
     ) -> Result<R> {
         let root = self.tree.address();
         let key = self.ahead.key(self.at);
         let owed_bytes = &mut self.owed_bytes;
-        self.tree.session.read(&mut self.owed, |reader| {
-            owed_bytes.record(reader);
-            let mut c = sa::Tree::at(reader, root).cursor();
-            if !c.find(key)? {
-                return Err(Error::corrupt(
-                    "a cursor's key is no longer in the tree the cursor holds",
-                ));
-            }
-            f(reader, &c)
-        })
+        self.tree
+            .session
+            .read_counted(&mut self.owed, |reader, handed| {
+                *handed += owed_bytes.take();
+                let mut c = sa::Tree::at(reader, root).cursor();
+                if !c.find(key)? {
+                    return Err(Error::corrupt(
+                        "a cursor's key is no longer in the tree the cursor holds",
+                    ));
+                }
+                f(&c, handed)
+            })
     }
 
     pub fn seek_begin(&mut self) -> Result<bool> {
@@ -1971,7 +1997,7 @@ impl Cursor {
             callback(part);
             return Ok(true);
         }
-        self.here(|reader, c| {
+        self.here(|c, handed| {
             let value = if offset == 0 && length == READ_ALL {
                 c.value()?
             } else {
@@ -1979,7 +2005,7 @@ impl Cursor {
             };
             Ok(match value {
                 Some(bytes) => {
-                    reader.count_user_read(bytes.len());
+                    *handed += bytes.len() as u64;
                     callback(&bytes);
                     true
                 }
@@ -2013,14 +2039,14 @@ impl Cursor {
         if let Some(value) = self.ahead.value(self.at) {
             return Ok(Some(value.len() as u64));
         }
-        self.here(|_, c| c.value_size())
+        self.here(|c, _| c.value_size())
     }
     /// Whether the entry the cursor is on is a nested tree.
     pub fn is_subtree(&mut self) -> Result<bool> {
         if self.place != Place::Valid || self.ahead.value(self.at).is_some() {
             return Ok(false);
         }
-        self.here(|_, c| c.is_subtree())
+        self.here(|c, _| c.is_subtree())
     }
     /// The tree of C++ `subtree_cursor()`: the nested tree at the current
     /// position, held, bound to the cursor's session. `None` when the entry
@@ -2029,7 +2055,7 @@ impl Cursor {
         if self.place != Place::Valid || self.ahead.value(self.at).is_some() {
             return Ok(None);
         }
-        let found = self.here(|_, c| Ok(c.subtree()?.map(|sub| sub.root_address())))?;
+        let found = self.here(|c, _| Ok(c.subtree()?.map(|sub| sub.root_address())))?;
         found
             .map(|sub| Ok(Tree::of(&self.tree.session, self.tree.session.hold(sub)?)))
             .transpose()
@@ -2459,7 +2485,15 @@ fn edit_read_point(
             .and_then(Option::as_ref)
             .ok_or_else(ended)?
             .root_address();
-        point_of(state.ws.reader(), root, key, callback)
+        let mut handed = 0;
+        let found = point_of(
+            sa::Tree::at(state.ws.reader(), root),
+            key,
+            callback,
+            &mut handed,
+        );
+        state.ws.count_user_read(handed);
+        found
     })
 }
 fn working_root(session: &SessionCore, slot: usize) -> Result<PtrAddress> {

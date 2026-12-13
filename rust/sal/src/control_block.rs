@@ -142,9 +142,9 @@ impl ControlBlock {
                 .compare_exchange_weak(expected, expected | (1u64 << 63), Relaxed, Relaxed)
                 .is_ok();
         }
-        let _ = self
-            .data
-            .compare_exchange_weak(expected, expected | (1u64 << 62), Relaxed, Relaxed);
+        let _ =
+            self.data
+                .compare_exchange_weak(expected, expected | (1u64 << 62), Relaxed, Relaxed);
         false
     }
     /// `try_end_pending_cache()`: clears `pending_cache` and leaves `active`.
@@ -352,13 +352,22 @@ mod tests {
             );
             assert_ne!(page, libc::MAP_FAILED);
             let cb = &*(page as *const ControlBlock);
-            cb.data.store(ControlBlockData::from_fields(3, 9, 4242, false, false).0, Relaxed);
+            cb.data.store(
+                ControlBlockData::from_fields(3, 9, 4242, false, false).0,
+                Relaxed,
+            );
             let custom = &*((page as *const ControlBlock).add(1));
-            custom.data.store(ControlBlockData::from_fields(1, 0, 7, false, true).0, Relaxed);
+            custom.data.store(
+                ControlBlockData::from_fields(1, 0, 7, false, true).0,
+                Relaxed,
+            );
             assert_eq!(libc::mprotect(page, size, libc::PROT_READ), 0);
             cb.clear_pending_cache();
             custom.clear_pending_cache();
-            assert_eq!(cb.data.load(Relaxed), ControlBlockData::from_fields(3, 9, 4242, false, false).0);
+            assert_eq!(
+                cb.data.load(Relaxed),
+                ControlBlockData::from_fields(3, 9, 4242, false, false).0
+            );
             assert_eq!(libc::munmap(page, size), 0);
         }
     }
@@ -379,7 +388,10 @@ mod tests {
         assert!(word(&cb).active() && !word(&cb).pending_cache());
         assert!(cb.try_mark_read_cache_pending(), "the second read queues");
         assert!(word(&cb).active() && word(&cb).pending_cache());
-        assert!(!cb.try_mark_read_cache_pending(), "once pending, not queued again");
+        assert!(
+            !cb.try_mark_read_cache_pending(),
+            "once pending, not queued again"
+        );
         // the promoter
         assert!(cb.try_end_pending_cache());
         assert!(word(&cb).active() && !word(&cb).pending_cache());
@@ -390,7 +402,10 @@ mod tests {
         cb.clear_pending_cache();
         assert!(!word(&cb).active() && !word(&cb).pending_cache());
         // nothing else moved
-        assert_eq!((word(&cb).ref_count(), word(&cb).cacheline_offset()), (2, 1000));
+        assert_eq!(
+            (word(&cb).ref_count(), word(&cb).cacheline_offset()),
+            (2, 1000)
+        );
 
         // a custom control block: active clear, pending set
         let custom = ControlBlock {

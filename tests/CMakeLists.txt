@@ -169,3 +169,12 @@ endif()
 if(UNIX AND NOT CMAKE_CROSSCOMPILING)
     add_subdirectory(durability)
 endif()
+
+# The Rust crates under rust/ are kept in rustfmt's default style (rustfmt.toml
+# at the top of the tree). Run where cargo is installed.
+find_program(PSITRI_CARGO cargo)
+if(PSITRI_CARGO)
+    add_test(NAME rust-fmt
+             COMMAND ${PSITRI_CARGO} fmt --all --check
+             WORKING_DIRECTORY ${PSITRI_SOURCE_DIR}/rust)
+endif()

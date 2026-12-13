@@ -154,7 +154,14 @@ fn exercise<T: TestTx>(tx: &mut T, expected: &mut Model, rng: &mut Rng, steps: u
             }
             4 | 5 => {
                 let removed = tx.remove(&key);
-                assert_eq!(removed, if expected.remove(&key).is_some() { 0 } else { -1 });
+                assert_eq!(
+                    removed,
+                    if expected.remove(&key).is_some() {
+                        0
+                    } else {
+                        -1
+                    }
+                );
             }
             6 => assert_eq!(tx.get(&key), expected.get(&key).cloned()),
             7 => {
@@ -205,7 +212,10 @@ fn exercise<T: TestTx>(tx: &mut T, expected: &mut Model, rng: &mut Rng, steps: u
                         at -= 1;
                     }
                     assert_eq!(cursor.key(), &keys[at][..]);
-                    assert_eq!(cursor.value().unwrap().as_deref(), Some(&expected[keys[at]][..]));
+                    assert_eq!(
+                        cursor.value().unwrap().as_deref(),
+                        Some(&expected[keys[at]][..])
+                    );
                 }
             }
             10 => {
@@ -233,8 +243,10 @@ fn exercise<T: TestTx>(tx: &mut T, expected: &mut Model, rng: &mut Rng, steps: u
                 if key.is_empty() || upper.is_empty() || key == upper {
                     continue;
                 }
-                let doomed: Vec<Vec<u8>> =
-                    expected.range(key.clone()..upper.clone()).map(|(k, _)| k.clone()).collect();
+                let doomed: Vec<Vec<u8>> = expected
+                    .range(key.clone()..upper.clone())
+                    .map(|(k, _)| k.clone())
+                    .collect();
                 for k in &doomed {
                     expected.remove(k);
                 }
@@ -266,7 +278,12 @@ fn exercise<T: TestTx>(tx: &mut T, expected: &mut Model, rng: &mut Rng, steps: u
     require_same_scan(tx.cursor(), expected);
 }
 
-fn fill<E: TestEngine<Error: Debug>>(writer: &E::WriteSession, root: u32, rng: &mut Rng, count: usize) {
+fn fill<E: TestEngine<Error: Debug>>(
+    writer: &E::WriteSession,
+    root: u32,
+    rng: &mut Rng,
+    count: usize,
+) {
     let mut tx = writer.start_transaction(root).unwrap();
     for _ in 0..count {
         let key = random_key(rng);
@@ -279,7 +296,12 @@ fn committed<E: TestEngine<Error: Debug>>(writer: &E::WriteSession, root: u32) -
     contents(writer.get_root(root).unwrap().snapshot_cursor().unwrap())
 }
 fn new_db<E: TestEngine<Error: Debug>>(temp: &Scratch) -> (DatabaseFor<E>, E::WriteSession) {
-    let db = open::<E>(&temp.path().join("db"), OpenMode::CreateOnly, SyncMode::None).unwrap();
+    let db = open::<E>(
+        &temp.path().join("db"),
+        OpenMode::CreateOnly,
+        SyncMode::None,
+    )
+    .unwrap();
     let writer = db.start_write_session().unwrap();
     (db, writer)
 }
@@ -389,7 +411,13 @@ fn the_upper_bound_above_every_key<E: TestEngine<Error: Debug>>() {
         tx.release(&point).unwrap();
         assert_eq!(tx.remove_range_counted(b"", ABOVE_EVERY_KEY).unwrap(), 1);
         tx.commit().unwrap();
-        assert!(!writer.get_root(1).unwrap().snapshot_cursor().unwrap().seek_begin().unwrap());
+        assert!(!writer
+            .get_root(1)
+            .unwrap()
+            .snapshot_cursor()
+            .unwrap()
+            .seek_begin()
+            .unwrap());
     }
 }
 
@@ -405,7 +433,10 @@ fn a_key_over_the_limit_is_refused_when_written<E: TestEngine<Error: Debug>>() {
         let mut tx = DeltaTransaction::<E>::new(&writer, 1).unwrap();
         tx.upsert(b"ok", b"v").unwrap();
         tx.upsert(&at_limit, b"v").unwrap();
-        assert!(matches!(tx.upsert(&over, b"v"), Err(TxError::KeyTooLong { len: 1025 })));
+        assert!(matches!(
+            tx.upsert(&over, b"v"),
+            Err(TxError::KeyTooLong { len: 1025 })
+        ));
         assert_eq!(tx.remove(&over).unwrap(), -1);
         assert_eq!(tx.changed_keys(), 2);
         tx.commit().unwrap(); // what was accepted commits
@@ -415,7 +446,10 @@ fn a_key_over_the_limit_is_refused_when_written<E: TestEngine<Error: Debug>>() {
     assert!(root.contains_key(&at_limit));
     {
         let mut tx = TransientTransaction::new(writer.get_root(1).unwrap());
-        assert!(matches!(tx.upsert(&over, b"v"), Err(TxError::KeyTooLong { .. })));
+        assert!(matches!(
+            tx.upsert(&over, b"v"),
+            Err(TxError::KeyTooLong { .. })
+        ));
         tx.upsert(&at_limit, b"w").unwrap();
         assert_eq!(tx.get(&at_limit).unwrap().as_deref(), Some(&b"w"[..]));
     }
@@ -433,7 +467,10 @@ fn a_transient_transaction_reads_its_own_changes<E: TestEngine<Error: Debug>>() 
         let mut expected = base.clone();
         exercise(&mut tx, &mut expected, &mut rng, 400);
         // Nothing reached the root.
-        require_same_scan(writer.get_root(1).unwrap().snapshot_cursor().unwrap(), &base);
+        require_same_scan(
+            writer.get_root(1).unwrap().snapshot_cursor().unwrap(),
+            &base,
+        );
         tx.reset();
         assert_eq!(tx.changed_keys(), 0);
         require_same_scan(tx.snapshot_cursor().unwrap(), &base);
@@ -500,7 +537,12 @@ where
     psitri::DatabaseFor<E>: Sync,
 {
     let temp = Scratch::new("tx-readers");
-    let db = open::<E>(&temp.path().join("db"), OpenMode::CreateOnly, SyncMode::None).unwrap();
+    let db = open::<E>(
+        &temp.path().join("db"),
+        OpenMode::CreateOnly,
+        SyncMode::None,
+    )
+    .unwrap();
     let committed_model;
     {
         let writer = db.start_write_session().unwrap();
@@ -595,7 +637,9 @@ fn a_nested_transactions_changes_fold_into_the_outer_one<E: TestEngine<Error: De
 
     // The block: one delta transaction. Each transaction in it works on its
     // own changes over the block so far and is folded in, or dropped, whole.
-    let block = Rc::new(RefCell::new(DeltaTransaction::<E>::new(&writer, 5).unwrap()));
+    let block = Rc::new(RefCell::new(
+        DeltaTransaction::<E>::new(&writer, 5).unwrap(),
+    ));
     let mut expected = committed_model.clone();
     for n in 0..30 {
         let mut tx = TransientTransaction::new(BlockSoFar::<E>(block.clone()));
@@ -611,10 +655,19 @@ fn a_nested_transactions_changes_fold_into_the_outer_one<E: TestEngine<Error: De
         require_same_scan(tx.snapshot_cursor().unwrap(), &expected);
     }
     // nothing published yet
-    require_same_scan(writer.get_root(5).unwrap().snapshot_cursor().unwrap(), &committed_model);
-    let block = Rc::try_unwrap(block).ok().expect("no nested transaction is left").into_inner();
+    require_same_scan(
+        writer.get_root(5).unwrap().snapshot_cursor().unwrap(),
+        &committed_model,
+    );
+    let block = Rc::try_unwrap(block)
+        .ok()
+        .expect("no nested transaction is left")
+        .into_inner();
     block.commit().unwrap();
-    require_same_scan(writer.get_root(5).unwrap().snapshot_cursor().unwrap(), &expected);
+    require_same_scan(
+        writer.get_root(5).unwrap().snapshot_cursor().unwrap(),
+        &expected,
+    );
 }
 
 fn an_empty_root_is_ended_and_reverse_ended<E: TestEngine<Error: Debug>>() {
@@ -726,7 +779,9 @@ impl<E: TestEngine> KvDatabase for RefusingDatabase<E> {
 impl<E: TestEngine> OpenableDatabase<OpenMode> for RefusingDatabase<E> {
     type Config = ConfigFor<E>;
     fn open(dir: &Path, mode: OpenMode, config: &ConfigFor<E>) -> Result<Self, E::Error> {
-        Ok(RefusingDatabase(<DatabaseFor<E> as OpenableDatabase<OpenMode>>::open(dir, mode, config)?))
+        Ok(RefusingDatabase(<DatabaseFor<E> as OpenableDatabase<
+            OpenMode,
+        >>::open(dir, mode, config)?))
     }
 }
 impl<E: TestEngine> KvEngine for Refusing<E> {
@@ -760,9 +815,16 @@ where
         setup.commit().unwrap();
     }
     let model = |entries: &[(&str, &str)]| -> Model {
-        entries.iter().map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())).collect()
+        entries
+            .iter()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect()
     };
-    let expected = model(&[("base", "committed"), ("mine", "pending"), ("other", "pending")]);
+    let expected = model(&[
+        ("base", "committed"),
+        ("mine", "pending"),
+        ("other", "pending"),
+    ]);
     for read_first in [false, true] {
         let mut tx = DeltaTransaction::<R>::new(&writer, 2).unwrap();
         tx.upsert(b"mine", b"pending").unwrap();
@@ -774,12 +836,19 @@ where
             assert!(tx.get(b"absent").unwrap().is_none());
         }
         REFUSE.set(true);
-        assert!(matches!(tx.remove_range_counted(b"x", b"z"), Err(TxError::Engine(_))));
+        assert!(matches!(
+            tx.remove_range_counted(b"x", b"z"),
+            Err(TxError::Engine(_))
+        ));
         REFUSE.set(false);
 
         require_same_scan(tx.snapshot_cursor().unwrap(), &expected);
         for (key, value) in &expected {
-            assert_eq!(tx.get(key).unwrap().as_deref(), Some(&value[..]), "{read_first}");
+            assert_eq!(
+                tx.get(key).unwrap().as_deref(),
+                Some(&value[..]),
+                "{read_first}"
+            );
         }
         assert!(tx.get(b"gone").unwrap().is_none());
         // And it carries on: a range remove that is not refused, then more reads.
@@ -901,7 +970,14 @@ fn view_contents(view: &View) -> BTreeMap<Vec<u8>, Vec<u8>> {
     let mut result = BTreeMap::new();
     view.for_each(|key, entry| {
         // "" stands for removed
-        result.insert(key.to_vec(), if entry.removed { Vec::new() } else { entry.value().to_vec() });
+        result.insert(
+            key.to_vec(),
+            if entry.removed {
+                Vec::new()
+            } else {
+                entry.value().to_vec()
+            },
+        );
     });
     result
 }

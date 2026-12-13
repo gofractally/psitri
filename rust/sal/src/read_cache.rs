@@ -60,8 +60,12 @@ impl SessionCache {
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
-        let seed = time ^ ((session as u64) << 32) ^ ((std::process::id() as u64) << 17) ^ 0xABBA_7777;
-        SessionCache { rng: AtomicU64::new(seed), session }
+        let seed =
+            time ^ ((session as u64) << 32) ^ ((std::process::id() as u64) << 17) ^ 0xABBA_7777;
+        SessionCache {
+            rng: AtomicU64::new(seed),
+            session,
+        }
     }
 
     /// The next number of the session's generator (splitmix64: one addition
@@ -82,7 +86,13 @@ impl SessionCache {
     /// `allocator_session::get_ref`'s part for the read cache: the session
     /// read the object `address` (control block word `word`, `size` bytes).
     #[inline(always)]
-    pub(crate) fn sampled_read(&self, alloc: &Allocator, address: PtrAddress, word: ControlBlockData, size: usize) {
+    pub(crate) fn sampled_read(
+        &self,
+        alloc: &Allocator,
+        address: PtrAddress,
+        word: ControlBlockData,
+        size: usize,
+    ) {
         if !alloc.read_cache_on() {
             return;
         }
@@ -291,11 +301,16 @@ fn promote_one(
     };
     let destination = crate::location::Location::from_absolute_address(dst_offset as u64);
     if cb.cas_move(loc, destination) {
-        let destination_is_pinned =
-            alloc.meta_flags(destination.segment()).load(Relaxed) & state::segment_meta::PINNED != 0;
+        let destination_is_pinned = alloc.meta_flags(destination.segment()).load(Relaxed)
+            & state::segment_meta::PINNED
+            != 0;
         difficulty.promoted(
             size as u64,
-            Promotion { source_was_pinned, destination_is_pinned, demote_pressure_ppm: ppm },
+            Promotion {
+                source_was_pinned,
+                destination_is_pinned,
+                demote_pressure_ppm: ppm,
+            },
             now,
         );
         ses.record_freed_space(offset as usize, size);
@@ -397,11 +412,17 @@ mod tests {
     }
     impl Store {
         fn new(name: &str, enabled: bool, window_sec: u64) -> Store {
-            Store::with_budget(name, enabled, window_sec, RuntimeConfig::default().max_pinned_cache_size_mb)
+            Store::with_budget(
+                name,
+                enabled,
+                window_sec,
+                RuntimeConfig::default().max_pinned_cache_size_mb,
+            )
         }
         /// A store whose pinned cache is `pinned_mb` (32 per segment).
         fn with_budget(name: &str, enabled: bool, window_sec: u64, pinned_mb: u64) -> Store {
-            let dir = std::env::temp_dir().join(format!("sal-read-cache-{name}-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("sal-read-cache-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let cfg = RuntimeConfig {
                 enable_read_cache: enabled as u8,
@@ -409,8 +430,12 @@ mod tests {
                 max_pinned_cache_size_mb: pinned_mb,
                 ..RuntimeConfig::default()
             };
-            let alloc = Allocator::open_read_write(&dir, cfg, OpenMode::CreateNew, Box::new(Plain)).unwrap();
-            Store { dir, alloc: Some(Arc::new(alloc)) }
+            let alloc = Allocator::open_read_write(&dir, cfg, OpenMode::CreateNew, Box::new(Plain))
+                .unwrap();
+            Store {
+                dir,
+                alloc: Some(Arc::new(alloc)),
+            }
         }
         fn alloc(&self) -> &Arc<Allocator> {
             self.alloc.as_ref().unwrap()
@@ -421,8 +446,10 @@ mod tests {
             let mut ses = AllocatorSession::new(self.alloc()).unwrap();
             let addresses = (0..n)
                 .map(|i| {
-                    ses.alloc(HeaderType(5), 128, &[], |bytes, _| bytes[AllocHeader::SIZE..].fill(i as u8))
-                        .unwrap()
+                    ses.alloc(HeaderType(5), 128, &[], |bytes, _| {
+                        bytes[AllocHeader::SIZE..].fill(i as u8)
+                    })
+                    .unwrap()
                 })
                 .collect();
             ses.sync(SyncType::None, &[]).unwrap();
@@ -430,7 +457,11 @@ mod tests {
             addresses
         }
         fn word(&self, address: PtrAddress) -> ControlBlockData {
-            self.alloc().control_blocks().control_block(address).unwrap().load()
+            self.alloc()
+                .control_blocks()
+                .control_block(address)
+                .unwrap()
+                .load()
         }
     }
     impl Drop for Store {
@@ -486,7 +517,11 @@ mod tests {
         alloc.set_read_cache_difficulty(0);
         let mut ses = AllocatorSession::new(alloc).unwrap();
         // not synced: above the modify boundary
-        let address = ses.alloc(HeaderType(5), 128, &[], |bytes, _| bytes[AllocHeader::SIZE..].fill(7)).unwrap();
+        let address = ses
+            .alloc(HeaderType(5), 128, &[], |bytes, _| {
+                bytes[AllocHeader::SIZE..].fill(7)
+            })
+            .unwrap();
         for _ in 0..4 {
             ses.resolve(address).unwrap();
         }
@@ -506,7 +541,11 @@ mod tests {
         let hot = addresses[4];
         let before = store.word(hot).loc();
         let source = before.segment();
-        assert_eq!(alloc.pinned_segments(), vec![source], "what a writer is given is pinned");
+        assert_eq!(
+            alloc.pinned_segments(),
+            vec![source],
+            "what a writer is given is pinned"
+        );
         store.objects(1);
         let pinned = alloc.pinned_segments();
         assert_eq!(pinned.len(), 1, "the budget is one segment");
@@ -520,12 +559,23 @@ mod tests {
         }
         assert_eq!(alloc.read_cache_backlog(), 1);
         let stats = alloc.promote_read_cache_now().unwrap();
-        assert_eq!(stats, PromoteStats { taken: 1, moved: 1, bytes_moved: 128, deferrals: 0 });
+        assert_eq!(
+            stats,
+            PromoteStats {
+                taken: 1,
+                moved: 1,
+                bytes_moved: 128,
+                deferrals: 0
+            }
+        );
         assert_eq!(alloc.read_cache_backlog(), 0);
         // it is somewhere else, whole, and the bytes it left are freed space
         let after = store.word(hot);
         assert_ne!(after.loc(), before, "the control block points at the copy");
-        assert!(after.active() && !after.pending_cache(), "pending is taken off, active stays");
+        assert!(
+            after.active() && !after.pending_cache(),
+            "pending is taken off, active stays"
+        );
         assert_eq!(alloc.segment_freed_space(source), freed_before + 128);
         assert_eq!(alloc.compactor_bytes_copied(), copied_before + 128);
         {
@@ -539,10 +589,16 @@ mod tests {
             assert_eq!(alloc.read_cache_backlog(), 1);
             let mut drop = [PtrAddress(0); 4];
             assert_eq!(alloc.rcache_queue(ses.session_num()).pop(&mut drop), 1);
-            alloc.control_blocks().control_block(hot).unwrap().clear_pending_cache();
+            alloc
+                .control_blocks()
+                .control_block(hot)
+                .unwrap()
+                .clear_pending_cache();
             // the others are where they were (one read each: marked, not queued)
             for (i, address) in addresses.iter().enumerate().filter(|(_, a)| **a != hot) {
-                assert!(ses.resolve(*address).unwrap().bytes()[AllocHeader::SIZE..].iter().all(|b| *b == i as u8));
+                assert!(ses.resolve(*address).unwrap().bytes()[AllocHeader::SIZE..]
+                    .iter()
+                    .all(|b| *b == i as u8));
             }
         }
         // counted: from a segment that is not pinned into one that is
@@ -560,7 +616,10 @@ mod tests {
             }
         );
         // a pass with nothing queued moves nothing
-        assert_eq!(alloc.promote_read_cache_now().unwrap(), PromoteStats::default());
+        assert_eq!(
+            alloc.promote_read_cache_now().unwrap(),
+            PromoteStats::default()
+        );
     }
 
     #[test]
@@ -584,9 +643,16 @@ mod tests {
         assert_eq!((stats.taken, stats.moved), (1, 0));
         assert_eq!(alloc.read_cache_backlog(), 0);
         assert_eq!(store.word(hot).loc(), before, "it stays where it is");
-        assert_eq!(alloc.compactor_bytes_copied(), copied_before, "nothing was written for it");
+        assert_eq!(
+            alloc.compactor_bytes_copied(),
+            copied_before,
+            "nothing was written for it"
+        );
         let totals = alloc.read_cache_totals();
-        assert_eq!((totals.young_hot_skips, totals.young_hot_skipped_bytes), (1, 128));
+        assert_eq!(
+            (totals.young_hot_skips, totals.young_hot_skipped_bytes),
+            (1, 128)
+        );
         assert_eq!(totals.promoted_bytes, 0);
     }
 
@@ -613,9 +679,21 @@ mod tests {
         let store = Store::with_budget("settings", false, 18_000, 0);
         let alloc = store.alloc();
         let was = alloc.read_cache_settings();
-        assert_eq!(was, ReadCacheSettings { enabled: false, window_sec: 18_000, pinned_cache_mb: 0 });
+        assert_eq!(
+            was,
+            ReadCacheSettings {
+                enabled: false,
+                window_sec: 18_000,
+                pinned_cache_mb: 0
+            }
+        );
         // a window of 0 is refused and nothing changes
-        assert!(alloc.set_read_cache_settings(ReadCacheSettings { window_sec: 0, ..was }).is_err());
+        assert!(alloc
+            .set_read_cache_settings(ReadCacheSettings {
+                window_sec: 0,
+                ..was
+            })
+            .is_err());
         assert_eq!(alloc.read_cache_settings(), was);
 
         let addresses = store.objects(4);
@@ -629,7 +707,11 @@ mod tests {
         assert_eq!(alloc.read_cache_backlog(), 0, "off: no read is sampled");
 
         // on, with room for two pinned segments and a window of ten minutes
-        let new = ReadCacheSettings { enabled: true, window_sec: 600, pinned_cache_mb: 64 };
+        let new = ReadCacheSettings {
+            enabled: true,
+            window_sec: 600,
+            pinned_cache_mb: 64,
+        };
         alloc.set_read_cache_settings(new).unwrap();
         assert_eq!(alloc.read_cache_settings(), new);
         assert_eq!(alloc.cache_difficulty().settings(), (64 << 20, 600_000));
@@ -644,7 +726,10 @@ mod tests {
         // moves goes to a segment that is pinned now
         let stats = alloc.promote_read_cache_now().unwrap();
         assert_eq!((stats.taken, stats.moved), (1, 1));
-        assert_eq!(alloc.read_cache_difficulty(), state::cache_difficulty::INITIAL_DIFFICULTY);
+        assert_eq!(
+            alloc.read_cache_difficulty(),
+            state::cache_difficulty::INITIAL_DIFFICULTY
+        );
         assert_eq!(alloc.read_cache_totals().cold_to_hot_promotions, 1);
         assert_eq!(alloc.pinned_segments().len(), 1);
 
@@ -652,13 +737,20 @@ mod tests {
         store.objects(1);
         store.objects(1);
         assert_eq!(alloc.pinned_segments().len(), 2);
-        alloc.set_read_cache_settings(ReadCacheSettings { pinned_cache_mb: 0, ..new }).unwrap();
+        alloc
+            .set_read_cache_settings(ReadCacheSettings {
+                pinned_cache_mb: 0,
+                ..new
+            })
+            .unwrap();
         alloc.recycle_segments().unwrap();
         assert_eq!(alloc.pinned_segments(), Vec::<u32>::new());
         // the same settings again change nothing (no restart is asked for)
         alloc.promote_read_cache_now().unwrap();
         alloc.set_read_cache_difficulty(7);
-        alloc.set_read_cache_settings(alloc.read_cache_settings()).unwrap();
+        alloc
+            .set_read_cache_settings(alloc.read_cache_settings())
+            .unwrap();
         alloc.promote_read_cache_now().unwrap();
         assert_eq!(alloc.read_cache_difficulty(), 7);
     }
@@ -676,8 +768,10 @@ mod tests {
             let mut ses = AllocatorSession::new(alloc).unwrap();
             let all = (0..COUNT)
                 .map(|i| {
-                    ses.alloc(HeaderType(5), SIZE as usize, &[], |bytes, _| bytes[AllocHeader::SIZE..].fill(i as u8))
-                        .unwrap()
+                    ses.alloc(HeaderType(5), SIZE as usize, &[], |bytes, _| {
+                        bytes[AllocHeader::SIZE..].fill(i as u8)
+                    })
+                    .unwrap()
                 })
                 .collect();
             ses.sync(SyncType::None, &[]).unwrap();
@@ -726,11 +820,18 @@ mod tests {
             .copied()
             .filter(|a| !before.contains(&store.word(*a).loc().segment()))
             .collect();
-        assert!(moved.len() as u64 >= hot.len() as u64 * 3 / 4, "{} of {}", moved.len(), hot.len());
+        assert!(
+            moved.len() as u64 >= hot.len() as u64 * 3 / 4,
+            "{} of {}",
+            moved.len(),
+            hot.len()
+        );
         assert_eq!(moved.len() as u64, stats.moved);
         let destination = segments_of(&moved);
         assert_eq!(destination.len(), 1);
-        assert!(alloc.pinned_segments().contains(destination.iter().next().unwrap()));
+        assert!(alloc
+            .pinned_segments()
+            .contains(destination.iter().next().unwrap()));
         // nothing else moved
         let hot_set: BTreeSet<u32> = hot.iter().map(|a| a.0).collect();
         for (a, was) in addresses.iter().zip(&cold_before) {
@@ -742,7 +843,9 @@ mod tests {
         {
             let ses = AllocatorSession::new(alloc).unwrap();
             for (i, a) in addresses.iter().enumerate().step_by(163) {
-                assert!(ses.resolve(*a).unwrap().bytes()[AllocHeader::SIZE..].iter().all(|b| *b == i as u8));
+                assert!(ses.resolve(*a).unwrap().bytes()[AllocHeader::SIZE..]
+                    .iter()
+                    .all(|b| *b == i as u8));
             }
         }
         // Read again and again: what is in the young pinned segment is
@@ -752,7 +855,10 @@ mod tests {
             read_until_all_are_queued();
             alloc.promote_read_cache_now().unwrap();
         }
-        let again: Vec<_> = moved.iter().map(|a| store.word(*a).loc().segment()).collect();
+        let again: Vec<_> = moved
+            .iter()
+            .map(|a| store.word(*a).loc().segment())
+            .collect();
         assert!(again.iter().all(|s| destination.contains(s)));
         let rewritten = alloc.compactor_bytes_copied() - copied;
         // (only the few that had stayed in the writer's last segment, once
@@ -779,7 +885,10 @@ mod tests {
         }
         assert!(!store.word(addresses[0]).active(), "no read marks anything");
         assert_eq!(alloc.read_cache_backlog(), 0);
-        assert_eq!(alloc.promote_read_cache_now().unwrap(), PromoteStats::default());
+        assert_eq!(
+            alloc.promote_read_cache_now().unwrap(),
+            PromoteStats::default()
+        );
         // the compactor runs for a while: nothing of the cache moves, and the
         // controller does not tick (the difficulty stays what it was set to)
         std::thread::sleep(Duration::from_millis(300));
@@ -823,12 +932,18 @@ mod tests {
 
     #[test]
     fn an_object_about_to_lose_its_place_is_refreshed_more_often() {
-        let ages = PinnedAges { oldest: 1_000, newest: 2_000 };
+        let ages = PinnedAges {
+            oldest: 1_000,
+            newest: 2_000,
+        };
         assert_eq!(ages.demote_pressure_ppm(1_000), 1_000_000);
         assert_eq!(ages.demote_pressure_ppm(500), 1_000_000);
         assert_eq!(ages.demote_pressure_ppm(2_000), 0);
         assert_eq!(ages.demote_pressure_ppm(1_750), 250_000);
-        let none = PinnedAges { oldest: u64::MAX, newest: 0 };
+        let none = PinnedAges {
+            oldest: u64::MAX,
+            newest: 0,
+        };
         assert_eq!(none.demote_pressure_ppm(5), 0);
         assert!(accept_hot_refresh(0, 1_000_000));
         assert!(!accept_hot_refresh(u64::MAX, 0));

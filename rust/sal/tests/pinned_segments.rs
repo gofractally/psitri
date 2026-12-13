@@ -56,9 +56,14 @@ fn open(dir: &Scratch, cfg: RuntimeConfig, mode: OpenMode) -> Allocator {
 fn one_segment(alloc: &Allocator) -> u32 {
     let before = alloc.pinned_segments();
     let mut ses = AllocatorSession::new(alloc).unwrap();
-    ses.alloc(HeaderType(5), 128, &[], |bytes, _| bytes[sal::AllocHeader::SIZE..].fill(1))
-        .unwrap();
-    let seg = alloc.pinned_segments().into_iter().find(|s| !before.contains(s));
+    ses.alloc(HeaderType(5), 128, &[], |bytes, _| {
+        bytes[sal::AllocHeader::SIZE..].fill(1)
+    })
+    .unwrap();
+    let seg = alloc
+        .pinned_segments()
+        .into_iter()
+        .find(|s| !before.contains(s));
     ses.sync(SyncType::None, &[]).unwrap();
     ses.finish().unwrap();
     // (segments are told apart by age, in milliseconds)
@@ -68,7 +73,9 @@ fn one_segment(alloc: &Allocator) -> u32 {
 fn flagged(alloc: &Allocator) -> Vec<u32> {
     let mut map = vec![SegmentHealth::default(); alloc.health().segment_count as usize];
     let n = alloc.health_segments(&mut map);
-    (0..n as u32).filter(|&s| map[s as usize].flags & PINNED != 0).collect()
+    (0..n as u32)
+        .filter(|&s| map[s as usize].flags & PINNED != 0)
+        .collect()
 }
 
 #[test]
@@ -78,11 +85,18 @@ fn the_newest_segments_are_pinned_up_to_the_budget_and_stay_so_across_opens() {
     let segs: Vec<u32> = (0..5).map(|_| one_segment(&alloc)).collect();
     let mut newest = segs[2..].to_vec();
     newest.sort_unstable();
-    assert_eq!(alloc.pinned_segments(), newest, "three, and the oldest two gave way");
+    assert_eq!(
+        alloc.pinned_segments(),
+        newest,
+        "three, and the oldest two gave way"
+    );
     assert_eq!(flagged(&alloc), newest, "each segment's flag says the same");
     let health = alloc.health();
     assert_eq!(health.segments_pinned, 3);
-    assert_eq!(health.mlock_failures, 0, "nothing was locked: nothing was asked");
+    assert_eq!(
+        health.mlock_failures, 0,
+        "nothing was locked: nothing was asked"
+    );
     assert!(!alloc.mlock_pinned());
     alloc.close().unwrap();
 
@@ -129,10 +143,18 @@ fn locking_pinned_segments_into_memory_is_a_switch() {
     assert!(alloc.pinned_segments().len() <= 2);
     assert_eq!(flagged(&alloc), alloc.pinned_segments());
     if alloc.health().mlock_failures == 0 && after_on == 2 {
-        assert_eq!(alloc.pinned_segments().len(), 2, "locked, and still the budget's two");
+        assert_eq!(
+            alloc.pinned_segments().len(),
+            2,
+            "locked, and still the budget's two"
+        );
     }
     alloc.set_mlock_pinned(false);
     assert!(!alloc.mlock_pinned());
-    assert_eq!(flagged(&alloc), alloc.pinned_segments(), "unlocked segments stay pinned");
+    assert_eq!(
+        flagged(&alloc),
+        alloc.pinned_segments(),
+        "unlocked segments stay pinned"
+    );
     alloc.close().unwrap();
 }

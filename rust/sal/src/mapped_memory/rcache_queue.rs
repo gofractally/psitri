@@ -28,7 +28,8 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 /// Addresses a queue holds.
 pub(crate) const CAPACITY: u64 = 1024 * 256;
 const _: () = assert!(CAPACITY as usize * 4 == 1 << 20);
-const _: () = assert!(sd::RCACHE_QUEUE_SIZE == (CAPACITY as usize * 4) + 2 * super::allocator_state::LINE);
+const _: () =
+    assert!(sd::RCACHE_QUEUE_SIZE == (CAPACITY as usize * 4) + 2 * super::allocator_state::LINE);
 
 /// The queue of one session slot.
 #[derive(Clone, Copy)]
@@ -42,7 +43,10 @@ impl<'a> RcacheQueue<'a> {
     /// The queue of session slot `session` in the allocator state.
     pub fn of_session(header: &'a MemRegion, session: u32) -> Self {
         debug_assert!((session as usize) < sd::SESSION_CAP);
-        RcacheQueue { region: header, at: sd::RCACHE_QUEUE + session as usize * sd::RCACHE_QUEUE_SIZE }
+        RcacheQueue {
+            region: header,
+            at: sd::RCACHE_QUEUE + session as usize * sd::RCACHE_QUEUE_SIZE,
+        }
     }
     /// A queue at `at` of `region` (tests).
     #[cfg(test)]
@@ -51,15 +55,18 @@ impl<'a> RcacheQueue<'a> {
     }
     #[inline]
     fn push_pos(&self) -> &core::sync::atomic::AtomicU64 {
-        self.region.atomic_u64(self.at + sd::positions(CAPACITY as usize * 4).0)
+        self.region
+            .atomic_u64(self.at + sd::positions(CAPACITY as usize * 4).0)
     }
     #[inline]
     fn read_pos(&self) -> &core::sync::atomic::AtomicU64 {
-        self.region.atomic_u64(self.at + sd::positions(CAPACITY as usize * 4).1)
+        self.region
+            .atomic_u64(self.at + sd::positions(CAPACITY as usize * 4).1)
     }
     #[inline]
     fn slot(&self, pos: u64) -> &core::sync::atomic::AtomicU32 {
-        self.region.atomic_u32(self.at + ((pos & (CAPACITY - 1)) as usize) * 4)
+        self.region
+            .atomic_u32(self.at + ((pos & (CAPACITY - 1)) as usize) * 4)
     }
 
     /// `try_push`: the producer's. False if the queue is full; the address is
@@ -118,7 +125,10 @@ mod tests {
         // SAFETY: the vector is owned by the struct that holds the region and
         // is not resized.
         let region = unsafe { MemRegion::new(words.as_mut_ptr().cast(), sd::RCACHE_QUEUE_SIZE) };
-        Buffer { _words: words, region }
+        Buffer {
+            _words: words,
+            region,
+        }
     }
 
     #[test]

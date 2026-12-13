@@ -25,7 +25,8 @@ fn open(temp: &Scratch, mode: OpenMode) -> big::Database {
 fn scattered(ws: &big::WriteSession, root: u32, keys: u32) {
     for i in 0..keys {
         let mut tx = ws.start_transaction(root).unwrap();
-        tx.upsert(format!("log{i}").as_bytes(), b"logvalue_logvalue_logvalue").unwrap();
+        tx.upsert(format!("log{i}").as_bytes(), b"logvalue_logvalue_logvalue")
+            .unwrap();
         tx.commit().unwrap();
     }
 }
@@ -33,7 +34,8 @@ fn scattered(ws: &big::WriteSession, root: u32, keys: u32) {
 fn filled(ws: &big::WriteSession, root: u32, keys: u32) {
     let mut tx = ws.start_transaction(root).unwrap();
     for i in 0..keys {
-        tx.upsert(format!("key{i:07}").as_bytes(), &[i as u8; 48]).unwrap();
+        tx.upsert(format!("key{i:07}").as_bytes(), &[i as u8; 48])
+            .unwrap();
     }
     tx.commit().unwrap();
 }
@@ -64,7 +66,11 @@ fn a_big_scattered_drop_fully_drains_by_the_pending_count_alone() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(db.pending_releases().unwrap(), 0);
-    assert_eq!(db.object_count().unwrap(), 0, "nothing in flight, nothing stranded");
+    assert_eq!(
+        db.object_count().unwrap(),
+        0,
+        "nothing in flight, nothing stranded"
+    );
 
     let after = db.release_stats().unwrap();
     let inline = after.destroyed_inline - before.destroyed_inline;
@@ -78,14 +84,24 @@ fn a_big_scattered_drop_fully_drains_by_the_pending_count_alone() {
         after.passes - before.passes,
         after.idle_passes - before.idle_passes,
     );
-    assert_eq!(inline + background, objects, "every object was destroyed once");
-    assert!(inline <= psitri::INLINE_DESTROY_BUDGET as u64, "the writer's share is bounded: {inline}");
+    assert_eq!(
+        inline + background,
+        objects,
+        "every object was destroyed once"
+    );
+    assert!(
+        inline <= psitri::INLINE_DESTROY_BUDGET as u64,
+        "the writer's share is bounded: {inline}"
+    );
     assert!(after.queued > before.queued, "the rest was queued");
     assert_eq!(after.entries_still_shared, 0);
     assert_eq!(after.entries_without_location, 0);
     // and the health figures carry the same counters
     let health = db.health().unwrap();
-    assert_eq!(health.release.destroyed_background, after.destroyed_background);
+    assert_eq!(
+        health.release.destroyed_background,
+        after.destroyed_background
+    );
     assert_eq!(health.release.pending, 0);
 }
 
@@ -137,7 +153,10 @@ fn trees_dropped_on_other_threads_and_right_before_the_close_leak_nothing() {
             after.destroyed_inline - before.destroyed_inline,
             after.destroyed_background - before.destroyed_background
         );
-        assert!(after.posted > before.posted, "a dropped tree is posted, not destroyed where it is dropped");
+        assert!(
+            after.posted > before.posted,
+            "a dropped tree is posted, not destroyed where it is dropped"
+        );
         assert_eq!(
             after.destroyed_inline, before.destroyed_inline,
             "no thread that dropped a handle destroyed anything"
@@ -160,8 +179,16 @@ fn trees_dropped_on_other_threads_and_right_before_the_close_leak_nothing() {
         db.close().unwrap(); // applies what is still queued or posted
     }
     let db = open(&temp, OpenMode::OpenExisting);
-    assert_eq!(db.recovery_performed(), RecoveryMode::None, "a clean close: no recovery ran");
-    assert_eq!(db.object_count().unwrap(), kept_objects, "and nothing was leaked across it");
+    assert_eq!(
+        db.recovery_performed(),
+        RecoveryMode::None,
+        "a clean close: no recovery ran"
+    );
+    assert_eq!(
+        db.object_count().unwrap(),
+        kept_objects,
+        "and nothing was leaked across it"
+    );
 }
 
 #[test]
@@ -178,7 +205,11 @@ fn a_reader_that_was_the_last_holder_does_not_run_the_teardown() {
     // the writer replaces the tree: the reader's snapshot is now its only holder
     ws.set_root(0, &big::Tree::default()).unwrap();
     assert!(db.wait_for_compactor(Duration::from_secs(60)).unwrap());
-    assert_eq!(db.object_count().unwrap(), objects, "the snapshot keeps all of it");
+    assert_eq!(
+        db.object_count().unwrap(),
+        objects,
+        "the snapshot keeps all of it"
+    );
     let before = db.release_stats().unwrap();
     let started = Instant::now();
     drop(snapshot);
@@ -190,8 +221,14 @@ fn a_reader_that_was_the_last_holder_does_not_run_the_teardown() {
         after.destroyed_background - before.destroyed_background
     );
     assert_eq!(db.object_count().unwrap(), 0);
-    assert_eq!(after.destroyed_inline, before.destroyed_inline, "the reader destroyed nothing");
-    assert_eq!(after.destroyed_background - before.destroyed_background, objects);
+    assert_eq!(
+        after.destroyed_inline, before.destroyed_inline,
+        "the reader destroyed nothing"
+    );
+    assert_eq!(
+        after.destroyed_background - before.destroyed_background,
+        objects
+    );
 }
 
 #[test]
@@ -206,11 +243,15 @@ fn a_common_release_is_finished_by_the_writer_and_queues_nothing() {
     let before = db.release_stats().unwrap();
     for i in 0..200u32 {
         let mut tx = ws.start_transaction(0).unwrap();
-        tx.upsert(format!("key{:07}", i * 97).as_bytes(), &[1; 48]).unwrap();
+        tx.upsert(format!("key{:07}", i * 97).as_bytes(), &[1; 48])
+            .unwrap();
         tx.commit().unwrap();
     }
     let after = db.release_stats().unwrap();
-    assert!(after.destroyed_inline > before.destroyed_inline, "replaced paths were destroyed by the writer");
+    assert!(
+        after.destroyed_inline > before.destroyed_inline,
+        "replaced paths were destroyed by the writer"
+    );
     assert_eq!(after.queued, before.queued, "nothing was queued");
     assert_eq!(after.destroyed_background, before.destroyed_background);
     assert_eq!(db.pending_releases().unwrap(), 0);
@@ -232,7 +273,11 @@ fn what_readers_hold_is_reported_with_its_age() {
     let newer = rs.get_root(0).unwrap();
     let held = db.held_trees();
     assert_eq!((held.count, held.distinct), (2, 2), "{held:?}");
-    assert_eq!((held.over_1s, held.over_10s, held.over_60s), (1, 0, 0), "{held:?}");
+    assert_eq!(
+        (held.over_1s, held.over_10s, held.over_60s),
+        (1, 0, 0),
+        "{held:?}"
+    );
     assert!(held.oldest_ms >= 1100, "{held:?}");
     assert_eq!(held.oldest.len(), 2);
     assert!(held.oldest[0].1 >= held.oldest[1].1, "oldest first");
@@ -243,7 +288,11 @@ fn what_readers_hold_is_reported_with_its_age() {
     // given back, they are gone from the report
     drop((old, copy, again));
     let held = db.held_trees();
-    assert_eq!((held.count, held.distinct, held.over_1s), (1, 1, 0), "{held:?}");
+    assert_eq!(
+        (held.count, held.distinct, held.over_1s),
+        (1, 1, 0),
+        "{held:?}"
+    );
     drop(newer);
     assert_eq!(db.held_trees().count, 0);
 }

@@ -46,7 +46,11 @@ pub(crate) struct ClockTicks(pub i64);
 
 impl ClockTicks {
     /// Ticks in a millisecond.
-    pub const PER_MS: i64 = if cfg!(target_os = "linux") { 1_000_000 } else { 1_000 };
+    pub const PER_MS: i64 = if cfg!(target_os = "linux") {
+        1_000_000
+    } else {
+        1_000
+    };
 
     pub fn now() -> ClockTicks {
         let since = std::time::SystemTime::now()
@@ -90,10 +94,13 @@ impl<'a> CacheDifficulty<'a> {
     /// minute, the initial difficulty, everything else zero.
     pub fn init(&self, cache_bytes: u64, now: ClockTicks) {
         self.region.fill(self.at, cd::SIZE, 0);
-        self.region.write::<u64>(self.off(cd::TOTAL_CACHE_SIZE), cache_bytes);
+        self.region
+            .write::<u64>(self.off(cd::TOTAL_CACHE_SIZE), cache_bytes);
         self.region.write::<i64>(self.off(cd::LAST_UPDATE), now.0);
-        self.region.write::<i64>(self.off(cd::FREQUENCY_WINDOW_MS), 60_000);
-        self.region.write::<u64>(self.off(cd::CACHE_DIFFICULTY), cd::INITIAL_DIFFICULTY);
+        self.region
+            .write::<i64>(self.off(cd::FREQUENCY_WINDOW_MS), 60_000);
+        self.region
+            .write::<u64>(self.off(cd::CACHE_DIFFICULTY), cd::INITIAL_DIFFICULTY);
     }
 
     /// `configure_cache(cache_bytes, window)`: the budget and the window it is
@@ -158,9 +165,11 @@ impl<'a> CacheDifficulty<'a> {
     /// The compactor's thread only.
     fn policy_satisfied(&self, bytes: u64, now: ClockTicks) {
         let since = self.bytes_since_update().wrapping_add(bytes);
-        self.region.write::<u64>(self.off(cd::BYTES_SINCE_UPDATE), since);
+        self.region
+            .write::<u64>(self.off(cd::BYTES_SINCE_UPDATE), since);
         if bytes != 0 {
-            self.total(cd::TOTAL_POLICY_SATISFIED_BYTES).fetch_add(bytes, Relaxed);
+            self.total(cd::TOTAL_POLICY_SATISFIED_BYTES)
+                .fetch_add(bytes, Relaxed);
         }
         self.update_difficulty(now);
     }
@@ -170,7 +179,8 @@ impl<'a> CacheDifficulty<'a> {
     pub fn promote_bytes(&self, bytes: u64, now: ClockTicks) {
         self.policy_satisfied(bytes, now);
         if bytes != 0 {
-            self.total(cd::TOTAL_PROMOTED_BYTES).fetch_add(bytes, Relaxed);
+            self.total(cd::TOTAL_PROMOTED_BYTES)
+                .fetch_add(bytes, Relaxed);
         }
     }
 
@@ -189,7 +199,10 @@ impl<'a> CacheDifficulty<'a> {
             if how.source_was_pinned {
                 add(cd::TOTAL_HOT_TO_HOT_PROMOTIONS, 1);
                 add(cd::TOTAL_HOT_TO_HOT_PROMOTED_BYTES, bytes);
-                add(cd::TOTAL_HOT_TO_HOT_DEMOTE_PRESSURE_PPM, how.demote_pressure_ppm as u64);
+                add(
+                    cd::TOTAL_HOT_TO_HOT_DEMOTE_PRESSURE_PPM,
+                    how.demote_pressure_ppm as u64,
+                );
                 add(
                     cd::TOTAL_HOT_TO_HOT_BYTE_DEMOTE_PRESSURE_PPM,
                     (how.demote_pressure_ppm as u64).wrapping_mul(bytes),
@@ -213,7 +226,8 @@ impl<'a> CacheDifficulty<'a> {
             return;
         }
         self.total(cd::TOTAL_YOUNG_HOT_SKIPS).fetch_add(1, Relaxed);
-        self.total(cd::TOTAL_YOUNG_HOT_SKIPPED_BYTES).fetch_add(bytes, Relaxed);
+        self.total(cd::TOTAL_YOUNG_HOT_SKIPPED_BYTES)
+            .fetch_add(bytes, Relaxed);
         self.total(cd::TOTAL_YOUNG_HOT_SKIP_DEMOTE_PRESSURE_PPM)
             .fetch_add(demote_pressure_ppm as u64, Relaxed);
         self.total(cd::TOTAL_YOUNG_HOT_SKIP_BYTE_DEMOTE_PRESSURE_PPM)
@@ -240,8 +254,7 @@ impl<'a> CacheDifficulty<'a> {
             return;
         }
         let update_ms = (target_ms / 64).clamp(1000, 5000);
-        let mut target_bytes_for_update =
-            ((target_bps as u128 * update_ms as u128) / 1000) as u64;
+        let mut target_bytes_for_update = ((target_bps as u128 * update_ms as u128) / 1000) as u64;
         if target_bytes_for_update == 0 {
             target_bytes_for_update = 1;
         }
@@ -260,7 +273,11 @@ impl<'a> CacheDifficulty<'a> {
         }
         let mut new_gap = if actual_bytes == 0 {
             // nothing useful arrived in this interval: relax quickly
-            if current_gap > MAX / 8 { MAX } else { current_gap * 8 }
+            if current_gap > MAX / 8 {
+                MAX
+            } else {
+                current_gap * 8
+            }
         } else {
             let mut scaled = current_gap as u128 * expected_bytes as u128 / actual_bytes as u128;
             if scaled == 0 {
@@ -275,15 +292,21 @@ impl<'a> CacheDifficulty<'a> {
         if min_gap == 0 {
             min_gap = 1;
         }
-        let max_gap = if current_gap > MAX / 8 { MAX } else { current_gap * 8 };
+        let max_gap = if current_gap > MAX / 8 {
+            MAX
+        } else {
+            current_gap * 8
+        };
         if new_gap < min_gap {
             new_gap = min_gap;
         }
         if new_gap > max_gap {
             new_gap = max_gap;
         }
-        self.total(cd::CACHE_DIFFICULTY).store(MAX - new_gap, Relaxed);
-        self.region.write::<u64>(self.off(cd::BYTES_SINCE_UPDATE), 0);
+        self.total(cd::CACHE_DIFFICULTY)
+            .store(MAX - new_gap, Relaxed);
+        self.region
+            .write::<u64>(self.off(cd::BYTES_SINCE_UPDATE), 0);
         self.region.write::<i64>(self.off(cd::LAST_UPDATE), now.0);
     }
 
@@ -292,7 +315,8 @@ impl<'a> CacheDifficulty<'a> {
     /// new one (the second family of gofractally/psitri#53). The compactor's
     /// thread only.
     pub fn restart_interval(&self, now: ClockTicks) {
-        self.region.write::<u64>(self.off(cd::BYTES_SINCE_UPDATE), 0);
+        self.region
+            .write::<u64>(self.off(cd::BYTES_SINCE_UPDATE), 0);
         self.region.write::<i64>(self.off(cd::LAST_UPDATE), now.0);
     }
 
@@ -384,7 +408,11 @@ mod tests {
             // region; nothing else points into it.
             let region = unsafe { MemRegion::new(words.as_mut_ptr().cast(), cd::SIZE) };
             let start = ClockTicks::now();
-            let state = State { _words: words, region, start };
+            let state = State {
+                _words: words,
+                region,
+                start,
+            };
             state.get().init(32 * 32 * MIB, start);
             state
         }
@@ -465,7 +493,10 @@ mod tests {
         assert!(should_cache(difficulty, random, 128));
         assert!(!should_cache(difficulty, random, 256));
         assert!(should_cache(difficulty, u64::MAX, 4096));
-        assert!(!should_cache(difficulty, u64::MAX, 4097), "too large to cache at any draw");
+        assert!(
+            !should_cache(difficulty, u64::MAX, 4097),
+            "too large to cache at any draw"
+        );
         assert!(should_cache(difficulty, u64::MAX, 0), "no size is one line");
         // no gap at all: only the one draw
         assert!(should_cache(u64::MAX, u64::MAX, 64));
@@ -478,9 +509,21 @@ mod tests {
     fn the_totals_say_where_bytes_went() {
         let s = State::new();
         let now = s.start;
-        let cold_to_hot = Promotion { source_was_pinned: false, destination_is_pinned: true, demote_pressure_ppm: 0 };
-        let hot_to_hot = Promotion { source_was_pinned: true, destination_is_pinned: true, demote_pressure_ppm: 250_000 };
-        let to_cold = Promotion { source_was_pinned: false, destination_is_pinned: false, demote_pressure_ppm: 0 };
+        let cold_to_hot = Promotion {
+            source_was_pinned: false,
+            destination_is_pinned: true,
+            demote_pressure_ppm: 0,
+        };
+        let hot_to_hot = Promotion {
+            source_was_pinned: true,
+            destination_is_pinned: true,
+            demote_pressure_ppm: 250_000,
+        };
+        let to_cold = Promotion {
+            source_was_pinned: false,
+            destination_is_pinned: false,
+            demote_pressure_ppm: 0,
+        };
         s.get().promoted(100, cold_to_hot, now);
         s.get().promoted(200, hot_to_hot, now);
         s.get().promoted(300, to_cold, now);

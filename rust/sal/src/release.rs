@@ -144,8 +144,12 @@ impl ReleaseState {
     }
     pub(crate) fn note_destroyed(&self, count: u64, background: bool) {
         if count != 0 {
-            if background { &self.destroyed_background } else { &self.destroyed_inline }
-                .fetch_add(count, Relaxed);
+            if background {
+                &self.destroyed_background
+            } else {
+                &self.destroyed_inline
+            }
+            .fetch_add(count, Relaxed);
         }
     }
     pub(crate) fn note_still_shared(&self) {
@@ -190,9 +194,8 @@ impl ReleaseState {
     pub(crate) fn pending(&self, queued_now: impl Fn() -> u64) -> u64 {
         loop {
             let step = self.steps.load(Acquire);
-            let total = self.in_flight.load(Acquire)
-                + self.posted_pending.load(Acquire)
-                + queued_now();
+            let total =
+                self.in_flight.load(Acquire) + self.posted_pending.load(Acquire) + queued_now();
             if total != 0 || self.steps.load(Acquire) == step {
                 return total;
             }
@@ -264,11 +267,17 @@ pub(crate) fn release_loop(alloc: &Allocator, thread: &ThreadControl) {
         let worked = pass(alloc, &mut ses, &mut ids);
         state.passes.fetch_add(1, Relaxed);
         if worked {
-            state.busy_nanos.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            state
+                .busy_nanos
+                .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
             sleep = Duration::ZERO;
         } else {
             state.idle_passes.fetch_add(1, Relaxed);
-            sleep = if sleep.is_zero() { IDLE_SLEEP_MIN } else { (sleep * 2).min(IDLE_SLEEP_MAX) };
+            sleep = if sleep.is_zero() {
+                IDLE_SLEEP_MIN
+            } else {
+                (sleep * 2).min(IDLE_SLEEP_MAX)
+            };
         }
     }
     // From here releasers destroy for themselves. What is still queued is
@@ -326,7 +335,10 @@ impl<'a> OwnedRef<'a> {
     }
     /// The empty tree.
     pub fn null(alloc: &'a Allocator) -> Self {
-        OwnedRef { alloc, address: crate::NULL_PTR_ADDRESS }
+        OwnedRef {
+            alloc,
+            address: crate::NULL_PTR_ADDRESS,
+        }
     }
     /// The object's address. Reading it gives no ownership: whoever keeps the
     /// address beyond this value's life takes a reference of its own
@@ -343,7 +355,10 @@ impl<'a> OwnedRef<'a> {
         if !self.address.is_null() {
             ses.retain(self.address)?;
         }
-        Ok(OwnedRef { alloc: self.alloc, address: self.address })
+        Ok(OwnedRef {
+            alloc: self.alloc,
+            address: self.address,
+        })
     }
     /// Gives the reference up through `ses`, now.
     pub fn release(self, ses: &mut AllocatorSession<'a>) -> crate::Result<()> {

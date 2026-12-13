@@ -812,10 +812,7 @@ impl<'s, 'db> Transaction<'s, 'db> {
             return Err(Error::InvalidArgument("the transaction has ended".into()));
         };
         self.done = true;
-        let (old, version) = self
-            .ws
-            .ses
-            .transaction_commit(writer, self.root, sync)?;
+        let (old, version) = self.ws.ses.transaction_commit(writer, self.root, sync)?;
         let released = if old.is_null() {
             Ok(())
         } else {

@@ -24,7 +24,12 @@ const WRITERS: u32 = 4; // roots 0..4: "objective" and three "event indexes"
 const KEPT: u64 = 6;
 
 fn open(temp: &Scratch, mode: OpenMode) -> big::Database {
-    big::Database::open(temp.path(), mode, &<BigEngine as TestEngine>::config(SyncMode::None)).unwrap()
+    big::Database::open(
+        temp.path(),
+        mode,
+        &<BigEngine as TestEngine>::config(SyncMode::None),
+    )
+    .unwrap()
 }
 /// What writer `w` holds after its block `block`: a function of both, so that
 /// whoever finds a tree of that lineage knows what it must hold.
@@ -35,7 +40,10 @@ fn expected(w: u32, block: u64) -> BTreeMap<Vec<u8>, Vec<u8>> {
     for row in 0..400u64 {
         let last = (0..=block).rev().find(|b| (row + b + w as u64) % 10 == 0);
         if let Some(b) = last {
-            out.insert(format!("row{row:04}").into_bytes(), vec![(b as u8) ^ (w as u8); 20 + (row % 50) as usize]);
+            out.insert(
+                format!("row{row:04}").into_bytes(),
+                vec![(b as u8) ^ (w as u8); 20 + (row % 50) as usize],
+            );
         }
     }
     out
@@ -44,8 +52,11 @@ fn apply_block(tx: &mut big::Transaction, w: u32, block: u64) {
     tx.upsert(b"~block", &block.to_le_bytes()).unwrap();
     for row in 0..400u64 {
         if (row + block + w as u64) % 10 == 0 {
-            tx.upsert(format!("row{row:04}").as_bytes(), &vec![(block as u8) ^ (w as u8); 20 + (row % 50) as usize])
-                .unwrap();
+            tx.upsert(
+                format!("row{row:04}").as_bytes(),
+                &vec![(block as u8) ^ (w as u8); 20 + (row % 50) as usize],
+            )
+            .unwrap();
         }
     }
 }
@@ -64,7 +75,10 @@ fn snapshot_key(block: u64, w: u32) -> Vec<u8> {
 
 #[test]
 fn threads_commit_their_roots_and_a_collector_saves_every_blocks_trees() {
-    let blocks: u64 = std::env::var("HANDOFF_BLOCKS").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
+    let blocks: u64 = std::env::var("HANDOFF_BLOCKS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120);
     let temp = Scratch::new("handoff-node");
     let db = open(&temp, OpenMode::CreateOnly);
     let stop = Arc::new(AtomicBool::new(false));
@@ -79,7 +93,12 @@ fn threads_commit_their_roots_and_a_collector_saves_every_blocks_trees() {
     let (to_collector, from_writers) = mpsc::channel::<(u32, u64, big::SharedTree)>();
     let writers: Vec<_> = (0..WRITERS)
         .map(|w| {
-            let (db, start, done, tx_out) = (db.clone(), start.clone(), done.clone(), to_collector.clone());
+            let (db, start, done, tx_out) = (
+                db.clone(),
+                start.clone(),
+                done.clone(),
+                to_collector.clone(),
+            );
             std::thread::spawn(move || {
                 let ws = db.start_write_session().unwrap();
                 for block in 0..blocks {
@@ -168,7 +187,8 @@ fn threads_commit_their_roots_and_a_collector_saves_every_blocks_trees() {
                     }
                     _ => ws.get_root(*w).unwrap(),
                 };
-                snap.upsert_subtree(&snapshot_key(block, *w), &tree).unwrap();
+                snap.upsert_subtree(&snapshot_key(block, *w), &tree)
+                    .unwrap();
             }
             if block >= KEPT {
                 pruned_below.store(block - KEPT + 1, Relaxed);
@@ -209,7 +229,11 @@ fn threads_commit_their_roots_and_a_collector_saves_every_blocks_trees() {
             for w in 0..WRITERS {
                 let mut c = snaps.snapshot_cursor().unwrap();
                 assert!(c.lower_bound(&snapshot_key(block, w)).unwrap());
-                assert_eq!(contents(c.subtree_cursor().unwrap().unwrap()), expected(w, block), "block {block} writer {w}");
+                assert_eq!(
+                    contents(c.subtree_cursor().unwrap().unwrap()),
+                    expected(w, block),
+                    "block {block} writer {w}"
+                );
             }
         }
     }
@@ -223,7 +247,10 @@ fn threads_commit_their_roots_and_a_collector_saves_every_blocks_trees() {
     for w in 0..WRITERS {
         ws.set_root(w, &big::Tree::default()).unwrap();
     }
-    assert!(settled_objects(&db) > 0, "the snapshots still hold the last blocks");
+    assert!(
+        settled_objects(&db) > 0,
+        "the snapshots still hold the last blocks"
+    );
     ws.set_root(SNAPSHOTS, &big::Tree::default()).unwrap();
     assert_eq!(settled_objects(&db), 0);
 }
@@ -236,7 +263,8 @@ fn copies_of_a_shared_tree_made_and_dropped_on_many_threads_cost_one_reference()
     {
         let mut tx = ws.start_transaction(0).unwrap();
         for i in 0..5000 {
-            tx.upsert(format!("key{i:05}").as_bytes(), &[i as u8; 40]).unwrap();
+            tx.upsert(format!("key{i:05}").as_bytes(), &[i as u8; 40])
+                .unwrap();
         }
         tx.commit().unwrap();
     }
@@ -280,7 +308,11 @@ fn copies_of_a_shared_tree_made_and_dropped_on_many_threads_cost_one_reference()
     let copies: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
     assert!(copies > 0);
     // all thread copies are gone; the first handle still holds everything
-    assert_eq!(settled_objects(&db), with_tree, "one handle left: still all of it");
+    assert_eq!(
+        settled_objects(&db),
+        with_tree,
+        "one handle left: still all of it"
+    );
     assert_eq!(db.pending_releases().unwrap(), 0);
     drop(shared);
     assert_eq!(settled_objects(&db), 0, "the last copy gone: nothing left");

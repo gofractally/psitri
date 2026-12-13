@@ -75,23 +75,22 @@ pub mod mapping;
 pub mod numbers;
 pub mod pod;
 pub mod read_cache;
-pub mod release;
 pub mod recovery;
+pub mod release;
 mod segment_thread;
 pub mod shutdown_record;
 
 pub use alloc_header::{AllocHeader, HeaderType, PtrAddressSeq, SyncHeader};
 pub use allocator::{
     Allocator, DestroyContext, Object, ObjectTypeOps, OpenMode, ReadCacheSettings, Reader,
-    RecoveryContext,
-    RootObjectRecord, StorageUsage,
+    RecoveryContext, RootObjectRecord, StorageUsage,
 };
 pub use allocator_session::{AllocatorSession, RootWriter};
 #[doc(hidden)]
 pub use block_allocator::testing_refuse_address_space_above;
 pub use compactor::{
-    compact_threshold_bytes, qualifies, BackgroundThreads, CompactStats,
-    CompactThresholds, DEADEST_MIN_FREED_BYTES, WHOLLY_FREED_BYTES,
+    compact_threshold_bytes, qualifies, BackgroundThreads, CompactStats, CompactThresholds,
+    DEADEST_MIN_FREED_BYTES, WHOLLY_FREED_BYTES,
 };
 pub use config::{RuntimeConfig, SyncType};
 pub use config::{CACHELINE_SIZE, MAX_COMPACT_THRESHOLD_MB, SEGMENT_SIZE};
@@ -103,11 +102,11 @@ pub use health::{
 };
 pub use location::Location;
 pub use mapped_memory::cache_difficulty::CacheTotals;
-pub use read_cache::PromoteStats;
-pub use release::{OwnedRef, ReleaseStats, INLINE_DESTROY_BUDGET};
 pub use mapping::{store_lock_held, wait_store_unlocked};
 pub use numbers::{PtrAddress, NULL_PTR_ADDRESS};
+pub use read_cache::PromoteStats;
 pub use recovery::{RecoveryHooks, RecoveryStats};
+pub use release::{OwnedRef, ReleaseStats, INLINE_DESTROY_BUDGET};
 
 // The thread-safety the port claims, checked by the compiler: the allocator is
 // shared by the sessions of many threads; a session may move to another thread

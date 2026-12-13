@@ -862,7 +862,9 @@ impl<'a> AllocatorSession<'a> {
             }
             Ok(())
         })();
-        self.sega.release_state().note_destroyed(destroyed, background);
+        self.sega
+            .release_state()
+            .note_destroyed(destroyed, background);
         result
     }
     fn destroy_object(
@@ -1190,7 +1192,8 @@ impl<'a> AllocatorSession<'a> {
         }
         let page = os_page_size() as u64;
         debug_assert!(from as u64 % page == 0);
-        let len = ((from as u64 + len).next_multiple_of(page).min(SEGMENT_SIZE) - from as u64) as usize;
+        let len =
+            ((from as u64 + len).next_multiple_of(page).min(SEGMENT_SIZE) - from as u64) as usize;
         let offset = seg as usize * SEGMENT_SIZE as usize + from as usize;
         let segs = self.sega.segs_file();
         if protects {

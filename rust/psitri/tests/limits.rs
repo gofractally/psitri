@@ -69,8 +69,12 @@ struct Refusal {
 
 /// `fill_until_full` of the generator, through `psitri::big`.
 fn fill(dir: &Path, max_size: u64, min_free: u64, value_size: usize) -> Refusal {
-    let db = big::Database::open(&dir.join("db"), OpenMode::CreateOnly, &config(max_size, min_free))
-        .unwrap();
+    let db = big::Database::open(
+        &dir.join("db"),
+        OpenMode::CreateOnly,
+        &config(max_size, min_free),
+    )
+    .unwrap();
     let ws = db.start_write_session().unwrap();
     let mut written = 0u32;
     let mut refusal = None;
@@ -83,7 +87,10 @@ fn fill(dir: &Path, max_size: u64, min_free: u64, value_size: usize) -> Refusal 
                     assert!(is_storage_full(&e), "{e}");
                     // refused before anything changed: the transaction is whole
                     assert!(!tx.must_abort());
-                    let full = e.storage_full().expect("the fields of storage_full").clone();
+                    let full = e
+                        .storage_full()
+                        .expect("the fields of storage_full")
+                        .clone();
                     assert!(e.to_string().contains(&full.what));
                     refusal = Some(full);
                     break;
@@ -106,14 +113,31 @@ fn fill(dir: &Path, max_size: u64, min_free: u64, value_size: usize) -> Refusal 
 /// The fields of `usage()` that describe a store and its limits, and do not
 /// depend on who has it open: compared exactly between the two
 /// implementations, both reading `db` read-only.
-fn compare_read_only_usage(gen: &Path, db: &Path, log: &Path, max_size: u64, min_free: u64, what: &str) {
+fn compare_read_only_usage(
+    gen: &Path,
+    db: &Path,
+    log: &Path,
+    max_size: u64,
+    min_free: u64,
+    what: &str,
+) {
     let out = run_generator(
         gen,
-        &["--usage", db.to_str().unwrap(), "ro", &max_size.to_string(), &min_free.to_string()],
+        &[
+            "--usage",
+            db.to_str().unwrap(),
+            "ro",
+            &max_size.to_string(),
+            &min_free.to_string(),
+        ],
         log,
         what,
     );
-    let cpp = fields(out.lines().find(|l| l.starts_with("usage ")).expect("a usage line"));
+    let cpp = fields(
+        out.lines()
+            .find(|l| l.starts_with("usage "))
+            .expect("a usage line"),
+    );
     let rust = big::Database::open(db, OpenMode::ReadOnly, &config(max_size, min_free))
         .unwrap()
         .usage()
@@ -136,11 +160,23 @@ fn compare_read_only_usage(gen: &Path, db: &Path, log: &Path, max_size: u64, min
         ("segment_bytes", rust.segment_bytes),
     ];
     for (name, value) in exact {
-        assert_eq!(value, number(&cpp, name), "{what}: usage().{name} (Rust, C++)\n{rust:?}\n{out}");
+        assert_eq!(
+            value,
+            number(&cpp, name),
+            "{what}: usage().{name} (Rust, C++)\n{rust:?}\n{out}"
+        );
     }
-    assert_eq!(bound_name(rust.bound), cpp["bound"], "{what}: usage().bound");
+    assert_eq!(
+        bound_name(rust.bound),
+        cpp["bound"],
+        "{what}: usage().bound"
+    );
     // every file of the store by its length: the same files, the same lengths
-    assert_eq!(rust.store_bytes, number(&cpp, "store_bytes"), "{what}: usage().store_bytes");
+    assert_eq!(
+        rust.store_bytes,
+        number(&cpp, "store_bytes"),
+        "{what}: usage().store_bytes"
+    );
     close_to(rust.disk_free_bytes, number(&cpp, "disk_free_bytes"), what);
     eprintln!(
         "{what}: read-only usage() equal in 17 fields: size {} MiB, limit {} MiB ({}), growable {}, \
@@ -156,7 +192,10 @@ fn compare_read_only_usage(gen: &Path, db: &Path, log: &Path, max_size: u64, min
 /// Two readings of the filesystem's free space, a moment apart on a machine
 /// that other work is using.
 fn close_to(a: u64, b: u64, what: &str) {
-    assert!(a.abs_diff(b) <= 16 * 1024 * MIB, "{what}: disk_free_bytes {a} and {b}");
+    assert!(
+        a.abs_diff(b) <= 16 * 1024 * MIB,
+        "{what}: disk_free_bytes {a} and {b}"
+    );
 }
 
 #[test]
@@ -176,10 +215,19 @@ fn the_configured_size_refuses_with_the_cpp_fields() {
     assert!(rust.written > 0);
     let u = &rust.usage;
     assert_eq!(u.bound, StorageBound::ConfiguredSize);
-    assert_eq!((u.limit_bytes, u.max_database_size, u.min_free_disk_space), (max_size, max_size, 0));
+    assert_eq!(
+        (u.limit_bytes, u.max_database_size, u.min_free_disk_space),
+        (max_size, max_size, 0)
+    );
     assert_eq!((u.segment_bytes, u.reserve_segments), (SEGMENT, 4));
-    assert_eq!(u.growable_segments, (u.limit_bytes - u.size_bytes) / SEGMENT);
-    assert_eq!(u.ordinary_segments_left, 0, "a write was just refused: {u:?}");
+    assert_eq!(
+        u.growable_segments,
+        (u.limit_bytes - u.size_bytes) / SEGMENT
+    );
+    assert_eq!(
+        u.ordinary_segments_left, 0,
+        "a write was just refused: {u:?}"
+    );
     assert!(u.blocks_reserved && u.disk_free_known);
     assert!(u.store_bytes > u.size_bytes && u.store_disk_bytes > 0);
 
@@ -190,16 +238,33 @@ fn the_configured_size_refuses_with_the_cpp_fields() {
     let cpp_dir = temp.path().join("cpp");
     let out = run_generator(
         &gen,
-        &["--fill", cpp_dir.to_str().unwrap(), &max_size.to_string(), "0", &value_size.to_string()],
+        &[
+            "--fill",
+            cpp_dir.to_str().unwrap(),
+            &max_size.to_string(),
+            "0",
+            &value_size.to_string(),
+        ],
         &temp.path().join("log"),
         "fill",
     );
-    let cpp = fields(out.lines().find(|l| l.starts_with("full ")).expect("a refusal"));
+    let cpp = fields(
+        out.lines()
+            .find(|l| l.starts_with("full "))
+            .expect("a refusal"),
+    );
     assert_eq!(bound_name(rust.full.which), cpp["which"]);
     assert_eq!(rust.full.limit_bytes, number(&cpp, "limit_bytes"));
-    assert_eq!(rust.full.disk_margin_bytes, number(&cpp, "disk_margin_bytes"));
+    assert_eq!(
+        rust.full.disk_margin_bytes,
+        number(&cpp, "disk_margin_bytes")
+    );
     assert_eq!(rust.full.os_error as u64, number(&cpp, "os_error"));
-    close_to(rust.full.disk_free_bytes, number(&cpp, "disk_free_bytes"), "the refusal");
+    close_to(
+        rust.full.disk_free_bytes,
+        number(&cpp, "disk_free_bytes"),
+        "the refusal",
+    );
     // The file's size when the write was refused, and how many values went in
     // before. Both implementations refuse an ordinary write when fewer than
     // four segments (the reserve) would be left of what the limit allows, so
@@ -231,7 +296,10 @@ fn the_configured_size_refuses_with_the_cpp_fields() {
     // usage(): each store read by both, read-only, with these limits and
     // with others (a read-only open reports the limits it was given)
     let log = temp.path().join("log");
-    for (db, whose) in [(cpp_dir.join("db"), "the C++ store"), (rust_dir.join("db"), "the Rust store")] {
+    for (db, whose) in [
+        (cpp_dir.join("db"), "the C++ store"),
+        (rust_dir.join("db"), "the Rust store"),
+    ] {
         compare_read_only_usage(&gen, &db, &log, max_size, 0, whose);
         compare_read_only_usage(&gen, &db, &log, 512 * MIB, 12_345, whose);
         compare_read_only_usage(&gen, &db, &log, 64 * MIB, 0, whose);
@@ -248,7 +316,10 @@ fn the_disk_margin_refuses_with_the_cpp_fields() {
     let rust = fill(&rust_dir, max_size, margin, value_size);
     assert_eq!(rust.full.which, StorageBound::DiskSpace);
     assert_eq!(rust.full.disk_margin_bytes, margin);
-    assert_eq!(rust.full.limit_bytes, rust.full.size_bytes, "nothing can be added");
+    assert_eq!(
+        rust.full.limit_bytes, rust.full.size_bytes,
+        "nothing can be added"
+    );
     assert!(rust.full.disk_free_bytes > 0 && rust.full.disk_free_bytes < margin);
     assert_eq!(rust.written, 0);
     assert_eq!(rust.usage.bound, StorageBound::DiskSpace);
@@ -273,20 +344,34 @@ fn the_disk_margin_refuses_with_the_cpp_fields() {
         &temp.path().join("log"),
         "fill",
     );
-    let cpp = fields(out.lines().find(|l| l.starts_with("full ")).expect("a refusal"));
+    let cpp = fields(
+        out.lines()
+            .find(|l| l.starts_with("full "))
+            .expect("a refusal"),
+    );
     assert_eq!(bound_name(rust.full.which), cpp["which"]);
     assert_eq!(rust.full.limit_bytes, number(&cpp, "limit_bytes"));
     assert_eq!(rust.full.size_bytes, number(&cpp, "size_bytes"));
-    assert_eq!(rust.full.disk_margin_bytes, number(&cpp, "disk_margin_bytes"));
+    assert_eq!(
+        rust.full.disk_margin_bytes,
+        number(&cpp, "disk_margin_bytes")
+    );
     assert_eq!(rust.full.os_error as u64, number(&cpp, "os_error"));
     assert_eq!(rust.written as u64, number(&cpp, "written"));
-    close_to(rust.full.disk_free_bytes, number(&cpp, "disk_free_bytes"), "the refusal");
+    close_to(
+        rust.full.disk_free_bytes,
+        number(&cpp, "disk_free_bytes"),
+        "the refusal",
+    );
     eprintln!(
         "disk margin: refused at once by both, which {}, limit = size = {} bytes, margin {} bytes",
         cpp["which"], rust.full.limit_bytes, margin
     );
     let log = temp.path().join("log");
-    for (db, whose) in [(cpp_dir.join("db"), "the C++ store"), (rust_dir.join("db"), "the Rust store")] {
+    for (db, whose) in [
+        (cpp_dir.join("db"), "the C++ store"),
+        (rust_dir.join("db"), "the Rust store"),
+    ] {
         compare_read_only_usage(&gen, &db, &log, max_size, margin, whose);
     }
 }

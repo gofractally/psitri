@@ -23,7 +23,10 @@ fn key(i: u64) -> [u8; 8] {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let dir = std::path::PathBuf::from(args.get(1).map_or("/tmp/psitri-bench-readers", |s| s.as_str()));
+    let dir = std::path::PathBuf::from(
+        args.get(1)
+            .map_or("/tmp/psitri-bench-readers", |s| s.as_str()),
+    );
     let seconds: f64 = args.get(2).map_or(1.0, |s| s.parse().unwrap());
     const KEYS: u64 = 100_000;
     let _ = std::fs::remove_dir_all(&dir);

@@ -228,7 +228,6 @@ pub struct ReadCacheSettings {
     pub pinned_cache_mb: u64,
 }
 
-
 /// How a store is opened for writing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OpenMode {
@@ -376,7 +375,11 @@ pub struct Reader<'a> {
 }
 impl<'a> Reader<'a> {
     pub(crate) fn new(alloc: &'a Allocator, writing: PtrAddress) -> Self {
-        Reader { alloc, writing, cache: None }
+        Reader {
+            alloc,
+            writing,
+            cache: None,
+        }
     }
     pub(crate) fn sampling(mut self, cache: &'a crate::read_cache::SessionCache) -> Self {
         self.cache = Some(cache);
@@ -540,7 +543,10 @@ pub(crate) fn now_usec() -> u64 {
 /// `block_allocator::mlock_limit_bytes`: how much this process may lock into
 /// memory (`RLIMIT_MEMLOCK`); `u64::MAX` when it is not limited or not known.
 pub(crate) fn mlock_limit_bytes() -> u64 {
-    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
     // SAFETY: `limit` is a valid `rlimit` to write to.
     if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0
         || limit.rlim_cur == libc::RLIM_INFINITY
@@ -771,9 +777,12 @@ impl Allocator {
                 let segs = &this.rw().segs;
                 (segs.address_space_asked(), segs.address_space_granted())
             };
-            h.atomic_u64(state::OFFSET_COMPACTOR_BYTES_COPIED).store(0, Relaxed);
-            h.atomic_u64(state::OFFSET_ADDRESS_SPACE_ASKED).store(asked, Relaxed);
-            h.atomic_u64(state::OFFSET_ADDRESS_SPACE_GRANTED).store(granted, Relaxed);
+            h.atomic_u64(state::OFFSET_COMPACTOR_BYTES_COPIED)
+                .store(0, Relaxed);
+            h.atomic_u64(state::OFFSET_ADDRESS_SPACE_ASKED)
+                .store(asked, Relaxed);
+            h.atomic_u64(state::OFFSET_ADDRESS_SPACE_GRANTED)
+                .store(granted, Relaxed);
         }
         this.repair_provider_state();
         if let Files::ReadWrite(rw) = &this.files {
@@ -1052,7 +1061,9 @@ impl Allocator {
     }
     fn segment_ptr(&self, seg: u32) -> *mut libc::c_void {
         // (in bounds: `seg` is a segment of the file)
-        self.segs.ptr().wrapping_add(seg as usize * SEGMENT_SIZE as usize) as *mut libc::c_void
+        self.segs
+            .ptr()
+            .wrapping_add(seg as usize * SEGMENT_SIZE as usize) as *mut libc::c_void
     }
     /// `update_segment_pinned_state`: the one place a segment enters or leaves
     /// the pinned set. The header's map, the segment's flag and the working
@@ -1071,21 +1082,24 @@ impl Allocator {
         }
     }
     fn provider_counter(&self, index: usize) -> &AtomicU64 {
-        self.header.atomic_u64(state::provider::COUNTERS + index * 8)
+        self.header
+            .atomic_u64(state::provider::COUNTERS + index * 8)
     }
     /// `mlock` of a segment, counted (`successful_mlock_regions`,
     /// `failed_mlock_regions`). True when it is locked.
     fn lock_segment(&self, seg: u32) -> bool {
         // SAFETY: the range is one whole segment of the mapping.
         let ok = unsafe { libc::mlock(self.segment_ptr(seg), SEGMENT_SIZE as usize) } == 0;
-        self.provider_counter(if ok { 0 } else { 1 }).fetch_add(1, Relaxed);
+        self.provider_counter(if ok { 0 } else { 1 })
+            .fetch_add(1, Relaxed);
         ok
     }
     /// `munlock`, counted (`successful_munlock_regions`, `failed_munlock_regions`).
     fn unlock_segment(&self, seg: u32) {
         // SAFETY: as `lock_segment`.
         let ok = unsafe { libc::munlock(self.segment_ptr(seg), SEGMENT_SIZE as usize) } == 0;
-        self.provider_counter(if ok { 2 } else { 3 }).fetch_add(1, Relaxed);
+        self.provider_counter(if ok { 2 } else { 3 })
+            .fetch_add(1, Relaxed);
     }
     /// The pinning half of `provider_prepare_segment`: a segment about to be
     /// handed to a session is pinned while a pinned cache is configured (every
@@ -1134,7 +1148,13 @@ impl Allocator {
             self.set_pinned_locked(p, seg, false);
             // no longer kept together in memory: read node by node, not in runs
             // SAFETY: the range is one whole segment of the mapping.
-            unsafe { libc::madvise(self.segment_ptr(seg), SEGMENT_SIZE as usize, libc::MADV_RANDOM) };
+            unsafe {
+                libc::madvise(
+                    self.segment_ptr(seg),
+                    SEGMENT_SIZE as usize,
+                    libc::MADV_RANDOM,
+                )
+            };
         }
     }
     /// Whether pinned segments are locked into memory (`mlock`) as well as
@@ -1406,7 +1426,9 @@ impl Allocator {
     /// Bytes the compactor has copied since the store was opened (compaction
     /// and promotion to the read cache).
     pub fn compactor_bytes_copied(&self) -> u64 {
-        self.header.atomic_u64(state::OFFSET_COMPACTOR_BYTES_COPIED).load(Relaxed)
+        self.header
+            .atomic_u64(state::OFFSET_COMPACTOR_BYTES_COPIED)
+            .load(Relaxed)
     }
     /// One writer (the compactor): a load and a store, no locked add.
     pub(crate) fn add_compactor_bytes_copied(&self, bytes: u64) {
@@ -1415,7 +1437,10 @@ impl Allocator {
     }
     /// The counters of session `session` in `session_ops.bin`
     /// (`session_operation_stats::sessions[session].counts`).
-    pub(crate) fn session_op_row(&self, session: u32) -> &[AtomicU64; SESSION_OPERATION_COUNT as usize] {
+    pub(crate) fn session_op_row(
+        &self,
+        session: u32,
+    ) -> &[AtomicU64; SESSION_OPERATION_COUNT as usize] {
         use crate::health::session_ops as so;
         let r = self.rw()._session_ops.region();
         let at = so::ROWS + session as usize * so::ROW_BYTES;
@@ -1760,7 +1785,11 @@ impl Allocator {
         use crate::config::RuntimeConfig as C;
         let at = state::OFFSET_CONFIG;
         ReadCacheSettings {
-            enabled: self.header.atomic_u8(at + offset_of!(C, enable_read_cache)).load(Relaxed) != 0,
+            enabled: self
+                .header
+                .atomic_u8(at + offset_of!(C, enable_read_cache))
+                .load(Relaxed)
+                != 0,
             window_sec: self.read_cache_window_sec(),
             pinned_cache_mb: self
                 .header
@@ -1790,7 +1819,9 @@ impl Allocator {
             return Err(Error::InvalidArgument("the store is open read-only".into()));
         }
         if new.window_sec == 0 {
-            return Err(Error::InvalidArgument("the read cache's window is 0 seconds".into()));
+            return Err(Error::InvalidArgument(
+                "the read cache's window is 0 seconds".into(),
+            ));
         }
         // one change at a time (the provider's lock: the budget is its limit)
         let _one = self.provider();
@@ -1799,9 +1830,12 @@ impl Allocator {
         }
         let at = state::OFFSET_CONFIG;
         let h = &self.header;
-        h.atomic_u64(at + offset_of!(C, max_pinned_cache_size_mb)).store(new.pinned_cache_mb, Relaxed);
-        h.atomic_u64(at + offset_of!(C, read_cache_window_sec)).store(new.window_sec, Relaxed);
-        h.atomic_u8(at + offset_of!(C, enable_read_cache)).store(new.enabled as u8, Relaxed);
+        h.atomic_u64(at + offset_of!(C, max_pinned_cache_size_mb))
+            .store(new.pinned_cache_mb, Relaxed);
+        h.atomic_u64(at + offset_of!(C, read_cache_window_sec))
+            .store(new.window_sec, Relaxed);
+        h.atomic_u8(at + offset_of!(C, enable_read_cache))
+            .store(new.enabled as u8, Relaxed);
         self.cache_difficulty()
             .configure(new.pinned_cache_mb.wrapping_mul(MB), new.window_sec);
         self.rw().cache_restart.store(true, Relaxed);
@@ -1819,21 +1853,27 @@ impl Allocator {
             .atomic_u64(state::cache_difficulty::CACHE_DIFFICULTY)
             .load(Relaxed)
     }
-    pub(crate) fn cache_difficulty(&self) -> crate::mapped_memory::cache_difficulty::CacheDifficulty<'_> {
+    pub(crate) fn cache_difficulty(
+        &self,
+    ) -> crate::mapped_memory::cache_difficulty::CacheDifficulty<'_> {
         crate::mapped_memory::cache_difficulty::CacheDifficulty::new(
             &self.header,
             state::OFFSET_CACHE_DIFFICULTY,
         )
     }
-    pub(crate) fn rcache_queue(&self, session: u32) -> crate::mapped_memory::rcache_queue::RcacheQueue<'_> {
+    pub(crate) fn rcache_queue(
+        &self,
+        session: u32,
+    ) -> crate::mapped_memory::rcache_queue::RcacheQueue<'_> {
         crate::mapped_memory::rcache_queue::RcacheQueue::of_session(&self.header, session)
     }
     /// `read_cache_window_sec` as the mapped configuration has it.
     pub(crate) fn read_cache_window_sec(&self) -> u64 {
-        self.header.atomic_u64(
-            state::OFFSET_CONFIG + core::mem::offset_of!(RuntimeConfig, read_cache_window_sec),
-        )
-        .load(Relaxed)
+        self.header
+            .atomic_u64(
+                state::OFFSET_CONFIG + core::mem::offset_of!(RuntimeConfig, read_cache_window_sec),
+            )
+            .load(Relaxed)
     }
     /// `allocator::is_read_only(loc)`: the object lies below its segment's
     /// modify boundary, where no writer changes anything in place.
@@ -1847,7 +1887,11 @@ impl Allocator {
     /// A segment's virtual age (`segment_meta::vage`).
     pub(crate) fn segment_vage(&self, seg: u32) -> u64 {
         self.header
-            .atomic_u64(state::OFFSET_SEGMENT_DATA + seg as usize * state::segment_meta::SIZE + state::segment_meta::VAGE)
+            .atomic_u64(
+                state::OFFSET_SEGMENT_DATA
+                    + seg as usize * state::segment_meta::SIZE
+                    + state::segment_meta::VAGE,
+            )
             .load(Relaxed)
     }
     /// Sets the read cache's difficulty (tests, and a tool that wants every
@@ -1984,7 +2028,10 @@ impl Allocator {
     pub(crate) fn release_state(&self) -> &crate::release::ReleaseState {
         &self.health.release
     }
-    pub(crate) fn release_queue(&self, session: u32) -> crate::mapped_memory::release_queue::ReleaseQueue<'_> {
+    pub(crate) fn release_queue(
+        &self,
+        session: u32,
+    ) -> crate::mapped_memory::release_queue::ReleaseQueue<'_> {
         crate::mapped_memory::release_queue::ReleaseQueue::of_session(&self.header, session)
     }
     /// Entries in the 64 release queues now.

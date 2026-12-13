@@ -216,7 +216,11 @@ impl<'db> WriteSession<'db> {
             failed_inside: tx.failed_inside,
             done: false,
         };
-        let mut lent = Lent { home: tx, alloc, attached };
+        let mut lent = Lent {
+            home: tx,
+            alloc,
+            attached,
+        };
         f(&mut lent.attached)
     }
     /// C++ `commit()` of a root's transaction; returns the commit's number.
@@ -256,8 +260,14 @@ impl<'db> WriteSession<'db> {
     /// the tree as it is now, so that nothing written afterwards changes it
     /// (the next write copies what it changes), and remembers whether a write
     /// had already failed inside the transaction.
-    pub fn save_detached(&mut self, tx: &DetachedTransaction<'db>) -> Result<DetachedSavepoint<'db>> {
-        Ok(DetachedSavepoint { root: tx.root.retained(&self.ses)?, failed_inside: tx.failed_inside })
+    pub fn save_detached(
+        &mut self,
+        tx: &DetachedTransaction<'db>,
+    ) -> Result<DetachedSavepoint<'db>> {
+        Ok(DetachedSavepoint {
+            root: tx.root.retained(&self.ses)?,
+            failed_inside: tx.failed_inside,
+        })
     }
     /// C++ `tree_handle::restore(savepoint)` (a frame's `abort()`): the
     /// working tree is again the one the savepoint holds; what was written

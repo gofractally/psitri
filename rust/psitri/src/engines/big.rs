@@ -94,8 +94,8 @@ use super::owned_session::{OwnedSession, State};
 use crate::{EngineConfig, EngineTransaction, OpenMode, SyncMode};
 use adb::{
     AbortableTransaction, KvCursor, KvDatabase, KvEngine, KvReadSession, KvTransaction, KvTree,
-    KvWriteSession, KvWriter, MergeableCursor, MultiRootTransaction, OpenableDatabase,
-    PointReader, RangeCursor, RangeReader, RootHandle, READ_ALL,
+    KvWriteSession, KvWriter, MergeableCursor, MultiRootTransaction, OpenableDatabase, PointReader,
+    RangeCursor, RangeReader, RootHandle, READ_ALL,
 };
 use sal::SessionOperation as Op;
 use sal::{Error, PtrAddress, Reader, Result, RuntimeConfig, NULL_PTR_ADDRESS};
@@ -109,10 +109,10 @@ use std::time::Duration;
 
 /// What [`Tree::get_point_with`] and its like answer (C++ `adb::point_result`).
 pub use adb::PointRead;
-pub use sal::{CompactStats, StorageBound, StorageFull, StorageUsage};
 /// The health figures ([`Database::health`], [`Database::health_reader`]) and
 /// the kinds of operation they count.
 pub use sal::shutdown_record::PriorShutdown;
+pub use sal::{CompactStats, StorageBound, StorageFull, StorageUsage};
 pub use sal::{
     HealthLimitKind, HealthReader, SegmentHealth, SessionOperation, StoreHealth,
     SESSION_OPERATION_COUNT, SESSION_OPERATION_NAMES,
@@ -546,11 +546,17 @@ impl DbCore {
             let held = locked(list);
             for (root, since) in held.roots.iter().zip(&held.since) {
                 if !root.is_null() {
-                    all.push((root.0, now.saturating_duration_since(*since).as_millis() as u64));
+                    all.push((
+                        root.0,
+                        now.saturating_duration_since(*since).as_millis() as u64,
+                    ));
                 }
             }
         }
-        let mut out = HeldTrees { count: all.len() as u64, ..HeldTrees::default() };
+        let mut out = HeldTrees {
+            count: all.len() as u64,
+            ..HeldTrees::default()
+        };
         let mut ids: Vec<u32> = all.iter().map(|a| a.0).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -791,11 +797,7 @@ impl SessionCore {
     ///
     /// `ops` is counted in the row of the session the read goes through (see
     /// [`Ops`]); a database opened read-only has no session and counts nothing.
-    fn read<R>(
-        &self,
-        ops: &mut Ops,
-        f: impl for<'r> FnOnce(Reader<'r>) -> Result<R>,
-    ) -> Result<R> {
+    fn read<R>(&self, ops: &mut Ops, f: impl for<'r> FnOnce(Reader<'r>) -> Result<R>) -> Result<R> {
         if let Some(db) = &self.reader_of {
             *ops = Ops::default();
             if self.db.is_closed() {
@@ -892,10 +894,12 @@ impl SessionCore {
             locked(&self.orphans).push(slot);
             return;
         }
-        let _ = self.with(|state| match state.txs.get_mut(slot).and_then(Option::take) {
-            Some(tx) => state.ws.abort_detached(tx),
-            None => Ok(()),
-        });
+        let _ = self.with(
+            |state| match state.txs.get_mut(slot).and_then(Option::take) {
+                Some(tx) => state.ws.abort_detached(tx),
+                None => Ok(()),
+            },
+        );
     }
 }
 
@@ -974,7 +978,9 @@ impl Database {
                 sa: RwLock::new(Some(db)),
                 closed: AtomicBool::new(false),
                 sessions: Mutex::new(Vec::new()),
-                held: (0..HELD_LISTS).map(|_| Mutex::new(Held::default())).collect(),
+                held: (0..HELD_LISTS)
+                    .map(|_| Mutex::new(Held::default()))
+                    .collect(),
                 aux: Gate::new(aux),
                 deferred: Mutex::new(Vec::new()),
                 open_transactions: AtomicUsize::new(0),
@@ -1126,7 +1132,8 @@ impl Database {
     /// leaked goes by: the count after giving something up is the count
     /// before it was made.
     pub fn object_count(&self) -> Result<u64> {
-        self.core.with_sa(|db| Ok(db.allocator().control_blocks().total_allocations()))
+        self.core
+            .with_sa(|db| Ok(db.allocator().control_blocks().total_allocations()))
     }
     /// How many commits of this process flushed to the device since the store
     /// was opened (a commit synced `none` or `mprotect`/`msync_async`
@@ -1480,7 +1487,10 @@ pub enum AnyValue {
     /// A typed value (`docs/api/reference.md`, "Typed values in the Large
     /// Engine"). The token is returned as stored: this port has no retain or
     /// release hooks, so it must not be taken for a reference of its own.
-    Typed { typenum: u16, token: Vec<u8> },
+    Typed {
+        typenum: u16,
+        token: Vec<u8>,
+    },
     Subtree(Tree),
 }
 
@@ -1534,7 +1544,9 @@ fn read_point(
     key: &[u8],
     callback: impl FnOnce(&[u8]),
 ) -> Result<PointRead> {
-    session.read(&mut Ops::of(op), |reader| point_of(sa::Tree::at(reader, root), key, callback))
+    session.read(&mut Ops::of(op), |reader| {
+        point_of(sa::Tree::at(reader, root), key, callback)
+    })
 }
 fn read_any(
     session: &Arc<SessionCore>,
@@ -1559,9 +1571,7 @@ fn read_any(
     Ok(match found {
         None => None,
         Some(Found::Value(v)) => Some(v),
-        Some(Found::Subtree(sub)) => {
-            Some(AnyValue::Subtree(Tree::of(session, session.hold(sub)?)))
-        }
+        Some(Found::Subtree(sub)) => Some(AnyValue::Subtree(Tree::of(session, session.hold(sub)?))),
     })
 }
 
@@ -1997,7 +2007,13 @@ impl Cursor {
     /// the cursor's tree (see [`Tree::get_point_with`]). It does not move the
     /// cursor.
     pub fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead> {
-        read_point(&self.tree.session, Op::CursorGet, self.tree.address(), key, callback)
+        read_point(
+            &self.tree.session,
+            Op::CursorGet,
+            self.tree.address(),
+            key,
+            callback,
+        )
     }
     /// [`Self::get_point_with`] into the caller's buffer: on
     /// [`PointRead::Found`] `out` is cleared and holds the value (one copy,
@@ -2161,7 +2177,10 @@ impl WriteSession {
     /// as committed now, with its own writes over it, takes no writer (any
     /// number run at once, beside the root's own transaction), and is ended
     /// by dropping it. See [`crate::TransientTransaction`].
-    pub fn start_transient_transaction(&self, root: u32) -> Result<crate::TransientTransaction<Tree>> {
+    pub fn start_transient_transaction(
+        &self,
+        root: u32,
+    ) -> Result<crate::TransientTransaction<Tree>> {
         Ok(crate::TransientTransaction::new(self.get_root(root)?))
     }
     /// C++ `create_temporary_tree()`: an empty tree in no root.
@@ -2319,12 +2338,19 @@ fn edit<R>(
     session.with(|state| {
         let State { ws, txs, .. } = state;
         ws.count_operation(op, 1);
-        let tx = txs.get_mut(slot).and_then(Option::as_mut).ok_or_else(ended)?;
+        let tx = txs
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .ok_or_else(ended)?;
         ws.with_transaction(tx, f)
     })
 }
 fn edit_remove(session: &SessionCore, slot: usize, key: &[u8]) -> Result<i32> {
-    Ok(if edit(session, slot, Op::TxnRemove, |t| t.remove(key))? { 0 } else { -1 })
+    Ok(if edit(session, slot, Op::TxnRemove, |t| t.remove(key))? {
+        0
+    } else {
+        -1
+    })
 }
 /// The working root of the transaction in `slot`, read under the session.
 fn edit_read_point(
@@ -2407,7 +2433,10 @@ fn edit_subtree(session: &SessionCore, slot: usize, key: &[u8], tree: &Tree) -> 
     session.with(|state| {
         let State { ws, txs, .. } = state;
         ws.count_operation(Op::TxnUpsert, 1);
-        let tx = txs.get_mut(slot).and_then(Option::as_mut).ok_or_else(ended)?;
+        let tx = txs
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .ok_or_else(ended)?;
         ws.upsert_subtree(tx, key, sub)
     })
 }
@@ -2415,7 +2444,10 @@ fn edit_set_root(session: &Arc<SessionCore>, slot: usize, tree: Tree) -> Result<
     let new = tree.root_for(session)?;
     let displaced = session.with(|state| {
         let State { ws, txs, .. } = state;
-        let tx = txs.get_mut(slot).and_then(Option::as_mut).ok_or_else(ended)?;
+        let tx = txs
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .ok_or_else(ended)?;
         ws.retain_root(new)?; // the transaction's reference to its new tree
         match ws.exchange_root(tx, new) {
             Ok(old) => Ok(session.db.adopt(old)),
@@ -2548,10 +2580,18 @@ fn flush_children(session: &SessionCore, parent: usize, children: &mut Vec<Child
         let done = flush_children(session, child.slot, &mut child.children).and_then(|()| {
             session.with(|state| {
                 let State { ws, txs, .. } = state;
-                if txs.get(child.slot).and_then(Option::as_ref).ok_or_else(ended)?.must_abort() {
+                if txs
+                    .get(child.slot)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(ended)?
+                    .must_abort()
+                {
                     return Err(must_abort());
                 }
-                let editor = txs.get_mut(child.slot).and_then(Option::take).ok_or_else(ended)?;
+                let editor = txs
+                    .get_mut(child.slot)
+                    .and_then(Option::take)
+                    .ok_or_else(ended)?;
                 let root = ws.into_root(editor); // the editor's reference, now ours
                 let stored = match txs.get_mut(parent).and_then(Option::as_mut) {
                     // (the record takes a reference of its own)
@@ -2577,7 +2617,10 @@ fn save_handle(state: &mut State<'_>, slot: usize, children: &[Child]) -> Result
         let savepoint = ws.save_detached(tx)?;
         state.keep_saved(savepoint)
     };
-    let mut saved = SavedHandle { working, children: Vec::with_capacity(children.len()) };
+    let mut saved = SavedHandle {
+        working,
+        children: Vec::with_capacity(children.len()),
+    };
     for c in children {
         match save_handle(state, c.slot, &c.children) {
             Ok(s) => saved.children.push((c.key.clone(), s)),
@@ -2631,7 +2674,11 @@ fn restore_handle(
                 // closed since: an editor on nothing, which the restore below
                 // gives the tree the subtree had (and its own subtrees)
                 let editor = state.ws.edit_detached(NULL_PTR_ADDRESS);
-                Child { key, slot: state.keep(editor), children: Vec::new() }
+                Child {
+                    key,
+                    slot: state.keep(editor),
+                    children: Vec::new(),
+                }
             }
         };
         let done = restore_handle(state, child.slot, &mut child.children, saved_child);
@@ -2680,7 +2727,11 @@ impl Transaction {
         session.db.transaction_opened();
         Transaction {
             session: session.clone(),
-            roots: vec![HeldRoot { index, slot, children: Vec::new() }],
+            roots: vec![HeldRoot {
+                index,
+                slot,
+                children: Vec::new(),
+            }],
             _thread: PhantomData,
         }
     }
@@ -2714,7 +2765,9 @@ impl Transaction {
     /// C++ `upsert(key, value)`. Keys are at most 1,024 bytes; values below
     /// 4 GiB.
     pub fn upsert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        edit(&self.session, self.primary_slot()?, Op::TxnUpsert, |t| t.upsert(key, value))
+        edit(&self.session, self.primary_slot()?, Op::TxnUpsert, |t| {
+            t.upsert(key, value)
+        })
     }
     /// C++ `remove(key)`: 0 if the key was there, -1 if not (a key over 1,024
     /// bytes is never there).
@@ -2724,9 +2777,12 @@ impl Transaction {
     /// C++ `remove_range_counted(lower, upper)`: removes every key in
     /// `[lower, upper)` and returns how many.
     pub fn remove_range_counted(&mut self, lower: &[u8], upper: &[u8]) -> Result<u64> {
-        edit(&self.session, self.primary_slot()?, Op::TxnRemoveRangeCounted, |t| {
-            t.remove_range_counted(lower, upper)
-        })
+        edit(
+            &self.session,
+            self.primary_slot()?,
+            Op::TxnRemoveRangeCounted,
+            |t| t.remove_range_counted(lower, upper),
+        )
     }
     /// C++ `upsert_subtree(key, tree)`: stores a share of `tree` under `key`
     /// as a nested tree.
@@ -2750,7 +2806,14 @@ impl Transaction {
         offset: u64,
         length: u64,
     ) -> Result<bool> {
-        edit_read_range(&self.session, self.primary_slot()?, key, callback, offset, length)
+        edit_read_range(
+            &self.session,
+            self.primary_slot()?,
+            key,
+            callback,
+            offset,
+            length,
+        )
     }
     /// C++ `get(key, callback)`.
     pub fn get_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool> {
@@ -2824,7 +2887,11 @@ impl Transaction {
                         Ok(state.ws.try_begin_detached(index)?.map(|tx| state.keep(tx)))
                     })
                 })?;
-                self.roots.push(HeldRoot { index, slot, children: Vec::new() });
+                self.roots.push(HeldRoot {
+                    index,
+                    slot,
+                    children: Vec::new(),
+                });
                 self.roots.len() - 1
             }
         };
@@ -2968,8 +3035,13 @@ impl Transaction {
     /// covered, as in C++.
     pub fn sub_transaction(&mut self) -> Result<Frame<'_>> {
         let root = self.roots.first().ok_or_else(ended)?;
-        let saved = self.session.with(|state| save_handle(state, root.slot, &root.children))?;
-        Ok(Frame { tx: self, saved: Some(saved) })
+        let saved = self
+            .session
+            .with(|state| save_handle(state, root.slot, &root.children))?;
+        Ok(Frame {
+            tx: self,
+            saved: Some(saved),
+        })
     }
     fn end_frame(&mut self, saved: SavedHandle, keep: bool) -> Result<()> {
         let session = self.session.clone();
@@ -2996,13 +3068,21 @@ impl Transaction {
     /// it was opened; the subtree's own writes are read through its editor.
     pub fn open_subtree(&mut self, key: &[u8]) -> Result<SubtreeEditor<'_>> {
         let at = self.open_child(0, &[], key, false)?;
-        Ok(SubtreeEditor { tx: self, root: 0, path: vec![at] })
+        Ok(SubtreeEditor {
+            tx: self,
+            root: 0,
+            path: vec![at],
+        })
     }
     /// C++ `create_subtree(key)`: an editor of a new, empty tree to be stored
     /// under `key` (or the editor already open for that key).
     pub fn create_subtree(&mut self, key: &[u8]) -> Result<SubtreeEditor<'_>> {
         let at = self.open_child(0, &[], key, true)?;
-        Ok(SubtreeEditor { tx: self, root: 0, path: vec![at] })
+        Ok(SubtreeEditor {
+            tx: self,
+            root: 0,
+            path: vec![at],
+        })
     }
     /// The slot of the handle at `path` under root `root` (the root's own
     /// transaction for an empty path).
@@ -3019,7 +3099,13 @@ impl Transaction {
     }
     /// Opens (or finds) the subtree under `key` of the handle at `path`;
     /// returns its place among that handle's children.
-    fn open_child(&mut self, root: usize, path: &[usize], key: &[u8], create: bool) -> Result<usize> {
+    fn open_child(
+        &mut self,
+        root: usize,
+        path: &[usize],
+        key: &[u8],
+        create: bool,
+    ) -> Result<usize> {
         let parent = self.handle_slot(root, path)?;
         {
             let held = self.roots.get_mut(root).ok_or_else(ended)?;
@@ -3034,7 +3120,11 @@ impl Transaction {
             NULL_PTR_ADDRESS
         } else {
             let working = session.with(|state| {
-                let tx = state.txs.get(parent).and_then(Option::as_ref).ok_or_else(ended)?;
+                let tx = state
+                    .txs
+                    .get(parent)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(ended)?;
                 if tx.must_abort() {
                     return Err(must_abort());
                 }
@@ -3055,7 +3145,11 @@ impl Transaction {
         })?;
         let held = self.roots.get_mut(root).ok_or_else(ended)?;
         let children = children_at(&mut held.children, path)?;
-        children.push(Child { key: key.to_vec(), slot, children: Vec::new() });
+        children.push(Child {
+            key: key.to_vec(),
+            slot,
+            children: Vec::new(),
+        });
         Ok(children.len() - 1)
     }
     /// The subtrees open under the handle at `path` are closed and what was
@@ -3185,16 +3279,21 @@ impl RootEditor<'_> {
         self.tx.roots.get(self.at).map(|r| r.slot).ok_or_else(ended)
     }
     pub fn upsert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        edit(&self.tx.session, self.slot()?, Op::TxnUpsert, |t| t.upsert(key, value))
+        edit(&self.tx.session, self.slot()?, Op::TxnUpsert, |t| {
+            t.upsert(key, value)
+        })
     }
     /// 0 if the key was there, -1 if not.
     pub fn remove(&mut self, key: &[u8]) -> Result<i32> {
         edit_remove(&self.tx.session, self.slot()?, key)
     }
     pub fn remove_range_counted(&mut self, lower: &[u8], upper: &[u8]) -> Result<u64> {
-        edit(&self.tx.session, self.slot()?, Op::TxnRemoveRangeCounted, |t| {
-            t.remove_range_counted(lower, upper)
-        })
+        edit(
+            &self.tx.session,
+            self.slot()?,
+            Op::TxnRemoveRangeCounted,
+            |t| t.remove_range_counted(lower, upper),
+        )
     }
     pub fn upsert_subtree(&mut self, key: &[u8], tree: &Tree) -> Result<()> {
         edit_subtree(&self.tx.session, self.slot()?, key, tree)
@@ -3212,12 +3311,20 @@ impl RootEditor<'_> {
     /// [`Transaction::open_subtree`] for this root.
     pub fn open_subtree(&mut self, key: &[u8]) -> Result<SubtreeEditor<'_>> {
         let at = self.tx.open_child(self.at, &[], key, false)?;
-        Ok(SubtreeEditor { tx: self.tx, root: self.at, path: vec![at] })
+        Ok(SubtreeEditor {
+            tx: self.tx,
+            root: self.at,
+            path: vec![at],
+        })
     }
     /// [`Transaction::create_subtree`] for this root.
     pub fn create_subtree(&mut self, key: &[u8]) -> Result<SubtreeEditor<'_>> {
         let at = self.tx.open_child(self.at, &[], key, true)?;
-        Ok(SubtreeEditor { tx: self.tx, root: self.at, path: vec![at] })
+        Ok(SubtreeEditor {
+            tx: self.tx,
+            root: self.at,
+            path: vec![at],
+        })
     }
     pub fn get_range_with(
         &self,
@@ -3226,7 +3333,14 @@ impl RootEditor<'_> {
         offset: u64,
         length: u64,
     ) -> Result<bool> {
-        edit_read_range(&self.tx.session, self.slot()?, key, callback, offset, length)
+        edit_read_range(
+            &self.tx.session,
+            self.slot()?,
+            key,
+            callback,
+            offset,
+            length,
+        )
     }
     pub fn get_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool> {
         self.get_range_with(key, callback, 0, READ_ALL)
@@ -3275,16 +3389,21 @@ impl SubtreeEditor<'_> {
         self.tx.handle_slot(self.root, &self.path)
     }
     pub fn upsert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        edit(&self.tx.session, self.slot()?, Op::TxnUpsert, |t| t.upsert(key, value))
+        edit(&self.tx.session, self.slot()?, Op::TxnUpsert, |t| {
+            t.upsert(key, value)
+        })
     }
     /// 0 if the key was there, -1 if not.
     pub fn remove(&mut self, key: &[u8]) -> Result<i32> {
         edit_remove(&self.tx.session, self.slot()?, key)
     }
     pub fn remove_range_counted(&mut self, lower: &[u8], upper: &[u8]) -> Result<u64> {
-        edit(&self.tx.session, self.slot()?, Op::TxnRemoveRangeCounted, |t| {
-            t.remove_range_counted(lower, upper)
-        })
+        edit(
+            &self.tx.session,
+            self.slot()?,
+            Op::TxnRemoveRangeCounted,
+            |t| t.remove_range_counted(lower, upper),
+        )
     }
     pub fn upsert_subtree(&mut self, key: &[u8], tree: &Tree) -> Result<()> {
         edit_subtree(&self.tx.session, self.slot()?, key, tree)
@@ -3303,14 +3422,22 @@ impl SubtreeEditor<'_> {
         let at = self.tx.open_child(self.root, &self.path, key, false)?;
         let mut path = self.path.clone();
         path.push(at);
-        Ok(SubtreeEditor { tx: self.tx, root: self.root, path })
+        Ok(SubtreeEditor {
+            tx: self.tx,
+            root: self.root,
+            path,
+        })
     }
     /// [`Transaction::create_subtree`], one level down.
     pub fn create_subtree(&mut self, key: &[u8]) -> Result<SubtreeEditor<'_>> {
         let at = self.tx.open_child(self.root, &self.path, key, true)?;
         let mut path = self.path.clone();
         path.push(at);
-        Ok(SubtreeEditor { tx: self.tx, root: self.root, path })
+        Ok(SubtreeEditor {
+            tx: self.tx,
+            root: self.root,
+            path,
+        })
     }
     pub fn get_range_with(
         &self,
@@ -3319,7 +3446,14 @@ impl SubtreeEditor<'_> {
         offset: u64,
         length: u64,
     ) -> Result<bool> {
-        edit_read_range(&self.tx.session, self.slot()?, key, callback, offset, length)
+        edit_read_range(
+            &self.tx.session,
+            self.slot()?,
+            key,
+            callback,
+            offset,
+            length,
+        )
     }
     pub fn get_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool> {
         self.get_range_with(key, callback, 0, READ_ALL)
@@ -3445,16 +3579,21 @@ impl WriteTransaction {
         self.slot.ok_or_else(ended)
     }
     pub fn upsert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        edit(&self.session, self.slot()?, Op::TxnUpsert, |t| t.upsert(key, value))
+        edit(&self.session, self.slot()?, Op::TxnUpsert, |t| {
+            t.upsert(key, value)
+        })
     }
     /// 0 if the key was there, -1 if not.
     pub fn remove(&mut self, key: &[u8]) -> Result<i32> {
         edit_remove(&self.session, self.slot()?, key)
     }
     pub fn remove_range_counted(&mut self, lower: &[u8], upper: &[u8]) -> Result<u64> {
-        edit(&self.session, self.slot()?, Op::TxnRemoveRangeCounted, |t| {
-            t.remove_range_counted(lower, upper)
-        })
+        edit(
+            &self.session,
+            self.slot()?,
+            Op::TxnRemoveRangeCounted,
+            |t| t.remove_range_counted(lower, upper),
+        )
     }
     /// C++ `upsert_subtree(key, tree)`.
     pub fn upsert_subtree(&mut self, key: &[u8], tree: &Tree) -> Result<()> {
@@ -3513,7 +3652,10 @@ impl WriteTransaction {
             let savepoint = ws.save_detached(tx)?;
             Ok(state.keep_saved(savepoint))
         })?;
-        Ok(EditorFrame { editor: self, saved: Some(saved) })
+        Ok(EditorFrame {
+            editor: self,
+            saved: Some(saved),
+        })
     }
     fn end_frame(&mut self, saved: usize, keep: bool) -> Result<()> {
         let slot = self.slot;
@@ -3522,7 +3664,10 @@ impl WriteTransaction {
                 return Ok(()); // (the session ended: it gave every savepoint up)
             };
             let State { ws, txs, .. } = state;
-            match slot.and_then(|slot| txs.get_mut(slot)).and_then(Option::as_mut) {
+            match slot
+                .and_then(|slot| txs.get_mut(slot))
+                .and_then(Option::as_mut)
+            {
                 Some(tx) if !keep => ws.rollback_detached(tx, savepoint),
                 _ => ws.release_savepoint(savepoint),
             }

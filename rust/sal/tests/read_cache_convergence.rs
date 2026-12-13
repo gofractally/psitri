@@ -84,7 +84,8 @@ struct Store {
 }
 impl Store {
     fn new(name: &str) -> Store {
-        let dir = std::env::temp_dir().join(format!("sal-rc-converge-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("sal-rc-converge-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = RuntimeConfig {
             enable_read_cache: 1,
@@ -92,7 +93,8 @@ impl Store {
             max_pinned_cache_size_mb: BUDGET_MB,
             ..RuntimeConfig::default()
         };
-        let alloc = Allocator::open_read_write(&dir, cfg, OpenMode::CreateNew, Box::new(Plain)).unwrap();
+        let alloc =
+            Allocator::open_read_write(&dir, cfg, OpenMode::CreateNew, Box::new(Plain)).unwrap();
         Store {
             dir,
             alloc: Some(Arc::new(alloc)),
@@ -196,8 +198,12 @@ fn run(name: &str, start_difficulty: u64) -> Outcome {
 
     let reads = Arc::new(AtomicU64::new(0));
     for n in 0..READERS {
-        let (alloc, stop, reads, addresses) =
-            (store.alloc().clone(), store.stop.clone(), reads.clone(), addresses.clone());
+        let (alloc, stop, reads, addresses) = (
+            store.alloc().clone(),
+            store.stop.clone(),
+            reads.clone(),
+            addresses.clone(),
+        );
         store.readers.push(std::thread::spawn(move || {
             let mut ses = AllocatorSession::new(&alloc).unwrap();
             let mut s = 0x5EED_0000 + n;
@@ -233,15 +239,27 @@ fn run(name: &str, start_difficulty: u64) -> Outcome {
     let alloc = store.alloc().clone();
     let mut seconds: Vec<Second> = Vec::new();
     let mut settled_at = None;
-    let (mut last_time, mut last_totals, mut last_reads) =
-        (Instant::now(), alloc.read_cache_totals(), reads.load(Relaxed));
-    println!("{name}: target {:.3} MiB/s; sec  satisfied MiB/s  moved MiB/s  reads/s  P(win)  backlog", TARGET_BPS / MIB as f64);
+    let (mut last_time, mut last_totals, mut last_reads) = (
+        Instant::now(),
+        alloc.read_cache_totals(),
+        reads.load(Relaxed),
+    );
+    println!(
+        "{name}: target {:.3} MiB/s; sec  satisfied MiB/s  moved MiB/s  reads/s  P(win)  backlog",
+        TARGET_BPS / MIB as f64
+    );
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let (now, totals, read) = (Instant::now(), alloc.read_cache_totals(), reads.load(Relaxed));
+        let (now, totals, read) = (
+            Instant::now(),
+            alloc.read_cache_totals(),
+            reads.load(Relaxed),
+        );
         let dt = (now - last_time).as_secs_f64();
         let second = Second {
-            satisfied_bps: (totals.policy_satisfied_bytes - last_totals.policy_satisfied_bytes) as f64 / dt,
+            satisfied_bps: (totals.policy_satisfied_bytes - last_totals.policy_satisfied_bytes)
+                as f64
+                / dt,
             moved_bps: (totals.promoted_bytes - last_totals.promoted_bytes) as f64 / dt,
             reads_per_sec: (read - last_reads) as f64 / dt,
             win_probability: (u64::MAX - alloc.read_cache_difficulty()) as f64 / u64::MAX as f64,
@@ -259,7 +277,10 @@ fn run(name: &str, start_difficulty: u64) -> Outcome {
         );
         seconds.push(second);
         let n = seconds.len();
-        if settled_at.is_none() && n >= 3 && seconds[n - 3..].iter().all(|s| in_band(s.satisfied_bps)) {
+        if settled_at.is_none()
+            && n >= 3
+            && seconds[n - 3..].iter().all(|s| in_band(s.satisfied_bps))
+        {
             settled_at = Some(n - 3);
         }
         match settled_at {
@@ -270,7 +291,11 @@ fn run(name: &str, start_difficulty: u64) -> Outcome {
     }
     drop(alloc);
     let threads_ok = store.stop();
-    let outcome = Outcome { seconds, settled_at, threads_ok };
+    let outcome = Outcome {
+        seconds,
+        settled_at,
+        threads_ok,
+    };
     match outcome.settled_at {
         Some(at) => println!(
             "{name}: settled at second {at}; over the next {} s: mean {:.3} MiB/s ({:+.1} % of the target), least {:.3}, most {:.3}",
@@ -290,7 +315,10 @@ fn assert_converged(name: &str, outcome: &Outcome) {
     let Some(at) = outcome.settled_at else {
         panic!("{name}: the rate did not settle within {SETTLE_LIMIT_SEC} s of the target");
     };
-    assert!(at <= SETTLE_LIMIT_SEC, "{name}: settled only at second {at}");
+    assert!(
+        at <= SETTLE_LIMIT_SEC,
+        "{name}: settled only at second {at}"
+    );
     let mean = outcome.mean_bps();
     assert!(
         (mean / TARGET_BPS - 1.0).abs() <= 0.20,

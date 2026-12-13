@@ -345,9 +345,7 @@ pub trait KvEngine {
 pub trait OpenableEngine<Mode>:
     KvEngine<
     Database: OpenableDatabase<Mode>,
-    WriteSession: KvWriteSession<
-        Tree: SharedSnapshot<Cursor = <Self as KvEngine>::Cursor>,
-    >,
+    WriteSession: KvWriteSession<Tree: SharedSnapshot<Cursor = <Self as KvEngine>::Cursor>>,
     Transaction: AbortableTransaction,
 >
 {
@@ -390,7 +388,12 @@ pub trait RangeReader {
         length: u64,
     ) -> Result<bool, Self::Error>;
     /// C++ `get<std::string>(key, offset, length)`.
-    fn get_range(&self, key: &[u8], offset: u64, length: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+    fn get_range(
+        &self,
+        key: &[u8],
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, Self::Error> {
         let mut result = None;
         self.get_range_with(key, |v| result = Some(v.to_vec()), offset, length)?;
         Ok(result)
@@ -419,7 +422,11 @@ pub trait PointReader {
     /// C++ `get_point(key, callback)`. The callback is called once with the
     /// whole value, for [`PointRead::Found`] only; the bytes are lent for the
     /// length of the call.
-    fn get_point_with(&self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<PointRead, Self::Error>;
+    fn get_point_with(
+        &self,
+        key: &[u8],
+        callback: impl FnOnce(&[u8]),
+    ) -> Result<PointRead, Self::Error>;
     /// The same into the caller's buffer: on [`PointRead::Found`] `out` is
     /// cleared and holds the value (its capacity is kept: no allocation when
     /// it is large enough); otherwise `out` is left as it was.
@@ -446,7 +453,12 @@ pub trait RangeCursor: MergeableCursor {
         length: u64,
     ) -> Result<bool, Self::Error>;
     /// C++ `get<std::string>(key, offset, length)` on the cursor's snapshot.
-    fn get_range(&mut self, key: &[u8], offset: u64, length: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+    fn get_range(
+        &mut self,
+        key: &[u8],
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, Self::Error> {
         let mut result = None;
         self.get_range_with(key, |v| result = Some(v.to_vec()), offset, length)?;
         Ok(result)

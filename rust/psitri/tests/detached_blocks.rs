@@ -30,7 +30,12 @@ const HEAD_CACHE: u32 = 1; // the head's objective state, for readers
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn open(temp: &Scratch, mode: OpenMode) -> big::Database {
-    big::Database::open(temp.path(), mode, &<BigEngine as TestEngine>::config(SyncMode::None)).unwrap()
+    big::Database::open(
+        temp.path(),
+        mode,
+        &<BigEngine as TestEngine>::config(SyncMode::None),
+    )
+    .unwrap()
 }
 fn block_key(height: u32, fork: u8, what: &str) -> Vec<u8> {
     format!("{height:08}/{}/{what}", fork as char).into_bytes()
@@ -72,7 +77,11 @@ fn build_block(
                 let was = models.0.remove(&k).is_some();
                 assert_eq!(frame.remove(&k).unwrap(), if was { 0 } else { -1 });
             } else {
-                let len = if rng.below(12) == 0 { 2600 } else { 8 + rng.below(40) };
+                let len = if rng.below(12) == 0 {
+                    2600
+                } else {
+                    8 + rng.below(40)
+                };
                 let v = vec![(height as u8) ^ fork ^ (t as u8); len as usize];
                 frame.upsert(&k, &v).unwrap();
                 models.0.insert(k, v);
@@ -102,7 +111,10 @@ fn build_block(
 
 #[test]
 fn two_forks_are_built_at_once_and_appended_in_one_short_transaction() {
-    let heights: u32 = std::env::var("FORK_HEIGHTS").ok().and_then(|s| s.parse().ok()).unwrap_or(25);
+    let heights: u32 = std::env::var("FORK_HEIGHTS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(25);
     let temp = Scratch::new("detached-forks");
     let db = open(&temp, OpenMode::CreateOnly);
     let mut models: BTreeMap<(u32, u8), (Model, Model)> = BTreeMap::new();
@@ -111,8 +123,16 @@ fn two_forks_are_built_at_once_and_appended_in_one_short_transaction() {
         let ws = db.start_write_session().unwrap();
         let mut tx = ws.start_transaction(FORKS).unwrap();
         for fork in [b'a', b'b'] {
-            tx.upsert_subtree(&block_key(0, fork, "objective"), &ws.create_temporary_tree().unwrap()).unwrap();
-            tx.upsert_subtree(&block_key(0, fork, "history"), &ws.create_temporary_tree().unwrap()).unwrap();
+            tx.upsert_subtree(
+                &block_key(0, fork, "objective"),
+                &ws.create_temporary_tree().unwrap(),
+            )
+            .unwrap();
+            tx.upsert_subtree(
+                &block_key(0, fork, "history"),
+                &ws.create_temporary_tree().unwrap(),
+            )
+            .unwrap();
             models.insert((0, fork), Default::default());
         }
         tx.upsert(b"head", &block_key(0, b'a', "")).unwrap();
@@ -120,7 +140,8 @@ fn two_forks_are_built_at_once_and_appended_in_one_short_transaction() {
     }
     // readers of the head cache and of saved blocks, throughout
     let stop = Arc::new(AtomicBool::new(false));
-    let published: Arc<Mutex<BTreeMap<(u32, u8), (Model, Model)>>> = Arc::new(Mutex::new(models.clone()));
+    let published: Arc<Mutex<BTreeMap<(u32, u8), (Model, Model)>>> =
+        Arc::new(Mutex::new(models.clone()));
     let readers: Vec<_> = (0..2u64)
         .map(|n| {
             let (db, stop, published) = (db.clone(), stop.clone(), published.clone());
@@ -139,10 +160,15 @@ fn two_forks_are_built_at_once_and_appended_in_one_short_transaction() {
                         (*k, v.clone())
                     };
                     let forks = rs.get_root(FORKS).unwrap();
-                    let Some(AnyValue::Subtree(state)) = forks.get_any(&block_key(height, fork, "objective")).unwrap() else {
+                    let Some(AnyValue::Subtree(state)) = forks
+                        .get_any(&block_key(height, fork, "objective"))
+                        .unwrap()
+                    else {
                         continue; // pruned between the two reads
                     };
-                    let Some(AnyValue::Subtree(history)) = forks.get_any(&block_key(height, fork, "history")).unwrap() else {
+                    let Some(AnyValue::Subtree(history)) =
+                        forks.get_any(&block_key(height, fork, "history")).unwrap()
+                    else {
                         continue;
                     };
                     assert_eq!(contents(state.snapshot_cursor().unwrap()), expect.0);
@@ -174,21 +200,33 @@ fn two_forks_are_built_at_once_and_appended_in_one_short_transaction() {
                     );
                     drop(forks);
                     go.wait();
-                    let (state, history) =
-                        build_block(&ws, parent, &mut m, height, fork, (height as u64) << 8 | fork as u64);
+                    let (state, history) = build_block(
+                        &ws,
+                        parent,
+                        &mut m,
+                        height,
+                        fork,
+                        (height as u64) << 8 | fork as u64,
+                    );
                     // the append: the only time a root's writer is held
                     {
                         let mut tx = ws.start_transaction(FORKS).unwrap();
-                        tx.upsert_subtree(&block_key(height, fork, "objective"), &state).unwrap();
-                        tx.upsert_subtree(&block_key(height, fork, "history"), &history).unwrap();
+                        tx.upsert_subtree(&block_key(height, fork, "objective"), &state)
+                            .unwrap();
+                        tx.upsert_subtree(&block_key(height, fork, "history"), &history)
+                            .unwrap();
                         // (the model first: a reader that sees the commit finds its model)
                         published.lock().unwrap().insert((height, fork), m.clone());
                         tx.commit().unwrap();
                     }
                     // the builder goes on writing in the same session afterwards
-                    let mut scratch = ws.start_write_transaction(ws.adopt(&state.clone().share())).unwrap();
+                    let mut scratch = ws
+                        .start_write_transaction(ws.adopt(&state.clone().share()))
+                        .unwrap();
                     for i in 0..200u32 {
-                        scratch.upsert(format!("acct{i:04}").as_bytes(), b"scribbled over").unwrap();
+                        scratch
+                            .upsert(format!("acct{i:04}").as_bytes(), b"scribbled over")
+                            .unwrap();
                     }
                     drop(scratch);
                     (fork, state.share(), m)
@@ -200,7 +238,8 @@ fn two_forks_are_built_at_once_and_appended_in_one_short_transaction() {
         let head_fork = if height % 2 == 0 { b'a' } else { b'b' };
         {
             let mut tx = collector.start_transaction(FORKS).unwrap();
-            tx.upsert(b"head", &block_key(height, head_fork, "")).unwrap();
+            tx.upsert(b"head", &block_key(height, head_fork, ""))
+                .unwrap();
             if height > 4 {
                 for fork in [b'a', b'b'] {
                     for what in ["objective", "history"] {
@@ -215,12 +254,20 @@ fn two_forks_are_built_at_once_and_appended_in_one_short_transaction() {
         }
         // the head cache: the head's objective tree, as a top root of its own
         let head_state = built.iter().find(|b| b.0 == head_fork).unwrap().1.clone();
-        collector.set_root(HEAD_CACHE, &collector.adopt(&head_state)).unwrap();
+        collector
+            .set_root(HEAD_CACHE, &collector.adopt(&head_state))
+            .unwrap();
         for (fork, _, m) in built {
             models.insert((height, fork), m);
         }
         assert_eq!(
-            contents(collector.get_root(HEAD_CACHE).unwrap().snapshot_cursor().unwrap()),
+            contents(
+                collector
+                    .get_root(HEAD_CACHE)
+                    .unwrap()
+                    .snapshot_cursor()
+                    .unwrap()
+            ),
             models[&(height, head_fork)].0,
             "height {height}: the head cache is the head's state"
         );
@@ -234,16 +281,40 @@ fn two_forks_are_built_at_once_and_appended_in_one_short_transaction() {
     for height in heights.saturating_sub(4)..=heights {
         for fork in [b'a', b'b'] {
             let m = &models[&(height, fork)];
-            assert_eq!(&contents(subtree_of(&forks, &block_key(height, fork, "objective")).snapshot_cursor().unwrap()), &m.0);
-            assert_eq!(&contents(subtree_of(&forks, &block_key(height, fork, "history")).snapshot_cursor().unwrap()), &m.1);
+            assert_eq!(
+                &contents(
+                    subtree_of(&forks, &block_key(height, fork, "objective"))
+                        .snapshot_cursor()
+                        .unwrap()
+                ),
+                &m.0
+            );
+            assert_eq!(
+                &contents(
+                    subtree_of(&forks, &block_key(height, fork, "history"))
+                        .snapshot_cursor()
+                        .unwrap()
+                ),
+                &m.1
+            );
             assert!(!m.0.contains_key(b"never".as_slice()));
         }
     }
-    assert!(forks.get(&block_key(1, b'a', "objective")).unwrap().is_none() || heights <= 5);
+    assert!(
+        forks
+            .get(&block_key(1, b'a', "objective"))
+            .unwrap()
+            .is_none()
+            || heights <= 5
+    );
     drop(forks);
-    println!("{heights} heights x 2 forks built side by side; readers checked {checked} saved blocks");
+    println!(
+        "{heights} heights x 2 forks built side by side; readers checked {checked} saved blocks"
+    );
     // everything given up: nothing left, no release went wrong
-    collector.set_root(HEAD_CACHE, &big::Tree::default()).unwrap();
+    collector
+        .set_root(HEAD_CACHE, &big::Tree::default())
+        .unwrap();
     assert!(settled_objects(&db) > 0);
     collector.set_root(FORKS, &big::Tree::default()).unwrap();
     assert_eq!(settled_objects(&db), 0);
@@ -256,12 +327,18 @@ fn a_fork_database_built_this_way_reopens_as_it_was() {
     {
         let db = open(&temp, OpenMode::CreateOnly);
         let ws = db.start_write_session().unwrap();
-        let mut parent = (ws.create_temporary_tree().unwrap(), ws.create_temporary_tree().unwrap());
+        let mut parent = (
+            ws.create_temporary_tree().unwrap(),
+            ws.create_temporary_tree().unwrap(),
+        );
         for height in 1..=10u32 {
-            let (state, history) = build_block(&ws, parent, &mut models, height, b'a', height as u64);
+            let (state, history) =
+                build_block(&ws, parent, &mut models, height, b'a', height as u64);
             let mut tx = ws.start_transaction(FORKS).unwrap();
-            tx.upsert_subtree(&block_key(height, b'a', "objective"), &state).unwrap();
-            tx.upsert_subtree(&block_key(height, b'a', "history"), &history).unwrap();
+            tx.upsert_subtree(&block_key(height, b'a', "objective"), &state)
+                .unwrap();
+            tx.upsert_subtree(&block_key(height, b'a', "history"), &history)
+                .unwrap();
             tx.upsert(b"head", &block_key(height, b'a', "")).unwrap();
             tx.commit().unwrap();
             parent = (state, history);
@@ -277,10 +354,16 @@ fn a_fork_database_built_this_way_reopens_as_it_was() {
     assert_eq!(head, block_key(10, b'a', ""));
     let mut key = head.clone();
     key.extend_from_slice(b"objective");
-    assert_eq!(contents(subtree_of(&forks, &key).snapshot_cursor().unwrap()), models.0);
+    assert_eq!(
+        contents(subtree_of(&forks, &key).snapshot_cursor().unwrap()),
+        models.0
+    );
     let mut key = head;
     key.extend_from_slice(b"history");
-    assert_eq!(contents(subtree_of(&forks, &key).snapshot_cursor().unwrap()), models.1);
+    assert_eq!(
+        contents(subtree_of(&forks, &key).snapshot_cursor().unwrap()),
+        models.1
+    );
 }
 
 #[test]
@@ -294,7 +377,10 @@ fn a_speculative_block_is_the_same_path_abandoned() {
     let mut models = (Model::new(), Model::new());
     let parent = build_block(
         &ws,
-        (ws.create_temporary_tree().unwrap(), ws.create_temporary_tree().unwrap()),
+        (
+            ws.create_temporary_tree().unwrap(),
+            ws.create_temporary_tree().unwrap(),
+        ),
         &mut models,
         1,
         b'a',
@@ -302,8 +388,10 @@ fn a_speculative_block_is_the_same_path_abandoned() {
     );
     {
         let mut tx = ws.start_transaction(FORKS).unwrap();
-        tx.upsert_subtree(&block_key(1, b'a', "objective"), &parent.0).unwrap();
-        tx.upsert_subtree(&block_key(1, b'a', "history"), &parent.1).unwrap();
+        tx.upsert_subtree(&block_key(1, b'a', "objective"), &parent.0)
+            .unwrap();
+        tx.upsert_subtree(&block_key(1, b'a', "history"), &parent.1)
+            .unwrap();
         tx.commit().unwrap();
     }
     drop(parent);
@@ -323,7 +411,10 @@ fn a_speculative_block_is_the_same_path_abandoned() {
                 drop(forks);
                 let built = build_block(&ws, parent, &mut scratch_models, 2, b'a', 100 + n);
                 // read back as built, then abandoned
-                assert_eq!(contents(built.0.snapshot_cursor().unwrap()), scratch_models.0);
+                assert_eq!(
+                    contents(built.0.snapshot_cursor().unwrap()),
+                    scratch_models.0
+                );
                 drop(built);
             })
         })
@@ -331,8 +422,26 @@ fn a_speculative_block_is_the_same_path_abandoned() {
     for r in runs {
         r.join().unwrap();
     }
-    assert_eq!(settled_objects(&db), baseline, "nothing of an abandoned block is left");
+    assert_eq!(
+        settled_objects(&db),
+        baseline,
+        "nothing of an abandoned block is left"
+    );
     let forks = ws.get_root(FORKS).unwrap();
-    assert_eq!(contents(subtree_of(&forks, &block_key(1, b'a', "objective")).snapshot_cursor().unwrap()), models.0);
-    assert_eq!(contents(subtree_of(&forks, &block_key(1, b'a', "history")).snapshot_cursor().unwrap()), models.1);
+    assert_eq!(
+        contents(
+            subtree_of(&forks, &block_key(1, b'a', "objective"))
+                .snapshot_cursor()
+                .unwrap()
+        ),
+        models.0
+    );
+    assert_eq!(
+        contents(
+            subtree_of(&forks, &block_key(1, b'a', "history"))
+                .snapshot_cursor()
+                .unwrap()
+        ),
+        models.1
+    );
 }

@@ -255,10 +255,16 @@ impl<S: SharedSnapshot> TransientTransaction<S> {
     /// [`crate::ABOVE_EVERY_KEY`] to remove to the end).
     pub fn remove_range(&mut self, lower: &[u8], upper: &[u8]) -> Result<u64, TxError<S::Error>> {
         let scan = self.snapshot_cursor().map_err(TxError::Engine)?;
-        self.ops.remove_each(scan, lower, upper).map_err(TxError::Engine)
+        self.ops
+            .remove_each(scan, lower, upper)
+            .map_err(TxError::Engine)
     }
     /// The name the engines' transactions use.
-    pub fn remove_range_counted(&mut self, lower: &[u8], upper: &[u8]) -> Result<u64, TxError<S::Error>> {
+    pub fn remove_range_counted(
+        &mut self,
+        lower: &[u8],
+        upper: &[u8],
+    ) -> Result<u64, TxError<S::Error>> {
         self.remove_range(lower, upper)
     }
 
@@ -392,7 +398,10 @@ impl<E: Engine> DeltaTransaction<E> {
     pub fn remove_range(&mut self, lower: &[u8], upper: &[u8]) -> Result<u64, TxError<E::Error>> {
         if lower.is_empty() || upper.is_empty() || self.ops.depth != 0 {
             let scan = self.snapshot_cursor().map_err(TxError::Engine)?;
-            return self.ops.remove_each(scan, lower, upper).map_err(TxError::Engine);
+            return self
+                .ops
+                .remove_each(scan, lower, upper)
+                .map_err(TxError::Engine);
         }
         let inner = self.inner.as_mut().expect("the transaction has not ended");
         self.ops.apply_to(inner).map_err(TxError::Engine)?;
@@ -408,7 +417,11 @@ impl<E: Engine> DeltaTransaction<E> {
             .map_err(TxError::Engine)
     }
     /// The name the engines' transactions use.
-    pub fn remove_range_counted(&mut self, lower: &[u8], upper: &[u8]) -> Result<u64, TxError<E::Error>> {
+    pub fn remove_range_counted(
+        &mut self,
+        lower: &[u8],
+        upper: &[u8],
+    ) -> Result<u64, TxError<E::Error>> {
         self.remove_range(lower, upper)
     }
 

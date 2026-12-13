@@ -134,7 +134,11 @@ impl Workload {
 /// on also without a sync, to have them written in both.)
 fn config(sync: &str) -> big::Config {
     let mut cfg = big::Config::default();
-    cfg.set_sync_mode(if sync == "fsync" { SyncMode::Fsync } else { SyncMode::None });
+    cfg.set_sync_mode(if sync == "fsync" {
+        SyncMode::Fsync
+    } else {
+        SyncMode::None
+    });
     cfg.checksum_on_commit = 1;
     cfg.enable_read_cache = 0;
     cfg.max_pinned_cache_size_mb = 0;
@@ -287,9 +291,9 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 fn fnv1a64(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)
+    })
 }
 fn write_expected(file: &Path, roots: &BTreeMap<u32, Model>) {
     let mut out = String::from("shape rust-recovery seed 0\n");
@@ -336,12 +340,19 @@ fn a_killed_writer_is_recovered_by_open() {
             // a read-only open does not recover, and says so
             match big::Database::open(&dir.join("db"), OpenMode::ReadOnly, &config(sync)) {
                 Err(Error::NotCleanlyClosed { .. }) => {}
-                other => panic!("{what}: a read-only open of a killed store: {:?}", other.err()),
+                other => panic!(
+                    "{what}: a read-only open of a killed store: {:?}",
+                    other.err()
+                ),
             }
 
             let db = big::Database::open(&dir.join("db"), OpenMode::OpenExisting, &config(sync))
                 .unwrap_or_else(|e| panic!("{what}: open after the kill: {e}"));
-            assert_eq!(db.recovery_performed(), big::RecoveryMode::AppCrash, "{what}");
+            assert_eq!(
+                db.recovery_performed(),
+                big::RecoveryMode::AppCrash,
+                "{what}"
+            );
             assert_eq!(db.runtime_config().unwrap().checksum_on_commit, 1);
             let mut roots = BTreeMap::new();
             {
@@ -370,7 +381,8 @@ fn a_killed_writer_is_recovered_by_open() {
                     model.insert(b"after the recovery".to_vec(), b"written".to_vec());
                 }
             }
-            db.close().unwrap_or_else(|e| panic!("{what}: close after the recovery: {e}"));
+            db.close()
+                .unwrap_or_else(|e| panic!("{what}: close after the recovery: {e}"));
             assert!(big::Database::closed_cleanly(&dir.join("db")));
 
             if let Some(gen) = &gen {
@@ -389,13 +401,27 @@ fn a_killed_writer_is_recovered_by_open() {
                 }
                 let out = run_generator(
                     gen,
-                    &["--verify", dir.join("db").to_str().unwrap(), expected.to_str().unwrap()],
+                    &[
+                        "--verify",
+                        dir.join("db").to_str().unwrap(),
+                        expected.to_str().unwrap(),
+                    ],
                     &dir.join("log"),
                     &what,
                 );
-                let line = out.lines().find(|l| l.starts_with("objects ")).expect("an object count");
-                let counts: Vec<u64> = line.split(' ').skip(1).map(|n| n.parse().unwrap()).collect();
-                assert_eq!(counts[0], counts[1], "{what}: objects allocated and objects reachable");
+                let line = out
+                    .lines()
+                    .find(|l| l.starts_with("objects "))
+                    .expect("an object count");
+                let counts: Vec<u64> = line
+                    .split(' ')
+                    .skip(1)
+                    .map(|n| n.parse().unwrap())
+                    .collect();
+                assert_eq!(
+                    counts[0], counts[1],
+                    "{what}: objects allocated and objects reachable"
+                );
             }
         }
     }
@@ -465,6 +491,9 @@ fn the_recovery_modes_of_open() {
         )
         .unwrap();
         assert_eq!(db.recovery_performed(), big::RecoveryMode::None);
-        require_same_scan(db.start_read_session().unwrap().create_cursor(0).unwrap(), &model);
+        require_same_scan(
+            db.start_read_session().unwrap().create_cursor(0).unwrap(),
+            &model,
+        );
     }
 }

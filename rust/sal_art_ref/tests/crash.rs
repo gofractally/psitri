@@ -1086,7 +1086,11 @@ fn full_verify_passes_over_a_copy_that_was_never_written() {
             db.close().unwrap();
             if let Some(gen) = &gen {
                 cpp_check(gen, &for_cpp, &format!("{what}: C++, as it is"));
-                cpp_verify(gen, &for_cpp, &format!("{what}: C++ full_verify ({planted})"));
+                cpp_verify(
+                    gen,
+                    &for_cpp,
+                    &format!("{what}: C++ full_verify ({planted})"),
+                );
             }
             eprintln!("{what}: {planted}");
         }

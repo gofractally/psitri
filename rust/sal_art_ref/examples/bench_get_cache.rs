@@ -25,7 +25,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &args[1],
         OpenMode::OpenExisting,
         sal_art_ref::default_config(),
-        OpenOptions { compactor: false, ..Default::default() },
+        OpenOptions {
+            compactor: false,
+            ..Default::default()
+        },
     )?;
     let mut rs = db.start_read_session();
     let snapshot = rs.snapshot(0)?;
@@ -52,19 +55,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     };
-    let order: Vec<u32> = (0..n).map(|_| (next() % keys.len() as u64) as u32).collect();
+    let order: Vec<u32> = (0..n)
+        .map(|_| (next() % keys.len() as u64) as u32)
+        .collect();
     let was = db.read_cache_settings();
-    let on = ReadCacheSettings { enabled: true, window_sec: was.window_sec.max(1), pinned_cache_mb: 64 };
+    let on = ReadCacheSettings {
+        enabled: true,
+        window_sec: was.window_sec.max(1),
+        pinned_cache_mb: 64,
+    };
     let modes: [(&str, bool, Option<u64>); 3] = [
         ("off", false, None),
         ("on, no draw wins", true, Some(u64::MAX)),
-        ("on, initial difficulty", true, Some(u64::MAX - u64::MAX / 1024)),
+        (
+            "on, initial difficulty",
+            true,
+            Some(u64::MAX - u64::MAX / 1024),
+        ),
     ];
     // interleaved rounds, so that drift of the machine falls on every mode alike
     let mut best = [f64::MAX; 3];
     for round in 0..5 {
         for (i, (name, enabled, difficulty)) in modes.iter().enumerate() {
-            db.set_read_cache_settings(ReadCacheSettings { enabled: *enabled, ..on })?;
+            db.set_read_cache_settings(ReadCacheSettings {
+                enabled: *enabled,
+                ..on
+            })?;
             if let Some(d) = difficulty {
                 db.allocator().set_read_cache_difficulty(*d);
             }
@@ -78,13 +94,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let ns = start.elapsed().as_nanos() as f64 / n as f64;
             best[i] = best[i].min(ns);
-            println!("round {round} {name}: {ns:.1} ns/op ({bytes} value bytes, backlog {})",
-                db.read_cache_backlog());
+            println!(
+                "round {round} {name}: {ns:.1} ns/op ({bytes} value bytes, backlog {})",
+                db.read_cache_backlog()
+            );
         }
     }
     println!("keys {}, reads {n}", keys.len());
     for (i, (name, ..)) in modes.iter().enumerate() {
-        println!("best {name}: {:.1} ns/op ({:+.1}% vs off)", best[i], (best[i] / best[0] - 1.0) * 100.0);
+        println!(
+            "best {name}: {:.1} ns/op ({:+.1}% vs off)",
+            best[i],
+            (best[i] / best[0] - 1.0) * 100.0
+        );
     }
     db.set_read_cache_settings(was)?;
     Ok(())

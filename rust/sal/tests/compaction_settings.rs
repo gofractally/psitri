@@ -142,7 +142,9 @@ fn fill(a: &Allocator, ses: &mut AllocatorSession<'_>, whole: usize) -> Filled {
     let mut by_segment: BTreeMap<u32, Vec<PtrAddress>> = BTreeMap::new();
     let mut last = u32::MAX;
     let active = loop {
-        let address = ses.alloc(TYPE, OBJECT_BYTES as usize, &[], |_, _| {}).unwrap();
+        let address = ses
+            .alloc(TYPE, OBJECT_BYTES as usize, &[], |_, _| {})
+            .unwrap();
         let seg = segment_of(a, ses, address);
         by_segment.entry(seg).or_default().push(address);
         if seg != last && by_segment.len() == whole + 1 {
@@ -176,10 +178,14 @@ fn free_to_just_under(
     want
 }
 fn none_moved(a: &Allocator, ses: &AllocatorSession<'_>, f: &Filled, seg: u32) -> bool {
-    f.by_segment[&seg].iter().all(|&o| segment_of(a, ses, o) == seg)
+    f.by_segment[&seg]
+        .iter()
+        .all(|&o| segment_of(a, ses, o) == seg)
 }
 fn all_moved(a: &Allocator, ses: &AllocatorSession<'_>, f: &Filled, seg: u32) -> bool {
-    f.by_segment[&seg].iter().all(|&o| segment_of(a, ses, o) != seg)
+    f.by_segment[&seg]
+        .iter()
+        .all(|&o| segment_of(a, ses, o) != seg)
 }
 fn count_qualifying(a: &Allocator) -> u32 {
     let t = a.compact_thresholds_now();
@@ -204,7 +210,7 @@ fn qualifies_cases() {
     let m4 = (4 * MIB) as u32;
     let table: &[(u32, u32, bool)] = &[
         // read-only, not pinned: the unpinned threshold
-        (m16, READ_ONLY, true), // exactly at the threshold
+        (m16, READ_ONLY, true),      // exactly at the threshold
         (m16 - 1, READ_ONLY, false), // one byte under
         (m16 + 1, READ_ONLY, true),
         (m4, READ_ONLY, false), // the pinned threshold is not its
@@ -227,9 +233,17 @@ fn qualifies_cases() {
         (seg_bytes, PINNED, false),
     ];
     for &(freed, flags, expect) in table {
-        assert_eq!(qualifies(7, freed, flags, 1234, &t), expect, "freed {freed} flags {flags}");
+        assert_eq!(
+            qualifies(7, freed, flags, 1234, &t),
+            expect,
+            "freed {freed} flags {flags}"
+        );
         // neither the segment's number nor the time decides today
-        assert_eq!(qualifies(0, freed, flags, 0, &t), expect, "freed {freed} flags {flags}");
+        assert_eq!(
+            qualifies(0, freed, flags, 0, &t),
+            expect,
+            "freed {freed} flags {flags}"
+        );
     }
     // a threshold of 0: everything the compactor may take
     let zero = CompactThresholds::default();
@@ -261,7 +275,7 @@ fn qualifies_cases() {
     assert!(!qualifies(1, seg_bytes, ACTIVE, 0, &full));
     assert!(!qualifies(1, seg_bytes, READ_ONLY | PENDING, 0, &full));
     assert!(!qualifies(1, 64 * 1024, READ_ONLY, 0, &t)); // can grow
-    // what each pass goes by
+                                                         // what each pass goes by
     assert_eq!(full.for_threshold_pass(), t);
     let deadest = CompactThresholds::for_deadest_pass();
     assert!(qualifies(1, 64 * 1024, READ_ONLY, 0, &deadest));
@@ -289,14 +303,19 @@ fn thresholds_defaults_range_and_what_health_reports() {
         assert_eq!(h.compact_pinned_threshold_bytes, 4 * MIB);
 
         // out of range: refused, nothing changed (neither value)
-        assert!(a.set_compact_thresholds(MAX_COMPACT_THRESHOLD_MB + 1, 2).is_err());
-        assert!(a.set_compact_thresholds(2, MAX_COMPACT_THRESHOLD_MB + 1).is_err());
+        assert!(a
+            .set_compact_thresholds(MAX_COMPACT_THRESHOLD_MB + 1, 2)
+            .is_err());
+        assert!(a
+            .set_compact_thresholds(2, MAX_COMPACT_THRESHOLD_MB + 1)
+            .is_err());
         assert!(a.set_compact_thresholds(u32::MAX, u32::MAX).is_err());
         assert!(a.set_compact_thresholds(256, 0).is_err()); // (not 0 mod 256)
         assert_eq!(a.compact_thresholds(), (16, 4));
 
         // the ends of the range
-        a.set_compact_thresholds(0, MAX_COMPACT_THRESHOLD_MB).unwrap();
+        a.set_compact_thresholds(0, MAX_COMPACT_THRESHOLD_MB)
+            .unwrap();
         assert_eq!(a.compact_thresholds(), (0, 32));
         let h = through_reader(&a);
         assert_eq!(h.compact_unpinned_threshold_bytes, 0);
@@ -329,7 +348,12 @@ fn thresholds_set_at_run_time_decide_what_the_compactor_takes() {
     const UNDER: usize = 5;
     const OVER: usize = 5;
     let mut f = fill(&a, &mut ses, UNDER + OVER);
-    let whole: Vec<u32> = f.by_segment.keys().copied().filter(|&s| s != f.active).collect();
+    let whole: Vec<u32> = f
+        .by_segment
+        .keys()
+        .copied()
+        .filter(|&s| s != f.active)
+        .collect();
     let (under, over) = whole.split_at(UNDER);
     assert_eq!(over.len(), OVER);
     for &seg in &whole {
@@ -387,7 +411,9 @@ fn thresholds_set_at_run_time_decide_what_the_compactor_takes() {
     let mut bg = Allocator::start_background_threads(&a).unwrap();
 
     // 8 MiB: the segments just over it are compacted, those just under are not.
-    assert!(eventually(|| over.iter().all(|&s| all_moved(&a, &ses, &f, s))));
+    assert!(eventually(|| over
+        .iter()
+        .all(|&s| all_moved(&a, &ses, &f, s))));
     std::thread::sleep(Duration::from_millis(100));
     for &seg in under {
         assert!(none_moved(&a, &ses, &f, seg), "segment {seg}");
@@ -400,7 +426,9 @@ fn thresholds_set_at_run_time_decide_what_the_compactor_takes() {
     assert_eq!(h.compactor_bytes_copied, live_in_over);
     // ... and the store's bytes written count the compactor's writes too (its
     // session is one of the 64 summed; the writer wrote nothing meanwhile)
-    assert!(eventually(|| a.health().bytes_written - written_before >= live_in_over));
+    assert!(eventually(
+        || a.health().bytes_written - written_before >= live_in_over
+    ));
     println!(
         "[settings] compactor copied {} bytes; bytes_written rose by {}",
         h.compactor_bytes_copied,
@@ -409,7 +437,9 @@ fn thresholds_set_at_run_time_decide_what_the_compactor_takes() {
 
     // Lowered while the compactor runs: in force at its next pass.
     a.set_compact_thresholds(7, 7).unwrap();
-    assert!(eventually(|| under.iter().all(|&s| all_moved(&a, &ses, &f, s))));
+    assert!(eventually(|| under
+        .iter()
+        .all(|&s| all_moved(&a, &ses, &f, s))));
     assert!(none_moved(&a, &ses, &f, f.active));
     assert_eq!(
         through_reader(&a).compactor_bytes_copied,
@@ -429,7 +459,12 @@ fn the_largest_threshold_takes_only_a_segment_that_is_wholly_freed() {
     let a = open(&dir, config(32, 32), OpenMode::CreateNew);
     let mut ses = AllocatorSession::new(&a).unwrap();
     let mut f = fill(&a, &mut ses, 4);
-    let segs: Vec<u32> = f.by_segment.keys().copied().filter(|&s| s != f.active).collect();
+    let segs: Vec<u32> = f
+        .by_segment
+        .keys()
+        .copied()
+        .filter(|&s| s != f.active)
+        .collect();
     assert_eq!(segs.len(), 4);
     // two wholly freed, one with a single object left, one untouched
     for (i, seg) in segs.iter().take(3).enumerate() {
@@ -686,7 +721,11 @@ fn health_counts_syncs_and_the_padding_their_headers_take() {
                 // The header's whole region is counted as freed in the segment,
                 // as a released object's bytes are: nothing copies it when the
                 // segment is compacted.
-                assert_eq!(segments(&a)[seg as usize].freed, freed_before + region, "{name}");
+                assert_eq!(
+                    segments(&a)[seg as usize].freed,
+                    freed_before + region,
+                    "{name}"
+                );
                 if i == 0 {
                     // the next object starts right behind the region
                     let o = ses.alloc(TYPE, 100, &[], |_, _| {}).unwrap();
@@ -722,7 +761,10 @@ fn health_counts_syncs_and_the_padding_their_headers_take() {
             // zeroed at open
             let a = open(&dir, store_config, OpenMode::OpenExisting);
             let h = through_reader(&a);
-            assert_eq!((h.syncs, h.sync_padding_bytes, h.compactor_bytes_copied), (0, 0, 0));
+            assert_eq!(
+                (h.syncs, h.sync_padding_bytes, h.compactor_bytes_copied),
+                (0, 0, 0)
+            );
             close(a);
         }
     }
@@ -866,7 +908,12 @@ fn health_and_the_compactor_agree_on_a_store_that_cannot_grow() {
         let a = open(&dir, config(32, 32), OpenMode::CreateNew);
         let mut ses = AllocatorSession::new(&a).unwrap();
         let mut f = fill(&a, &mut ses, 7);
-        let whole: Vec<u32> = f.by_segment.keys().copied().filter(|&s| s != f.active).collect();
+        let whole: Vec<u32> = f
+            .by_segment
+            .keys()
+            .copied()
+            .filter(|&s| s != f.active)
+            .collect();
         for (i, seg) in whole.iter().enumerate() {
             let objects = f.by_segment.get_mut(seg).unwrap();
             let keep = if i < 2 { 0 } else { objects.len() / 2 };
@@ -881,8 +928,10 @@ fn health_and_the_compactor_agree_on_a_store_that_cannot_grow() {
         assert_eq!(a.health().segments_free, 2);
         // an emptied segment's freed count is its last use's: gone with it
         // (it showed as a wholly dead segment in the health map before)
-        let free: Vec<SegmentHealth> =
-            segments(&a).into_iter().filter(|s| s.flags & FREE != 0).collect();
+        let free: Vec<SegmentHealth> = segments(&a)
+            .into_iter()
+            .filter(|s| s.flags & FREE != 0)
+            .collect();
         assert_eq!(free.len(), 2);
         assert!(free.iter().all(|s| s.freed == 0), "{free:?}");
         size = a.health().store_bytes;

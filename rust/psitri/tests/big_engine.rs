@@ -30,7 +30,12 @@ fn config(sync: SyncMode) -> big::Config {
 }
 fn pattern(len: usize, salt: u64) -> Vec<u8> {
     (0..len as u64)
-        .map(|i| ((i ^ (i >> 13)).wrapping_mul(31).wrapping_add(i >> 20).wrapping_add(salt)) as u8)
+        .map(|i| {
+            ((i ^ (i >> 13))
+                .wrapping_mul(31)
+                .wrapping_add(i >> 20)
+                .wrapping_add(salt)) as u8
+        })
         .collect()
 }
 fn slice(value: &[u8], offset: u64, length: u64) -> &[u8] {
@@ -75,7 +80,14 @@ fn boundaries(read: RangeRead<'_>, key: &[u8], len: u64) -> Vec<u64> {
     found
 }
 
-fn check_ranges(what: &str, read: RangeRead<'_>, key: &[u8], value: &[u8], cuts: &[u64], rng: &mut Rng) {
+fn check_ranges(
+    what: &str,
+    read: RangeRead<'_>,
+    key: &[u8],
+    value: &[u8],
+    cuts: &[u64],
+    rng: &mut Rng,
+) {
     let len = value.len() as u64;
     let mut cases: Vec<(u64, u64)> = vec![
         (0, READ_ALL),
@@ -114,7 +126,11 @@ fn check_ranges(what: &str, read: RangeRead<'_>, key: &[u8], value: &[u8], cuts:
         let expected = slice(value, offset, length);
         let (got, _) = read(key, offset, length)
             .unwrap_or_else(|| panic!("{what}: [{offset}, +{length}) of a present key is found"));
-        assert!(got == expected, "{what}: range [{offset}, +{length}) of {} bytes", value.len());
+        assert!(
+            got == expected,
+            "{what}: range [{offset}, +{length}) of {} bytes",
+            value.len()
+        );
     }
     assert!(read(b"missing", 0, 0).is_none(), "{what}: a missing key");
 }
@@ -133,7 +149,8 @@ fn ranges_of_values_in_a_page_in_one_allocation_and_in_several() {
     let mut rng = Rng::new(31);
     let mut cuts_by_key: BTreeMap<&[u8], Vec<u64>> = BTreeMap::new();
     {
-        let db = big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
+        let db = big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None))
+            .unwrap();
         let ws = db.start_write_session().unwrap();
         let mut tx = ws.start_transaction(0).unwrap();
         for (key, value) in &values {
@@ -143,7 +160,13 @@ fn ranges_of_values_in_a_page_in_one_allocation_and_in_several() {
         for (key, value) in &values {
             let mut read = |k: &[u8], offset: u64, length: u64| {
                 let mut out = None;
-                tx.get_range_with(k, |v| out = Some((v.to_vec(), v.as_ptr() as usize)), offset, length).unwrap();
+                tx.get_range_with(
+                    k,
+                    |v| out = Some((v.to_vec(), v.as_ptr() as usize)),
+                    offset,
+                    length,
+                )
+                .unwrap();
                 out
             };
             let cuts = boundaries(&mut read, key, value.len() as u64);
@@ -153,9 +176,17 @@ fn ranges_of_values_in_a_page_in_one_allocation_and_in_several() {
         // a value in one allocation has no boundary; 70 MiB is a head and at
         // least two chunks (a chunk holds just under 32 MiB)
         for (key, _) in &values[..5] {
-            assert!(cuts_by_key[key].is_empty(), "{:?}", String::from_utf8_lossy(key));
+            assert!(
+                cuts_by_key[key].is_empty(),
+                "{:?}",
+                String::from_utf8_lossy(key)
+            );
         }
-        assert!(cuts_by_key[&b"chunked"[..]].len() >= 2, "{:?}", cuts_by_key[&b"chunked"[..]]);
+        assert!(
+            cuts_by_key[&b"chunked"[..]].len() >= 2,
+            "{:?}",
+            cuts_by_key[&b"chunked"[..]]
+        );
         tx.commit().unwrap();
 
         let snapshot = ws.get_root(0).unwrap();
@@ -165,7 +196,14 @@ fn ranges_of_values_in_a_page_in_one_allocation_and_in_several() {
             // an owned snapshot
             let mut read = |k: &[u8], offset: u64, length: u64| {
                 let mut out = None;
-                snapshot.get_range_with(k, |v| out = Some((v.to_vec(), v.as_ptr() as usize)), offset, length).unwrap();
+                snapshot
+                    .get_range_with(
+                        k,
+                        |v| out = Some((v.to_vec(), v.as_ptr() as usize)),
+                        offset,
+                        length,
+                    )
+                    .unwrap();
                 out
             };
             assert_eq!(&boundaries(&mut read, key, value.len() as u64), cuts);
@@ -173,7 +211,14 @@ fn ranges_of_values_in_a_page_in_one_allocation_and_in_several() {
             // a cursor's point reads
             let mut read = |k: &[u8], offset: u64, length: u64| {
                 let mut out = None;
-                cursor.get_range_with(k, |v| out = Some((v.to_vec(), v.as_ptr() as usize)), offset, length).unwrap();
+                cursor
+                    .get_range_with(
+                        k,
+                        |v| out = Some((v.to_vec(), v.as_ptr() as usize)),
+                        offset,
+                        length,
+                    )
+                    .unwrap();
                 out
             };
             check_ranges("cursor point read", &mut read, key, value, cuts, &mut rng);
@@ -186,7 +231,13 @@ fn ranges_of_values_in_a_page_in_one_allocation_and_in_several() {
                     return None; // (the missing key of check_ranges)
                 }
                 let mut out = None;
-                cursor.get_value_range(|v| out = Some((v.to_vec(), v.as_ptr() as usize)), offset, length).unwrap();
+                cursor
+                    .get_value_range(
+                        |v| out = Some((v.to_vec(), v.as_ptr() as usize)),
+                        offset,
+                        length,
+                    )
+                    .unwrap();
                 out
             };
             check_ranges("cursor position", &mut read, key, value, cuts, &mut rng);
@@ -195,9 +246,18 @@ fn ranges_of_values_in_a_page_in_one_allocation_and_in_several() {
         // a range inside one allocation is lent from the allocation: the same
         // address as the whole value's bytes at that offset
         let mut whole = 0usize;
-        assert!(snapshot.get_with(b"three-megabytes", |v| whole = v.as_ptr() as usize).unwrap());
+        assert!(snapshot
+            .get_with(b"three-megabytes", |v| whole = v.as_ptr() as usize)
+            .unwrap());
         let mut part = 0usize;
-        assert!(snapshot.get_range_with(b"three-megabytes", |v| part = v.as_ptr() as usize, 1_000_000, 4096).unwrap());
+        assert!(snapshot
+            .get_range_with(
+                b"three-megabytes",
+                |v| part = v.as_ptr() as usize,
+                1_000_000,
+                4096
+            )
+            .unwrap());
         assert_eq!(part, whole + 1_000_000);
         drop(cursor);
         drop(snapshot);
@@ -210,10 +270,24 @@ fn ranges_of_values_in_a_page_in_one_allocation_and_in_several() {
     for (key, value) in &values {
         let mut read = |k: &[u8], offset: u64, length: u64| {
             let mut out = None;
-            snapshot.get_range_with(k, |v| out = Some((v.to_vec(), v.as_ptr() as usize)), offset, length).unwrap();
+            snapshot
+                .get_range_with(
+                    k,
+                    |v| out = Some((v.to_vec(), v.as_ptr() as usize)),
+                    offset,
+                    length,
+                )
+                .unwrap();
             out
         };
-        check_ranges("read-only", &mut read, key, value, &cuts_by_key[key], &mut rng);
+        check_ranges(
+            "read-only",
+            &mut read,
+            key,
+            value,
+            &cuts_by_key[key],
+            &mut rng,
+        );
     }
 }
 
@@ -230,8 +304,14 @@ fn ranges_of_values_the_cpp_wrote() {
     };
     let temp = Scratch::new("big-ranges-cpp");
     let dir = temp.path();
-    run_generator(&gen, &[dir.to_str().unwrap(), "1", "large"], &dir.join("log"), "large");
-    let db = big::Database::open(&dir.join("db"), OpenMode::ReadOnly, &config(SyncMode::None)).unwrap();
+    run_generator(
+        &gen,
+        &[dir.to_str().unwrap(), "1", "large"],
+        &dir.join("log"),
+        "large",
+    );
+    let db =
+        big::Database::open(&dir.join("db"), OpenMode::ReadOnly, &config(SyncMode::None)).unwrap();
     let rs = db.start_read_session().unwrap();
     let mut rng = Rng::new(8);
     let (mut values, mut chunked, mut most_cuts) = (0, 0, 0);
@@ -241,11 +321,20 @@ fn ranges_of_values_the_cpp_wrote() {
         let mut more = cursor.seek_begin().unwrap();
         while more {
             let key = cursor.key().to_vec();
-            let whole = cursor.value().unwrap().expect("the large shape holds byte values");
+            let whole = cursor
+                .value()
+                .unwrap()
+                .expect("the large shape holds byte values");
             assert_eq!(cursor.value_size().unwrap(), Some(whole.len() as u64));
             let mut read = |k: &[u8], offset: u64, length: u64| {
                 let mut out = None;
-                tree.get_range_with(k, |v| out = Some((v.to_vec(), v.as_ptr() as usize)), offset, length).unwrap();
+                tree.get_range_with(
+                    k,
+                    |v| out = Some((v.to_vec(), v.as_ptr() as usize)),
+                    offset,
+                    length,
+                )
+                .unwrap();
                 out
             };
             let cuts = boundaries(&mut read, &key, whole.len() as u64);
@@ -255,17 +344,33 @@ fn ranges_of_values_the_cpp_wrote() {
                     return None;
                 }
                 let mut out = None;
-                cursor.get_value_range(|v| out = Some((v.to_vec(), v.as_ptr() as usize)), offset, length).unwrap();
+                cursor
+                    .get_value_range(
+                        |v| out = Some((v.to_vec(), v.as_ptr() as usize)),
+                        offset,
+                        length,
+                    )
+                    .unwrap();
                 out
             };
-            check_ranges("C++-written, at a cursor", &mut read, &key, &whole, &cuts, &mut rng);
+            check_ranges(
+                "C++-written, at a cursor",
+                &mut read,
+                &key,
+                &whole,
+                &cuts,
+                &mut rng,
+            );
             values += 1;
             chunked += !cuts.is_empty() as usize;
             most_cuts = most_cuts.max(cuts.len());
             more = cursor.next().unwrap();
         }
     }
-    assert!(values >= 8 && chunked >= 3 && most_cuts >= 2, "{values} values, {chunked} chunked, {most_cuts} cuts");
+    assert!(
+        values >= 8 && chunked >= 3 && most_cuts >= 2,
+        "{values} values, {chunked} chunked, {most_cuts} cuts"
+    );
 }
 
 // ── trees in no root, subtrees, root exchange; judged by the C++ ───────────────
@@ -323,7 +428,10 @@ fn read_nested(tree: &big::Tree) -> Nested {
     let mut more = c.seek_begin().unwrap();
     while more {
         let value = if c.is_subtree().unwrap() {
-            assert!(c.value().unwrap().is_none(), "a subtree is not a byte value");
+            assert!(
+                c.value().unwrap().is_none(),
+                "a subtree is not a byte value"
+            );
             assert!(!c.get_value(|_| panic!("no callback on a subtree")).unwrap());
             assert_eq!(c.value_size().unwrap(), None);
             let sub = c.subtree().unwrap().expect("is_subtree");
@@ -361,14 +469,21 @@ fn trees_in_no_root_stored_under_keys_and_exchanged_for_roots() {
     let mut rng = Rng::new(99);
     let mut roots: BTreeMap<u32, Nested> = BTreeMap::new();
     {
-        let db = big::Database::open(&dir.join("db"), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
+        let db = big::Database::open(
+            &dir.join("db"),
+            OpenMode::CreateOnly,
+            &config(SyncMode::None),
+        )
+        .unwrap();
         let ws = db.start_write_session().unwrap();
 
         // Four trees of their own, as the node's chain databases are.
         let mut trees = Vec::new();
         let mut models = Vec::new();
         for n in 0..4usize {
-            let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+            let mut edit = ws
+                .start_write_transaction(ws.create_temporary_tree().unwrap())
+                .unwrap();
             let mut model = Nested::new();
             for _ in 0..[0usize, 1, 300, 5000][n] {
                 let (key, value) = (random_key(&mut rng), random_value(&mut rng));
@@ -381,19 +496,32 @@ fn trees_in_no_root_stored_under_keys_and_exchanged_for_roots() {
         // The node's "root list": a tree with a count and one subtree per index
         // (`write_session::upsert(source, key, roots)`), stored under a key of
         // the top tree.
-        let mut list = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+        let mut list = ws
+            .start_write_transaction(ws.create_temporary_tree().unwrap())
+            .unwrap();
         let mut list_model = Nested::new();
-        list.upsert(b"count", &index_key(trees.len() as u32)).unwrap();
-        list_model.insert(b"count".to_vec(), Val::Bytes(index_key(trees.len() as u32).to_vec()));
+        list.upsert(b"count", &index_key(trees.len() as u32))
+            .unwrap();
+        list_model.insert(
+            b"count".to_vec(),
+            Val::Bytes(index_key(trees.len() as u32).to_vec()),
+        );
         for (i, tree) in trees.iter().enumerate() {
             list.upsert_subtree(&index_key(i as u32), tree).unwrap();
             list_model.insert(index_key(i as u32).to_vec(), Val::Sub(models[i].clone()));
         }
-        let mut top = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+        let mut top = ws
+            .start_write_transaction(ws.create_temporary_tree().unwrap())
+            .unwrap();
         let mut top_model = Nested::new();
-        top.upsert(b"\xffpsibase-storage-format", b"identity").unwrap();
-        top_model.insert(b"\xffpsibase-storage-format".to_vec(), Val::Bytes(b"identity".to_vec()));
-        top.upsert_subtree(b"revision/1", &list.get_tree().unwrap()).unwrap();
+        top.upsert(b"\xffpsibase-storage-format", b"identity")
+            .unwrap();
+        top_model.insert(
+            b"\xffpsibase-storage-format".to_vec(),
+            Val::Bytes(b"identity".to_vec()),
+        );
+        top.upsert_subtree(b"revision/1", &list.get_tree().unwrap())
+            .unwrap();
         top_model.insert(b"revision/1".to_vec(), Val::Sub(list_model.clone()));
         // a subtree under a key too long for the page record, and an empty one
         let long_key = vec![b'r'; 400];
@@ -401,11 +529,14 @@ fn trees_in_no_root_stored_under_keys_and_exchanged_for_roots() {
         top_model.insert(long_key.clone(), Val::Sub(models[2].clone()));
         top.upsert_subtree(b"empty", &big::Tree::default()).unwrap();
         top_model.insert(b"empty".to_vec(), Val::Sub(Nested::new()));
-        assert_eq!(read_nested(&{
-            // readable while it is being edited
-            let c = top.snapshot_cursor().unwrap();
-            ws.adopt(&c.share())
-        }), top_model);
+        assert_eq!(
+            read_nested(&{
+                // readable while it is being edited
+                let c = top.snapshot_cursor().unwrap();
+                ws.adopt(&c.share())
+            }),
+            top_model
+        );
         let top = top.get_tree().unwrap();
         assert_eq!(read_nested(&top), top_model);
 
@@ -416,7 +547,10 @@ fn trees_in_no_root_stored_under_keys_and_exchanged_for_roots() {
             let mut tx = ws.start_transaction(0).unwrap();
             let displaced = tx.primary().set_root(top.clone()).unwrap();
             assert!(read_flat(&displaced).is_empty());
-            assert!(read_flat(&ws.get_root(0).unwrap()).is_empty(), "not published before commit");
+            assert!(
+                read_flat(&ws.get_root(0).unwrap()).is_empty(),
+                "not published before commit"
+            );
             tx.commit().unwrap();
         }
         ws.set_root(1, &trees[3]).unwrap();
@@ -436,10 +570,15 @@ fn trees_in_no_root_stored_under_keys_and_exchanged_for_roots() {
         let first = models[2].keys().next().unwrap().clone();
         assert_eq!(edit.remove(&first).unwrap(), 0);
         changed_model.remove(&first);
-        let doomed: Vec<Vec<u8>> =
-            changed_model.range(b"a".to_vec()..b"b".to_vec()).map(|(k, _)| k.clone()).collect();
+        let doomed: Vec<Vec<u8>> = changed_model
+            .range(b"a".to_vec()..b"b".to_vec())
+            .map(|(k, _)| k.clone())
+            .collect();
         assert!(!doomed.is_empty());
-        assert_eq!(edit.remove_range_counted(b"a", b"b").unwrap(), doomed.len() as u64);
+        assert_eq!(
+            edit.remove_range_counted(b"a", b"b").unwrap(),
+            doomed.len() as u64
+        );
         for key in &doomed {
             changed_model.remove(key);
         }
@@ -453,7 +592,11 @@ fn trees_in_no_root_stored_under_keys_and_exchanged_for_roots() {
         // given up (the node's cache root: `set_root(2, edit.get_tree())`).
         for round in 0..5u32 {
             let mut edit = ws.start_write_transaction(ws.get_root(2).unwrap()).unwrap();
-            edit.upsert(&round.to_be_bytes(), &pattern(100 + round as usize * 300, round as u64)).unwrap();
+            edit.upsert(
+                &round.to_be_bytes(),
+                &pattern(100 + round as usize * 300, round as u64),
+            )
+            .unwrap();
             if round == 3 {
                 edit.remove(&1u32.to_be_bytes()).unwrap();
             }
@@ -461,10 +604,14 @@ fn trees_in_no_root_stored_under_keys_and_exchanged_for_roots() {
         }
         let mut cache = Nested::new();
         for round in [0u32, 2, 3, 4] {
-            cache.insert(round.to_be_bytes().to_vec(), Val::Bytes(pattern(100 + round as usize * 300, round as u64)));
+            cache.insert(
+                round.to_be_bytes().to_vec(),
+                Val::Bytes(pattern(100 + round as usize * 300, round as u64)),
+            );
         }
         assert_eq!(read_nested(&ws.get_root(2).unwrap()), cache);
-        ws.set_root(2, &ws.create_temporary_tree().unwrap()).unwrap(); // `clear()`
+        ws.set_root(2, &ws.create_temporary_tree().unwrap())
+            .unwrap(); // `clear()`
         assert!(read_flat(&ws.get_root(2).unwrap()).is_empty());
         ws.set_root(2, &ws.adopt(&changed)).unwrap();
         roots.insert(2, read_nested(&ws.adopt(&changed)));
@@ -475,10 +622,15 @@ fn trees_in_no_root_stored_under_keys_and_exchanged_for_roots() {
     }
     // Read-only: the same trees, with no reference taken.
     {
-        let db = big::Database::open(&dir.join("db"), OpenMode::ReadOnly, &config(SyncMode::None)).unwrap();
+        let db = big::Database::open(&dir.join("db"), OpenMode::ReadOnly, &config(SyncMode::None))
+            .unwrap();
         let rs = db.start_read_session().unwrap();
         for (index, model) in &roots {
-            assert_eq!(&read_nested(&rs.get_root(*index).unwrap()), model, "root {index}, read-only");
+            assert_eq!(
+                &read_nested(&rs.get_root(*index).unwrap()),
+                model,
+                "root {index}, read-only"
+            );
         }
     }
     // The C++: read as written, read after full_verify, and every object that
@@ -488,24 +640,47 @@ fn trees_in_no_root_stored_under_keys_and_exchanged_for_roots() {
         Some(gen) => {
             let out = run_generator(
                 &gen,
-                &["--verify", dir.join("db").to_str().unwrap(), dir.join("expected.txt").to_str().unwrap()],
+                &[
+                    "--verify",
+                    dir.join("db").to_str().unwrap(),
+                    dir.join("expected.txt").to_str().unwrap(),
+                ],
                 &dir.join("log"),
                 "trees",
             );
-            let line = out.lines().find(|l| l.starts_with("objects ")).expect("an object count");
-            let counts: Vec<u64> = line.split(' ').skip(1).map(|n| n.parse().unwrap()).collect();
-            assert_eq!(counts[0], counts[1], "objects allocated and objects reachable");
+            let line = out
+                .lines()
+                .find(|l| l.starts_with("objects "))
+                .expect("an object count");
+            let counts: Vec<u64> = line
+                .split(' ')
+                .skip(1)
+                .map(|n| n.parse().unwrap())
+                .collect();
+            assert_eq!(
+                counts[0], counts[1],
+                "objects allocated and objects reachable"
+            );
             assert!(counts[0] > 100);
         }
         None => skipped("big_engine: the C++ verification of the trees"),
     }
     // Everything given up: nothing is left allocated.
-    let db = big::Database::open(&dir.join("db"), OpenMode::OpenExisting, &config(SyncMode::None)).unwrap();
+    let db = big::Database::open(
+        &dir.join("db"),
+        OpenMode::OpenExisting,
+        &config(SyncMode::None),
+    )
+    .unwrap();
     let ws = db.start_write_session().unwrap();
     assert!(settled_objects(&db) > 100);
     {
         let mut tx = ws.start_transaction(0).unwrap();
-        assert_eq!(tx.remove_range_counted(b"", psitri::ABOVE_EVERY_KEY).unwrap(), 4);
+        assert_eq!(
+            tx.remove_range_counted(b"", psitri::ABOVE_EVERY_KEY)
+                .unwrap(),
+            4
+        );
         tx.commit().unwrap();
     }
     ws.set_root(1, &big::Tree::default()).unwrap();
@@ -532,7 +707,11 @@ enum Seek {
     Max,
 }
 /// `seekMerged` / `seek` of `psitriStorage.cpp`.
-fn seek<C: MergeableCursor<Error: std::fmt::Debug>>(c: &mut C, key: &[u8], kind: Seek) -> Option<(Vec<u8>, Vec<u8>)> {
+fn seek<C: MergeableCursor<Error: std::fmt::Debug>>(
+    c: &mut C,
+    key: &[u8],
+    kind: Seek,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let found = match kind {
         Seek::Lower => c.lower_bound(key).unwrap(),
         Seek::Less => {
@@ -569,7 +748,11 @@ fn seek_model(m: &Model, key: &[u8], kind: Seek) -> Option<(Vec<u8>, Vec<u8>)> {
         Seek::Less => m.range(..key.to_vec()).next_back().map(pair),
         Seek::Max => {
             let end = prefix_end(key);
-            let last = if end.is_empty() { m.iter().next_back() } else { m.range(..end).next_back() };
+            let last = if end.is_empty() {
+                m.iter().next_back()
+            } else {
+                m.range(..end).next_back()
+            };
             last.filter(|(k, _)| k.starts_with(key)).map(pair)
         }
     }
@@ -578,7 +761,8 @@ fn seek_model(m: &Model, key: &[u8], kind: Seek) -> Option<(Vec<u8>, Vec<u8>)> {
 #[test]
 fn the_nodes_reads_through_changes_kept_aside() {
     let temp = Scratch::new("big-node");
-    let db = big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
+    let db =
+        big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
     let writer = db.start_write_session().unwrap();
     let reader = db.start_read_session().unwrap();
     let mut rng = Rng::new(4242);
@@ -628,12 +812,19 @@ fn the_nodes_reads_through_changes_kept_aside() {
                 for kind in [Seek::Lower, Seek::Less, Seek::Max] {
                     let got = match &root {
                         _ if pending.empty() && root.is_none() => None,
-                        None => seek(&mut MergedCursor::new(pending.freeze(), EmptyCursor), &probe, kind),
+                        None => seek(
+                            &mut MergedCursor::new(pending.freeze(), EmptyCursor),
+                            &probe,
+                            kind,
+                        ),
                         Some(tree) if pending.empty() => {
                             seek(&mut reader.borrow_cursor(tree).unwrap(), &probe, kind)
                         }
                         Some(tree) => seek(
-                            &mut MergedCursor::new(pending.freeze(), reader.borrow_cursor(tree).unwrap()),
+                            &mut MergedCursor::new(
+                                pending.freeze(),
+                                reader.borrow_cursor(tree).unwrap(),
+                            ),
                             &probe,
                             kind,
                         ),
@@ -671,14 +862,19 @@ fn the_nodes_reads_through_changes_kept_aside() {
                 // the old root is as it was for whoever still holds it
                 assert!(reader.borrow_cursor(&old).is_ok());
             }
-            require_same_scan(reader.borrow_cursor(root.as_ref().unwrap()).unwrap(), &committed);
+            require_same_scan(
+                reader.borrow_cursor(root.as_ref().unwrap()).unwrap(),
+                &committed,
+            );
         }
         pending.clear();
         assert!(pending.empty());
         // published now and then (`set_top_root`)
         if round % 5 == 4 {
             let mut tx = writer.start_transaction(0).unwrap();
-            tx.primary().set_root(writer.adopt(root.as_ref().unwrap())).unwrap();
+            tx.primary()
+                .set_root(writer.adopt(root.as_ref().unwrap()))
+                .unwrap();
             tx.commit().unwrap();
             require_same_scan(reader.create_cursor(0).unwrap(), &committed);
         }
@@ -695,7 +891,8 @@ fn the_nodes_reads_through_changes_kept_aside() {
 #[test]
 fn a_cursor_walked_in_long_runs_and_turned_equals_the_model() {
     let temp = Scratch::new("big-cursor");
-    let db = big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
+    let db =
+        big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
     let ws = db.start_write_session().unwrap();
     let mut rng = Rng::new(1234);
     let mut model = Model::new();
@@ -741,12 +938,16 @@ fn a_cursor_walked_in_long_runs_and_turned_equals_the_model() {
             let forward = rng.below(2) == 0;
             let run = [1, 2, 3, 5, 9, 33, 70, 150, 400][rng.below(9) as usize];
             for _ in 0..run {
-                let moved = if forward { c.next().unwrap() } else { c.prev().unwrap() };
+                let moved = if forward {
+                    c.next().unwrap()
+                } else {
+                    c.prev().unwrap()
+                };
                 at = match (forward, at) {
-                    (true, a) if a >= n => n,          // stays after the last key
-                    (true, a) => a + 1,                // (from before the first: the first)
-                    (false, a) if a < 0 => -1,         // stays before the first key
-                    (false, a) if a >= n => n - 1,     // from after the last: the last
+                    (true, a) if a >= n => n,      // stays after the last key
+                    (true, a) => a + 1,            // (from before the first: the first)
+                    (false, a) if a < 0 => -1,     // stays before the first key
+                    (false, a) if a >= n => n - 1, // from after the last: the last
                     (false, a) => a - 1,
                 };
                 assert_eq!(moved, (0..n).contains(&at));
@@ -782,23 +983,39 @@ fn a_cursor_walked_in_long_runs_and_turned_equals_the_model() {
 fn handles_follow_the_ownership_rules() {
     let temp = Scratch::new("big-handles");
     let other_dir = Scratch::new("big-handles-other");
-    let db = big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
+    let db =
+        big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
     let ws = db.start_write_session().unwrap();
 
     // One writer per root; roots are independent.
     let mut a = ws.start_transaction(0).unwrap();
-    assert!(matches!(ws.start_transaction(0), Err(Error::InvalidArgument(_))));
-    assert!(matches!(ws.set_root(0, &big::Tree::default()), Err(Error::InvalidArgument(_))));
+    assert!(matches!(
+        ws.start_transaction(0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ws.set_root(0, &big::Tree::default()),
+        Err(Error::InvalidArgument(_))
+    ));
     let mut b = ws.start_transaction(7).unwrap();
-    assert!(matches!(b.open_root(0), Err(Error::InvalidArgument(_))), "held by the other transaction");
+    assert!(
+        matches!(b.open_root(0), Err(Error::InvalidArgument(_))),
+        "held by the other transaction"
+    );
     a.upsert(b"k", b"root 0").unwrap();
     b.upsert(b"k", b"root 7").unwrap();
     let snapshot_a = a.snapshot_cursor().unwrap();
     b.commit().unwrap();
     a.upsert(b"k2", b"more").unwrap();
     a.commit().unwrap();
-    assert_eq!(ws.get_root(0).unwrap().get(b"k").unwrap().as_deref(), Some(&b"root 0"[..]));
-    assert_eq!(ws.get_root(7).unwrap().get(b"k").unwrap().as_deref(), Some(&b"root 7"[..]));
+    assert_eq!(
+        ws.get_root(0).unwrap().get(b"k").unwrap().as_deref(),
+        Some(&b"root 0"[..])
+    );
+    assert_eq!(
+        ws.get_root(7).unwrap().get(b"k").unwrap().as_deref(),
+        Some(&b"root 7"[..])
+    );
     // a transaction's cursor outlives the transaction and shows what it showed
     assert_eq!(contents(snapshot_a).len(), 1);
     // the root is free again
@@ -828,12 +1045,26 @@ fn handles_follow_the_ownership_rules() {
     assert!(unattached.get(b"k").is_err());
 
     // A tree of another database is refused.
-    let other = big::Database::open(other_dir.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
+    let other = big::Database::open(
+        other_dir.path(),
+        OpenMode::CreateOnly,
+        &config(SyncMode::None),
+    )
+    .unwrap();
     let foreign = other.start_write_session().unwrap().get_root(0).unwrap();
     let mut tx = ws.start_transaction(0).unwrap();
-    assert!(matches!(tx.primary().set_root(foreign.clone()), Err(Error::InvalidArgument(_))));
-    assert!(matches!(tx.upsert_subtree(b"s", &foreign), Err(Error::InvalidArgument(_))));
-    assert!(matches!(ws.set_root(5, &foreign), Err(Error::InvalidArgument(_))));
+    assert!(matches!(
+        tx.primary().set_root(foreign.clone()),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        tx.upsert_subtree(b"s", &foreign),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ws.set_root(5, &foreign),
+        Err(Error::InvalidArgument(_))
+    ));
     assert!(!tx.must_abort());
 
     // Removing a key over the limit is an ordinary miss (the engine's own
@@ -843,19 +1074,27 @@ fn handles_follow_the_ownership_rules() {
     assert!(tx.get(&over).unwrap().is_none());
     assert!(tx.upsert(&over, b"v").is_err());
     assert!(!tx.must_abort());
-    let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+    let mut edit = ws
+        .start_write_transaction(ws.create_temporary_tree().unwrap())
+        .unwrap();
     assert_eq!(edit.remove(&over).unwrap(), -1);
     drop(edit);
 
     // Typed values: the kind is the engine's record, and a byte read of one is
     // an error, not an absence.
     tx.upsert_typed(b"typed", 77, b"token").unwrap();
-    assert!(matches!(tx.get(b"typed"), Err(Error::InvalidType { stored: 77 })));
+    assert!(matches!(
+        tx.get(b"typed"),
+        Err(Error::InvalidType { stored: 77 })
+    ));
     match tx.get_any(b"typed").unwrap() {
         Some(big::AnyValue::Typed { typenum: 77, token }) => assert_eq!(token, b"token"),
         other => panic!("{other:?}"),
     }
-    assert!(matches!(tx.get_any(b"k").unwrap(), Some(big::AnyValue::Bytes(_))));
+    assert!(matches!(
+        tx.get_any(b"k").unwrap(),
+        Some(big::AnyValue::Bytes(_))
+    ));
     assert!(tx.get_any(b"absent").unwrap().is_none());
     tx.abort().unwrap();
 
@@ -881,11 +1120,18 @@ fn handles_follow_the_ownership_rules() {
     // at that moment has forked, and the child holds a copy of every
     // descriptor, the store's included, until its exec closes them. Seen as
     // `Locked` on the open below, about once in ten runs of this file.)
-    assert!(big::Database::wait_unlocked(temp.path(), std::time::Duration::from_secs(10)));
+    assert!(big::Database::wait_unlocked(
+        temp.path(),
+        std::time::Duration::from_secs(10)
+    ));
     // and the store is whole: everything committed is there, nothing else
-    let db = big::Database::open(temp.path(), OpenMode::OpenExisting, &config(SyncMode::None)).unwrap();
+    let db =
+        big::Database::open(temp.path(), OpenMode::OpenExisting, &config(SyncMode::None)).unwrap();
     let ws = db.start_write_session().unwrap();
-    assert_eq!(contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()).len(), 2);
+    assert_eq!(
+        contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()).len(),
+        2
+    );
     let before = settled_objects(&db);
     // handles dropped in any order leave nothing behind
     {
@@ -928,11 +1174,20 @@ fn a_full_store_refuses_the_write_and_keeps_the_transaction() {
     // psitri::storage_full: before the write changed anything, the
     // transaction intact
     assert!(!tx.must_abort());
-    assert_eq!(tx.get(&(written - 1).to_be_bytes()).unwrap().as_deref(), Some(&chunk[..]));
+    assert_eq!(
+        tx.get(&(written - 1).to_be_bytes()).unwrap().as_deref(),
+        Some(&chunk[..])
+    );
     assert!(tx.get(&written.to_be_bytes()).unwrap().is_none());
-    assert_eq!(contents(tx.snapshot_cursor().unwrap()).len(), written as usize);
+    assert_eq!(
+        contents(tx.snapshot_cursor().unwrap()).len(),
+        written as usize
+    );
     tx.commit().unwrap();
-    assert_eq!(contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()).len(), written as usize);
+    assert_eq!(
+        contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()).len(),
+        written as usize
+    );
     let usage = db.usage().unwrap();
     assert!(usage.size_bytes <= cfg.max_database_size as u64);
 
@@ -965,12 +1220,18 @@ fn a_full_store_refuses_the_write_and_keeps_the_transaction() {
             Err(TxError::Engine(e)) => {
                 assert!(is_storage_full(&e), "{e}");
                 let full = e.storage_full().unwrap();
-                assert_eq!(full.limit_bytes, cfg.max_database_size as u64, "attempt {attempt}");
+                assert_eq!(
+                    full.limit_bytes, cfg.max_database_size as u64,
+                    "attempt {attempt}"
+                );
             }
             other => panic!("{other:?}"),
         }
         // nothing was published, and the transaction shows what it showed
-        assert_eq!(contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()), after);
+        assert_eq!(
+            contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()),
+            after
+        );
         assert_eq!(contents(tx.snapshot_cursor().unwrap()), shown);
         assert_eq!(tx.get(b"small").unwrap().as_deref(), Some(&b"kept"[..]));
         assert_eq!(tx.changed_keys(), 5);
@@ -981,16 +1242,26 @@ fn a_full_store_refuses_the_write_and_keeps_the_transaction() {
     tx.try_commit().unwrap();
     let mut expected = after.clone();
     expected.insert(b"small".to_vec(), b"kept".to_vec());
-    assert_eq!(contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()), expected);
+    assert_eq!(
+        contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()),
+        expected
+    );
     // (a remove goes through in a full store; the rest of the test starts
     // from what was there before)
     let mut tx = ws.start_transaction(0).unwrap();
     assert_eq!(tx.remove(b"small").unwrap(), 0);
     tx.commit().unwrap();
-    assert_eq!(contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()), after);
+    assert_eq!(
+        contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()),
+        after
+    );
     // the store stays usable: removes go through, and reads
     let mut tx = DeltaTransaction::<BigEngine>::new(&ws, 0).unwrap();
-    assert_eq!(tx.remove_range(&0u32.to_be_bytes(), &2u32.to_be_bytes()).unwrap(), 2.min(written) as u64);
+    assert_eq!(
+        tx.remove_range(&0u32.to_be_bytes(), &2u32.to_be_bytes())
+            .unwrap(),
+        2.min(written) as u64
+    );
     tx.commit().unwrap();
     assert_eq!(
         contents(ws.get_root(0).unwrap().snapshot_cursor().unwrap()).len(),
@@ -1023,7 +1294,10 @@ fn the_compactor_runs_under_the_public_interface() {
         for round in 0..200u32 {
             let mut tx = ws.start_transaction(0).unwrap();
             for i in 0..1500u32 {
-                let (key, value) = (i.to_be_bytes().to_vec(), pattern(2000, (round * 1500 + i) as u64));
+                let (key, value) = (
+                    i.to_be_bytes().to_vec(),
+                    pattern(2000, (round * 1500 + i) as u64),
+                );
                 tx.upsert(&key, &value).unwrap();
                 model.insert(key, value);
             }
@@ -1044,12 +1318,21 @@ fn the_compactor_runs_under_the_public_interface() {
         compactor: false,
         ..Default::default()
     };
-    let db = big::Database::open_with(without.path(), OpenMode::CreateOnly, &node_config(), options).unwrap();
+    let db = big::Database::open_with(
+        without.path(),
+        OpenMode::CreateOnly,
+        &node_config(),
+        options,
+    )
+    .unwrap();
     let (_, largest_without) = churn(&db);
     // by hand: every segment with a megabyte of dead space
     let stats = db.compact_now(1 << 20).unwrap();
     assert!(stats.segments >= 4 && stats.objects_moved > 0, "{stats:?}");
-    require_same_scan(db.start_read_session().unwrap().create_cursor(0).unwrap(), &model);
+    require_same_scan(
+        db.start_read_session().unwrap().create_cursor(0).unwrap(),
+        &model,
+    );
     db.close().unwrap();
 
     eprintln!(
@@ -1059,7 +1342,10 @@ fn the_compactor_runs_under_the_public_interface() {
         stats.segments,
         stats.objects_moved
     );
-    assert!(largest_without >= 16 * SEGMENT, "the churn did not fill segments: {largest_without}");
+    assert!(
+        largest_without >= 16 * SEGMENT,
+        "the churn did not fill segments: {largest_without}"
+    );
     assert!(
         largest_with * 2 <= largest_without,
         "the compactor did not keep the store small: {largest_with} against {largest_without}"
@@ -1067,7 +1353,10 @@ fn the_compactor_runs_under_the_public_interface() {
     // both stores hold the same, and close leaves both small
     for dir in [with.path(), without.path()] {
         let db = big::Database::open(dir, OpenMode::ReadOnly, &node_config()).unwrap();
-        require_same_scan(db.start_read_session().unwrap().create_cursor(0).unwrap(), &model);
+        require_same_scan(
+            db.start_read_session().unwrap().create_cursor(0).unwrap(),
+            &model,
+        );
         // The 3 MB alive sit in the segment the writer (or the compactor)
         // took last, and a close cuts only the free segments above it. Which
         // segment that is depends on how the threads ran: the fifth was seen
@@ -1079,7 +1368,13 @@ fn the_compactor_runs_under_the_public_interface() {
             "{}: {:?}; health {:?}",
             dir.display(),
             db.usage().unwrap(),
-            db.health().map(|h| (h.segment_count, h.segments_free, h.segments_compactable, h.segments_pinned, h.reclaimable_bytes))
+            db.health().map(|h| (
+                h.segment_count,
+                h.segments_free,
+                h.segments_compactable,
+                h.segments_pinned,
+                h.reclaimable_bytes
+            ))
         );
     }
 }

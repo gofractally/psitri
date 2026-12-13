@@ -23,7 +23,12 @@ use psitri::{big, BigEngine, OpenMode, SyncMode};
 use std::collections::BTreeMap;
 
 fn open(temp: &Scratch) -> big::Database {
-    big::Database::open(temp.path(), OpenMode::CreateOnly, &<BigEngine as TestEngine>::config(SyncMode::None)).unwrap()
+    big::Database::open(
+        temp.path(),
+        OpenMode::CreateOnly,
+        &<BigEngine as TestEngine>::config(SyncMode::None),
+    )
+    .unwrap()
 }
 fn get(tree: &big::Tree, key: &[u8]) -> Option<Vec<u8>> {
     tree.get(key).unwrap()
@@ -46,7 +51,9 @@ fn count_keys(tree: &big::Tree) -> usize {
 }
 /// A detached tree of `n` keys `k0..` with value `v`.
 fn built(ws: &big::WriteSession, n: usize) -> big::Tree {
-    let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+    let mut edit = ws
+        .start_write_transaction(ws.create_temporary_tree().unwrap())
+        .unwrap();
     for i in 0..n {
         edit.upsert(format!("k{i}").as_bytes(), b"v").unwrap();
     }
@@ -108,13 +115,18 @@ fn transactions_savepoints_multi_root() {
         tx.upsert(b"only-in-5", b"x").unwrap();
         tx.commit().unwrap();
     }
-    assert_eq!(get(&root(5), b"only-in-5").as_deref(), Some(b"x".as_slice()));
+    assert_eq!(
+        get(&root(5), b"only-in-5").as_deref(),
+        Some(b"x".as_slice())
+    );
     assert!(get(&root(0), b"only-in-5").is_none());
     assert!(get(&root(5), b"a").is_none());
 
     // a subtree stored by a transaction, read back through the published root
     {
-        let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+        let mut edit = ws
+            .start_write_transaction(ws.create_temporary_tree().unwrap())
+            .unwrap();
         edit.upsert(b"one", b"1").unwrap();
         edit.upsert(b"two", b"2").unwrap();
         let sub = edit.get_tree().unwrap();
@@ -138,7 +150,11 @@ fn transactions_savepoints_multi_root() {
         tx.abort().unwrap(); // must release the whole subtree
     }
     assert_eq!(count_keys(&root(2)), 0);
-    assert_eq!(settled_objects(&db), before, "the aborted subtree is fully released");
+    assert_eq!(
+        settled_objects(&db),
+        before,
+        "the aborted subtree is fully released"
+    );
 }
 
 #[test]
@@ -157,7 +173,9 @@ fn many_subtrees_across_tier_transitions_no_double_free() {
         if oracle.contains_key(&k) {
             continue;
         }
-        let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+        let mut edit = ws
+            .start_write_transaction(ws.create_temporary_tree().unwrap())
+            .unwrap();
         edit.upsert(b"v", i.to_string().as_bytes()).unwrap();
         tx.upsert_subtree(&k, &edit.get_tree().unwrap()).unwrap();
         oracle.insert(k, i);
@@ -209,17 +227,34 @@ fn tree_handle_open_create_subtree_nested_multi_root() {
     {
         // the same key twice: the same handle
         let mut tx = ws.start_transaction(0).unwrap();
-        tx.open_subtree(b"child").unwrap().upsert(b"x", b"mod").unwrap();
-        assert_eq!(tx.open_subtree(b"child").unwrap().get(b"x").unwrap().as_deref(), Some(b"mod".as_slice()));
+        tx.open_subtree(b"child")
+            .unwrap()
+            .upsert(b"x", b"mod")
+            .unwrap();
+        assert_eq!(
+            tx.open_subtree(b"child")
+                .unwrap()
+                .get(b"x")
+                .unwrap()
+                .as_deref(),
+            Some(b"mod".as_slice())
+        );
         tx.commit().unwrap();
     }
-    assert_eq!(get(&subtree(&root(0), b"child").unwrap(), b"x").as_deref(), Some(b"mod".as_slice()));
+    assert_eq!(
+        get(&subtree(&root(0), b"child").unwrap(), b"x").as_deref(),
+        Some(b"mod".as_slice())
+    );
     {
         // nested: an inner one created within a created outer one
         let mut tx = ws.start_transaction(0).unwrap();
         let mut outer = tx.create_subtree(b"outer").unwrap();
         outer.upsert(b"od", b"hi").unwrap();
-        outer.create_subtree(b"inner").unwrap().upsert(b"deep", b"v").unwrap();
+        outer
+            .create_subtree(b"inner")
+            .unwrap()
+            .upsert(b"deep", b"v")
+            .unwrap();
         tx.commit().unwrap();
     }
     {
@@ -231,23 +266,41 @@ fn tree_handle_open_create_subtree_nested_multi_root() {
     {
         // several subtrees in one transaction
         let mut tx = ws.start_transaction(0).unwrap();
-        tx.create_subtree(b"m1").unwrap().upsert(b"p", b"10").unwrap();
-        tx.create_subtree(b"m2").unwrap().upsert(b"q", b"20").unwrap();
+        tx.create_subtree(b"m1")
+            .unwrap()
+            .upsert(b"p", b"10")
+            .unwrap();
+        tx.create_subtree(b"m2")
+            .unwrap()
+            .upsert(b"q", b"20")
+            .unwrap();
         tx.commit().unwrap();
     }
-    assert_eq!(get(&subtree(&root(0), b"m1").unwrap(), b"p").as_deref(), Some(b"10".as_slice()));
-    assert_eq!(get(&subtree(&root(0), b"m2").unwrap(), b"q").as_deref(), Some(b"20".as_slice()));
+    assert_eq!(
+        get(&subtree(&root(0), b"m1").unwrap(), b"p").as_deref(),
+        Some(b"10".as_slice())
+    );
+    assert_eq!(
+        get(&subtree(&root(0), b"m2").unwrap(), b"q").as_deref(),
+        Some(b"20".as_slice())
+    );
     {
         // multi-root: a subtree in root 5, apart from root 0
         let mut tx = ws.start_transaction(0).unwrap();
         tx.upsert(b"in0", b"x").unwrap();
         let mut r5 = tx.open_root(5).unwrap();
         r5.upsert(b"top", b"5data").unwrap();
-        r5.create_subtree(b"nested").unwrap().upsert(b"ik", b"iv").unwrap();
+        r5.create_subtree(b"nested")
+            .unwrap()
+            .upsert(b"ik", b"iv")
+            .unwrap();
         tx.commit().unwrap();
     }
     assert_eq!(get(&root(5), b"top").as_deref(), Some(b"5data".as_slice()));
-    assert_eq!(get(&subtree(&root(5), b"nested").unwrap(), b"ik").as_deref(), Some(b"iv".as_slice()));
+    assert_eq!(
+        get(&subtree(&root(5), b"nested").unwrap(), b"ik").as_deref(),
+        Some(b"iv".as_slice())
+    );
     assert_eq!(get(&root(0), b"in0").as_deref(), Some(b"x".as_slice()));
     assert!(get(&root(5), b"in0").is_none());
 }
@@ -268,19 +321,29 @@ fn first_class_subtree_values() {
         (b"two", b"2"),
     ]);
     commit(&mut |tx| {
-        for (k, v) in [(b"alpha".as_slice(), b"A"), (b"beta", b"B"), (b"zeta", b"Z")] {
+        for (k, v) in [
+            (b"alpha".as_slice(), b"A"),
+            (b"beta", b"B"),
+            (b"zeta", b"Z"),
+        ] {
             tx.upsert(k, v).unwrap();
         }
-        let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+        let mut edit = ws
+            .start_write_transaction(ws.create_temporary_tree().unwrap())
+            .unwrap();
         for (k, v) in &subkeys {
             edit.upsert(k, v).unwrap();
         }
-        tx.upsert_subtree(b"mid", &edit.get_tree().unwrap()).unwrap();
+        tx.upsert_subtree(b"mid", &edit.get_tree().unwrap())
+            .unwrap();
     });
     // (1) "mid" is a subtree, not a byte value; byte keys are not subtrees
     let root = ws.get_root(0).unwrap();
     assert_eq!(get(&root, b"alpha").as_deref(), Some(b"A".as_slice()));
-    assert!(get(&root, b"mid").is_none(), "a subtree is not a byte value");
+    assert!(
+        get(&root, b"mid").is_none(),
+        "a subtree is not a byte value"
+    );
     assert!(subtree(&root, b"mid").is_some());
     assert!(subtree(&root, b"alpha").is_none());
     assert_eq!(count_keys(&subtree(&root, b"mid").unwrap()), 3);
@@ -294,7 +357,15 @@ fn first_class_subtree_values() {
             assert_eq!(c.is_subtree().unwrap(), c.key() == b"mid");
             more = c.next().unwrap();
         }
-        assert_eq!(order, vec![b"alpha".to_vec(), b"beta".to_vec(), b"mid".to_vec(), b"zeta".to_vec()]);
+        assert_eq!(
+            order,
+            vec![
+                b"alpha".to_vec(),
+                b"beta".to_vec(),
+                b"mid".to_vec(),
+                b"zeta".to_vec()
+            ]
+        );
     }
     // (3) descend through the cursor and read the subtree: its keys
     {
@@ -307,7 +378,10 @@ fn first_class_subtree_values() {
             got.insert(sc.key().to_vec(), sc.value().unwrap().unwrap());
             more = sc.next().unwrap();
         }
-        let want: BTreeMap<Vec<u8>, Vec<u8>> = subkeys.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+        let want: BTreeMap<Vec<u8>, Vec<u8>> = subkeys
+            .iter()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect();
         assert_eq!(got, want);
     }
     drop(root);
@@ -318,12 +392,18 @@ fn first_class_subtree_values() {
     assert!(subtree(&root, b"mid").is_none());
     assert_eq!(get(&root, b"mid").as_deref(), Some(b"now-bytes".as_slice()));
     drop(root);
-    assert!(settled_objects(&db) < before, "the subtree's root and leaves are released");
+    assert!(
+        settled_objects(&db) < before,
+        "the subtree's root and leaves are released"
+    );
     // (5) a byte key made a subtree, then removed: that frees the subtree too
     commit(&mut |tx| {
-        let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+        let mut edit = ws
+            .start_write_transaction(ws.create_temporary_tree().unwrap())
+            .unwrap();
         edit.upsert(b"x", b"9").unwrap();
-        tx.upsert_subtree(b"alpha", &edit.get_tree().unwrap()).unwrap();
+        tx.upsert_subtree(b"alpha", &edit.get_tree().unwrap())
+            .unwrap();
     });
     assert!(subtree(&ws.get_root(0).unwrap(), b"alpha").is_some());
     let before = settled_objects(&db);
@@ -331,7 +411,10 @@ fn first_class_subtree_values() {
     let root = ws.get_root(0).unwrap();
     assert!(subtree(&root, b"alpha").is_none() && get(&root, b"alpha").is_none());
     drop(root);
-    assert!(settled_objects(&db) < before, "removing the key freed the subtree");
+    assert!(
+        settled_objects(&db) < before,
+        "removing the key freed the subtree"
+    );
 }
 
 #[test]
@@ -341,22 +424,34 @@ fn aborting_a_savepoint_undoes_writes_through_subtrees_opened_before_it() {
     let ws = db.start_write_session().unwrap();
     {
         let mut tx = ws.start_transaction(0).unwrap();
-        tx.create_subtree(b"sub").unwrap().upsert(b"before", b"1").unwrap();
+        tx.create_subtree(b"sub")
+            .unwrap()
+            .upsert(b"before", b"1")
+            .unwrap();
         tx.commit().unwrap();
     }
     let mut tx = ws.start_transaction(0).unwrap();
     {
         let mut sub = tx.open_subtree(b"sub").unwrap();
         sub.upsert(b"in-tx", b"2").unwrap();
-        sub.create_subtree(b"nested").unwrap().upsert(b"n1", b"3").unwrap();
+        sub.create_subtree(b"nested")
+            .unwrap()
+            .upsert(b"n1", b"3")
+            .unwrap();
     }
     {
         let mut sp = tx.sub_transaction().unwrap();
         {
             let mut sub = sp.open_subtree(b"sub").unwrap(); // the handle opened before
             sub.upsert(b"in-frame", b"4").unwrap();
-            sub.open_subtree(b"nested").unwrap().upsert(b"n2", b"5").unwrap(); // and one below it
-            sub.create_subtree(b"made-in-frame").unwrap().upsert(b"x", b"6").unwrap();
+            sub.open_subtree(b"nested")
+                .unwrap()
+                .upsert(b"n2", b"5")
+                .unwrap(); // and one below it
+            sub.create_subtree(b"made-in-frame")
+                .unwrap()
+                .upsert(b"x", b"6")
+                .unwrap();
         }
         sp.upsert(b"top-in-frame", b"7").unwrap();
         sp.abort().unwrap();
@@ -372,13 +467,19 @@ fn aborting_a_savepoint_undoes_writes_through_subtrees_opened_before_it() {
     assert!(tx.get(b"top-in-frame").unwrap().is_none());
     {
         let mut sp = tx.sub_transaction().unwrap();
-        sp.open_subtree(b"sub").unwrap().upsert(b"kept-by-commit", b"8").unwrap();
+        sp.open_subtree(b"sub")
+            .unwrap()
+            .upsert(b"kept-by-commit", b"8")
+            .unwrap();
         sp.commit().unwrap();
     }
     tx.commit().unwrap();
     let committed = subtree(&ws.get_root(0).unwrap(), b"sub").expect("a subtree");
     assert_eq!(count_keys(&committed), 4); // before, in-tx, nested, kept-by-commit
-    assert_eq!(get(&committed, b"kept-by-commit").as_deref(), Some(b"8".as_slice()));
+    assert_eq!(
+        get(&committed, b"kept-by-commit").as_deref(),
+        Some(b"8".as_slice())
+    );
     assert!(get(&committed, b"in-frame").is_none());
     assert_eq!(count_keys(&subtree(&committed, b"nested").unwrap()), 1);
 }
@@ -391,7 +492,10 @@ fn a_shared_subtree_outlives_the_write_session_it_was_taken_through() {
         let ws = db.start_write_session().unwrap();
         {
             let mut tx = ws.start_transaction(0).unwrap();
-            tx.create_subtree(b"sub").unwrap().upsert(b"inside", b"v").unwrap();
+            tx.create_subtree(b"sub")
+                .unwrap()
+                .upsert(b"inside", b"v")
+                .unwrap();
             tx.commit().unwrap();
         }
         let root = ws.get_root(0).unwrap();
@@ -422,9 +526,12 @@ fn a_subtree_whose_attach_is_refused_is_not_leaked() {
     let baseline = settled_objects(&db);
     let too_long = vec![b'k'; 2000];
     let big_tree = |ws: &big::WriteSession| {
-        let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+        let mut edit = ws
+            .start_write_transaction(ws.create_temporary_tree().unwrap())
+            .unwrap();
         for i in 0..500 {
-            edit.upsert(format!("key{i}").as_bytes(), &[b'v'; 300]).unwrap();
+            edit.upsert(format!("key{i}").as_bytes(), &[b'v'; 300])
+                .unwrap();
         }
         edit.get_tree().unwrap()
     };
@@ -441,7 +548,9 @@ fn a_subtree_whose_attach_is_refused_is_not_leaked() {
         let mut tx = ws.start_transaction(0).unwrap();
         let mut child = tx.create_subtree(&too_long).unwrap();
         for i in 0..500 {
-            child.upsert(format!("key{i}").as_bytes(), &[b'v'; 300]).unwrap();
+            child
+                .upsert(format!("key{i}").as_bytes(), &[b'v'; 300])
+                .unwrap();
         }
         assert!(tx.commit().is_err());
     }
@@ -450,7 +559,10 @@ fn a_subtree_whose_attach_is_refused_is_not_leaked() {
     let mut tx = ws.start_transaction(0).unwrap();
     tx.upsert(b"after", b"bytes").unwrap();
     tx.commit().unwrap();
-    assert_eq!(get(&ws.get_root(0).unwrap(), b"after").as_deref(), Some(b"bytes".as_slice()));
+    assert_eq!(
+        get(&ws.get_root(0).unwrap(), b"after").as_deref(),
+        Some(b"bytes".as_slice())
+    );
 }
 
 #[test]
@@ -459,7 +571,9 @@ fn aborting_a_savepoint_after_set_root_restores_the_subtrees_that_were_open() {
     let db = open(&temp);
     let ws = db.start_write_session().unwrap();
     let small = |salt: u8| {
-        let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+        let mut edit = ws
+            .start_write_transaction(ws.create_temporary_tree().unwrap())
+            .unwrap();
         for i in 0..20u8 {
             edit.upsert(&[b'k', i], &[salt, i]).unwrap();
         }
@@ -484,18 +598,29 @@ fn aborting_a_savepoint_after_set_root_restores_the_subtrees_that_were_open() {
     let b_before = rows(&subtree(&ws.get_root(0).unwrap(), b"b").unwrap());
     {
         let mut tx = ws.start_transaction(0).unwrap();
-        tx.open_subtree(b"a").unwrap().upsert(b"edit", b"of a").unwrap();
+        tx.open_subtree(b"a")
+            .unwrap()
+            .upsert(b"edit", b"of a")
+            .unwrap();
         {
             let mut frame = tx.sub_transaction().unwrap();
             // closes the handle on "a"
             drop(frame.primary().set_root(ws.get_root(0).unwrap()).unwrap());
-            frame.open_subtree(b"b").unwrap().upsert(b"edit", b"of b, thrown away").unwrap();
+            frame
+                .open_subtree(b"b")
+                .unwrap()
+                .upsert(b"edit", b"of b, thrown away")
+                .unwrap();
             frame.abort().unwrap();
         }
         tx.commit().unwrap();
     }
     let root = ws.get_root(0).unwrap();
-    assert_eq!(rows(&subtree(&root, b"b").unwrap()), b_before, "subtree 'b' is what it was");
+    assert_eq!(
+        rows(&subtree(&root, b"b").unwrap()),
+        b_before,
+        "subtree 'b' is what it was"
+    );
     assert_eq!(
         get(&subtree(&root, b"a").unwrap(), b"edit").as_deref(),
         Some(b"of a".as_slice()),
@@ -533,12 +658,17 @@ fn frames_and_editors_given_up_leak_nothing() {
                 if rng.below(3) == 0 {
                     frame.remove(k.as_bytes()).unwrap();
                 } else {
-                    frame.upsert(k.as_bytes(), &[rng.below(250) as u8; 60]).unwrap();
+                    frame
+                        .upsert(k.as_bytes(), &[rng.below(250) as u8; 60])
+                        .unwrap();
                 }
                 let s = format!("s{}", rng.below(600));
                 let mut sub = frame.open_subtree(b"sub").unwrap();
                 sub.upsert(s.as_bytes(), &[1; 3000]).unwrap(); // (a value outside the page)
-                sub.create_subtree(b"deeper").unwrap().upsert(s.as_bytes(), b"x").unwrap();
+                sub.create_subtree(b"deeper")
+                    .unwrap()
+                    .upsert(s.as_bytes(), b"x")
+                    .unwrap();
             }
             if depth > 0 {
                 churn(&mut frame, rng, depth - 1);
@@ -586,8 +716,14 @@ fn references_that_code_never_gives_back_are_given_back_once() {
             let mut tx = ws.start_transaction(0).unwrap();
             let mut frame = tx.sub_transaction().unwrap();
             for i in 0..500 {
-                frame.upsert(format!("row{}", i * 3 + round).as_bytes(), &[9; 3000]).unwrap();
-                frame.open_subtree(b"sub").unwrap().upsert(&[i as u8], b"x").unwrap();
+                frame
+                    .upsert(format!("row{}", i * 3 + round).as_bytes(), &[9; 3000])
+                    .unwrap();
+                frame
+                    .open_subtree(b"sub")
+                    .unwrap()
+                    .upsert(&[i as u8], b"x")
+                    .unwrap();
             }
             let mut inner = frame.sub_transaction().unwrap();
             inner.upsert(b"inner", b"1").unwrap();

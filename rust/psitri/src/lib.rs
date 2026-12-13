@@ -91,9 +91,7 @@ pub use engines::big::BigEngine;
 pub use merged_cursor::{EmptyCursor, MergedCursor};
 pub use transactions::{DeltaTransaction, Savepoint, TransientTransaction, TxError, MAX_KEY_SIZE};
 
-use adb::{
-    AbortableTransaction, KvEngine, MergeableCursor, OpenableDatabase, OpenableEngine,
-};
+use adb::{AbortableTransaction, KvEngine, MergeableCursor, OpenableDatabase, OpenableEngine};
 
 /// The traits, for `use psitri::prelude::*;` (their methods are what a caller
 /// calls on the role types).

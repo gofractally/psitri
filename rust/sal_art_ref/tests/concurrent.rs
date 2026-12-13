@@ -470,7 +470,10 @@ fn run(seed: u64, compactor: bool, secs: u64, max_ops: u64, readers: u64) -> Out
         assert_eq!(n, model.map.len() as u64, "{what}: keys removed at the end");
         tx.commit().unwrap();
         // (what the writer left to the release thread is applied first)
-        assert!(db.wait_for_releases(std::time::Duration::from_secs(60)), "{what}: releases pending");
+        assert!(
+            db.wait_for_releases(std::time::Duration::from_secs(60)),
+            "{what}: releases pending"
+        );
         assert_eq!(
             ws.total_allocated_objects(),
             0,

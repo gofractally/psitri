@@ -51,7 +51,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     psitri::EngineConfig::set_sync_mode(&mut config, SyncMode::None);
     let db = big::Database::open(&dir, OpenMode::CreateOrOpen, &config)?;
     // the read cache on: two pinned segments, the budget spent over a minute
-    db.set_read_cache_settings(ReadCacheSettings { enabled: true, window_sec: 60, pinned_cache_mb: 64 })?;
+    db.set_read_cache_settings(ReadCacheSettings {
+        enabled: true,
+        window_sec: 60,
+        pinned_cache_mb: 64,
+    })?;
 
     // the chain state to start from
     {
@@ -106,7 +110,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     for _ in 0..256 {
                         let r = rng(&mut s);
                         // nine reads in ten from a hot set of one key in a hundred
-                        let k = if r % 10 != 0 { (r >> 8) % (KEYS / 100) * 100 } else { (r >> 8) % KEYS };
+                        let k = if r % 10 != 0 {
+                            (r >> 8) % (KEYS / 100) * 100
+                        } else {
+                            (r >> 8) % KEYS
+                        };
                         let _ = head.get_point_with(&key(k), |_| {})?;
                     }
                     reads.fetch_add(256, Relaxed);

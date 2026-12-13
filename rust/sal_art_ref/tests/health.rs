@@ -36,7 +36,9 @@ fn key(i: u32) -> [u8; 12] {
 /// threshold of their kind (pinned or not, by the flag).
 fn compactable(cfg: &sal::RuntimeConfig, map: &[SegmentHealth]) -> usize {
     let thresholds = sal::CompactThresholds {
-        unpinned_bytes: sal::compact_threshold_bytes(cfg.compact_unpinned_unused_threshold_mb as u32),
+        unpinned_bytes: sal::compact_threshold_bytes(
+            cfg.compact_unpinned_unused_threshold_mb as u32,
+        ),
         pinned_bytes: sal::compact_threshold_bytes(cfg.compact_pinned_unused_threshold_mb as u32),
         cannot_grow_bytes: 0,
     };
@@ -82,7 +84,10 @@ fn segments_by_state_reclaimable_bytes_and_bytes_written() {
     let scratch = Scratch::new("health-segments");
     let db = open(&scratch.path().join("db"), false);
     let empty = db.health();
-    assert_eq!(empty.prior_shutdown, Some(sal::shutdown_record::PriorShutdown::Clean)); // new
+    assert_eq!(
+        empty.prior_shutdown,
+        Some(sal::shutdown_record::PriorShutdown::Clean)
+    ); // new
     assert!(!empty.compactor_running);
     assert_eq!(empty.sessions, 0);
     assert_eq!(empty.operations, [0; sal::SESSION_OPERATION_COUNT]);
@@ -120,14 +125,21 @@ fn segments_by_state_reclaimable_bytes_and_bytes_written() {
     assert_eq!(states(&full), full.segment_count);
     assert!(full.segment_count >= 1);
     assert_eq!(full.store_bytes, full.segment_count as u64 * SEGMENT_SIZE);
-    assert_eq!(full.store_bytes, db.allocator().segment_count() * SEGMENT_SIZE);
+    assert_eq!(
+        full.store_bytes,
+        db.allocator().segment_count() * SEGMENT_SIZE
+    );
     assert!(full.store_bytes >= KEYS as u64 * 4096);
-    assert!(full.bytes_written >= KEYS as u64 * 4096, "{}", full.bytes_written);
+    assert!(
+        full.bytes_written >= KEYS as u64 * 4096,
+        "{}",
+        full.bytes_written
+    );
     assert!(full.limit_bytes >= full.store_bytes);
     assert!(!full.cannot_grow);
     assert_eq!(full.sessions, 0); // the write session has ended
-    // pinned: what the provider handed out while a pinned cache is configured
-    // (a placement, by the flag); nothing is locked into memory unless asked
+                                  // pinned: what the provider handed out while a pinned cache is configured
+                                  // (a placement, by the flag); nothing is locked into memory unless asked
     let pinned_cache = sal_art_ref::default_config().max_pinned_cache_size_mb != 0;
     assert_eq!(full.segments_pinned != 0, pinned_cache);
     assert_eq!(full.mlock_failures, 0);
@@ -138,13 +150,19 @@ fn segments_by_state_reclaimable_bytes_and_bytes_written() {
     let n = db.health_segments(&mut map);
     assert_eq!(n, full.segment_count as usize);
     let live = map[..n].iter().filter(|s| s.flags & FLAG_FREE == 0);
-    assert_eq!(live.clone().map(|s| s.freed as u64).sum::<u64>(), full.reclaimable_bytes);
+    assert_eq!(
+        live.clone().map(|s| s.freed as u64).sum::<u64>(),
+        full.reclaimable_bytes
+    );
     assert_eq!(
         map[..n].iter().filter(|s| s.flags & FLAG_FREE != 0).count() as u32,
         full.segments_free
     );
     assert_eq!(
-        map[..n].iter().filter(|s| s.flags & FLAG_ACTIVE != 0).count() as u32,
+        map[..n]
+            .iter()
+            .filter(|s| s.flags & FLAG_ACTIVE != 0)
+            .count() as u32,
         full.segments_active
     );
     assert_eq!(
@@ -251,7 +269,10 @@ fn health_reads_no_segment() {
     assert_eq!(bytes as u64, before.store_bytes);
     // SAFETY: the mapping is this store's, nothing uses it meanwhile (no
     // session, no thread), and its access is restored below.
-    assert_eq!(unsafe { libc::mprotect(base.cast(), bytes, libc::PROT_NONE) }, 0);
+    assert_eq!(
+        unsafe { libc::mprotect(base.cast(), bytes, libc::PROT_NONE) },
+        0
+    );
     let during = reader.sample().unwrap();
     let direct = db.health();
     let mut map = vec![SegmentHealth::default(); before.segment_count as usize];
@@ -272,7 +293,12 @@ fn health_reads_no_segment() {
 
 /// `psitri_interop_gen --health <db> ro`: the figures as `name=value`, and
 /// the segment map.
-fn cpp_health(gen: &Path, db: &Path, log: &Path, what: &str) -> (Vec<(String, u64)>, Vec<SegmentHealth>) {
+fn cpp_health(
+    gen: &Path,
+    db: &Path,
+    log: &Path,
+    what: &str,
+) -> (Vec<(String, u64)>, Vec<SegmentHealth>) {
     let out = run_generator(gen, &["--health", db.to_str().unwrap(), "ro"], log, what);
     let mut fields = Vec::new();
     let mut map = Vec::new();
@@ -320,8 +346,14 @@ fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
             let c = cpp.iter().find(|(n, _)| n == name).unwrap().1;
             assert_eq!(value, c, "{what}: {name} read-only (Rust, C++)");
         }
-        assert!(h.address_space_asked_bytes >= h.store_bytes, "{what}: {h:?}");
-        assert!(h.address_space_granted_bytes >= h.store_bytes, "{what}: {h:?}");
+        assert!(
+            h.address_space_asked_bytes >= h.store_bytes,
+            "{what}: {h:?}"
+        );
+        assert!(
+            h.address_space_granted_bytes >= h.store_bytes,
+            "{what}: {h:?}"
+        );
     }
     let store = open(db, false);
     let rust = store.health();
@@ -354,38 +386,73 @@ fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
         // (The session rows' words at 200 and 208 are asserted at compile
         // time on each side: session_op_stats.hpp, health.rs.)
         ("segment_bytes", rust.segment_bytes),
-        ("compact_unpinned_threshold_bytes", rust.compact_unpinned_threshold_bytes),
-        ("compact_pinned_threshold_bytes", rust.compact_pinned_threshold_bytes),
+        (
+            "compact_unpinned_threshold_bytes",
+            rust.compact_unpinned_threshold_bytes,
+        ),
+        (
+            "compact_pinned_threshold_bytes",
+            rust.compact_pinned_threshold_bytes,
+        ),
         ("max_database_size_bytes", rust.max_database_size_bytes),
         ("syncs", rust.syncs),
         ("sync_padding_bytes", rust.sync_padding_bytes),
     ];
     for (name, value) in exact {
-        assert_eq!(value, cpp_of(name), "{what}: {name} (Rust, C++)\nRust: {rust:?}\nC++: {cpp:?}");
+        assert_eq!(
+            value,
+            cpp_of(name),
+            "{what}: {name} (Rust, C++)\nRust: {rust:?}\nC++: {cpp:?}"
+        );
     }
     // a store that was closed: clean for both (the C++ numbers clean 0)
-    assert_eq!(rust.prior_shutdown, Some(sal::shutdown_record::PriorShutdown::Clean));
+    assert_eq!(
+        rust.prior_shutdown,
+        Some(sal::shutdown_record::PriorShutdown::Clean)
+    );
     assert_eq!(cpp_of("prior_shutdown"), 0, "{what}");
     // the maps: the same states, and for what holds data the same freed bytes and age
     assert_eq!(rust_map.len(), cpp_map.len(), "{what}");
     for (seg, (r, c)) in rust_map.iter().zip(&cpp_map).enumerate() {
-        assert_eq!(r.flags & !2, c.flags & !2, "{what}: the state of segment {seg}");
+        assert_eq!(
+            r.flags & !2,
+            c.flags & !2,
+            "{what}: the state of segment {seg}"
+        );
         if r.flags & FLAG_FREE == 0 {
-            assert_eq!((r.freed, r.vage), (c.freed, c.vage), "{what}: segment {seg}");
+            assert_eq!(
+                (r.freed, r.vage),
+                (c.freed, c.vage),
+                "{what}: segment {seg}"
+            );
         }
     }
     // What each compactor would take: the same rule, each over its own map
     // (which segments are pinned is each implementation's own history: the
     // C++ pins only what it could lock into memory).
-    assert_eq!(rust.segments_compactable as usize, compactable(&cfg, &rust_map), "{what}");
+    assert_eq!(
+        rust.segments_compactable as usize,
+        compactable(&cfg, &rust_map),
+        "{what}"
+    );
     // (the C++ rule is `sal::qualifies` with both configured thresholds)
     let cpp_thresholds = sal::CompactThresholds {
-        unpinned_bytes: sal::compact_threshold_bytes(cfg.compact_unpinned_unused_threshold_mb as u32),
+        unpinned_bytes: sal::compact_threshold_bytes(
+            cfg.compact_unpinned_unused_threshold_mb as u32,
+        ),
         pinned_bytes: sal::compact_threshold_bytes(cfg.compact_pinned_unused_threshold_mb as u32),
         cannot_grow_bytes: 0,
     };
-    assert_eq!(cpp_of("compact_unpinned_threshold_bytes"), cpp_thresholds.unpinned_bytes, "{what}");
-    assert_eq!(cpp_of("compact_pinned_threshold_bytes"), cpp_thresholds.pinned_bytes, "{what}");
+    assert_eq!(
+        cpp_of("compact_unpinned_threshold_bytes"),
+        cpp_thresholds.unpinned_bytes,
+        "{what}"
+    );
+    assert_eq!(
+        cpp_of("compact_pinned_threshold_bytes"),
+        cpp_thresholds.pinned_bytes,
+        "{what}"
+    );
     let cpp_rule = cpp_map
         .iter()
         .enumerate()
@@ -416,7 +483,12 @@ fn both_implementations_report_the_same_health_of_a_store() {
     {
         let scratch = Scratch::new("health-interop-cpp");
         let dir = scratch.path();
-        run_generator(&gen, &[dir.to_str().unwrap(), "7", "churn"], dir, "the C++ writes a store");
+        run_generator(
+            &gen,
+            &[dir.to_str().unwrap(), "7", "churn"],
+            dir,
+            "the C++ writes a store",
+        );
         cpp_continue(&gen, dir, 71, "the C++ writes more");
         compare_health(&gen, &dir.join("db"), dir, "a store the C++ wrote");
         // and after the Rust has written to it

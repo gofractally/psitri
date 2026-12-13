@@ -96,7 +96,9 @@ const N_KEY: &[u8] = b"~n";
 
 fn env_u64(name: &str, fallback: u64) -> u64 {
     match std::env::var(name) {
-        Ok(v) if !v.is_empty() => v.parse().unwrap_or_else(|_| panic!("{name}={v}: not a number")),
+        Ok(v) if !v.is_empty() => v
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}={v}: not a number")),
         _ => fallback,
     }
 }
@@ -104,8 +106,10 @@ fn env_u64(name: &str, fallback: u64) -> u64 {
 /// C++ `mix`.
 fn mix(a: u64, b: u64, c: u64) -> u64 {
     let mut x = a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ b.wrapping_add(0xBF58_476D_1CE4_E5B9).wrapping_mul(0x94D0_49BB_1331_11EB)
-        ^ c.wrapping_add(0x2545_F491_4F6C_DD1D).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        ^ b.wrapping_add(0xBF58_476D_1CE4_E5B9)
+            .wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ c.wrapping_add(0x2545_F491_4F6C_DD1D)
+            .wrapping_mul(0xD6E8_FEB8_6659_FD93);
     x ^= x >> 31;
     x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x ^ (x >> 29)
@@ -169,7 +173,11 @@ fn publication(root: u32, k: u64, mut write: impl FnMut(&[u8], Option<&[u8]>)) {
                 (r >> 44) % 120
             } as usize;
             let v: Vec<u8> = (0..size)
-                .map(|j| ((r >> 36) as usize).wrapping_add(j * 7).wrapping_add(j >> 8) as u8)
+                .map(|j| {
+                    ((r >> 36) as usize)
+                        .wrapping_add(j * 7)
+                        .wrapping_add(j >> 8) as u8
+                })
                 .collect();
             write(&key, Some(&v));
         } else {
@@ -242,7 +250,10 @@ fn as_u64(value: Option<Vec<u8>>, key: &[u8]) -> u64 {
     match value {
         None => 0,
         Some(v) => u64::from_le_bytes(v.as_slice().try_into().unwrap_or_else(|_| {
-            panic!("bookkeeping key {} is not 8 bytes", String::from_utf8_lossy(key))
+            panic!(
+                "bookkeeping key {} is not 8 bytes",
+                String::from_utf8_lossy(key)
+            )
         })),
     }
 }
@@ -322,11 +333,18 @@ fn verify(rs: &big::ReadSession, when: &str, e: Expect) -> Summary {
                         && matches!(key.last(), Some(b'a' | b'b')),
                     "{when}: the top root has a key that is not a revision's"
                 );
-                assert!(c.is_subtree().unwrap(), "{when}: {} is not a subtree", text(&key));
+                assert!(
+                    c.is_subtree().unwrap(),
+                    "{when}: {} is not a subtree",
+                    text(&key)
+                );
                 // through this reader's own session
                 let mut sub = c.subtree_cursor().unwrap().unwrap();
-                let seq =
-                    version_of(&mut sub, lineage_of(&key), &format!("{when}: {}", text(&key)));
+                let seq = version_of(
+                    &mut sub,
+                    lineage_of(&key),
+                    &format!("{when}: {}", text(&key)),
+                );
                 out.held.push((key, seq));
             }
             ok = c.next().unwrap();
@@ -338,7 +356,10 @@ fn verify(rs: &big::ReadSession, when: &str, e: Expect) -> Summary {
                 want.push(rev_key(n, 'b'));
             }
             let same = want.len() == out.held.len()
-                && want.iter().zip(&out.held).all(|(want, held)| *want == held.0);
+                && want
+                    .iter()
+                    .zip(&out.held)
+                    .all(|(want, held)| *want == held.0);
             assert!(
                 same,
                 "{when}: the top root, at {} revisions, holds {} subtrees that are not those of \
@@ -355,7 +376,10 @@ fn verify(rs: &big::ReadSession, when: &str, e: Expect) -> Summary {
             return None;
         }
         let place = format!("{when}: fork {root}");
-        assert!(c.is_subtree().unwrap(), "{place} holds a value where its subtree was");
+        assert!(
+            c.is_subtree().unwrap(),
+            "{place} holds a value where its subtree was"
+        );
         // through this reader's own session
         let mut sub = c.subtree_cursor().unwrap().unwrap();
         Some(version_of(&mut sub, ROOT_A, &place))
@@ -371,7 +395,11 @@ fn verify(rs: &big::ReadSession, when: &str, e: Expect) -> Summary {
     }
     if e.roots_ahead {
         for (key, seq) in &out.held {
-            let root = if lineage_of(key) == ROOT_A { out.seq_a } else { out.seq_b };
+            let root = if lineage_of(key) == ROOT_A {
+                out.seq_a
+            } else {
+                out.seq_b
+            };
             assert!(
                 *seq <= root,
                 "{when}: {} holds a version its root has not published",
@@ -518,7 +546,8 @@ impl<'a> Workload<'a> {
                 if n % every == 0 {
                     let mut tx = wc.start_transaction(fork).unwrap();
                     // (the tree taken is a temporary, gone once it is stored)
-                    tx.upsert_subtree(b"x", &take(ROOT_A, n / every + fork as u64)).unwrap();
+                    tx.upsert_subtree(b"x", &take(ROOT_A, n / every + fork as u64))
+                        .unwrap();
                     tx.upsert(N_KEY, &u64_bytes(n)).unwrap();
                     tx.commit().unwrap();
                 }
@@ -557,7 +586,10 @@ impl<'a> Workload<'a> {
             if let Some(ack) = &self.ack {
                 // (unbuffered: in the page cache when `write` returns, which is
                 // what survives the kill of a process)
-                ack.lock().unwrap().write_all(&u64_bytes(n)).expect("cannot report a revision");
+                ack.lock()
+                    .unwrap()
+                    .write_all(&u64_bytes(n))
+                    .expect("cannot report a revision");
             }
             self.revisions.fetch_add(1, SeqCst);
             throttle(self.db);
@@ -596,7 +628,9 @@ impl<'a> Workload<'a> {
                 .map(|root| scope.spawn(move || self.write(root, publications)))
                 .collect();
             let collector = scope.spawn(|| self.collect());
-            let readers: Vec<_> = (0..reader_count).map(|_| scope.spawn(|| self.read())).collect();
+            let readers: Vec<_> = (0..reader_count)
+                .map(|_| scope.spawn(|| self.read()))
+                .collect();
             body(Running {
                 w: self,
                 writers,
@@ -695,7 +729,8 @@ fn isolate_and_release(db: &big::Database) {
     // Two forks of one lineage: x takes the version root a is at, y a later one.
     in_session(db, |ws| {
         let mut tx = ws.start_transaction(FORK_X).unwrap();
-        tx.upsert_subtree(b"x", &ws.get_root(ROOT_A).unwrap()).unwrap();
+        tx.upsert_subtree(b"x", &ws.get_root(ROOT_A).unwrap())
+            .unwrap();
         tx.upsert(b"own", b"fork x").unwrap();
         tx.commit().unwrap();
     });
@@ -735,7 +770,8 @@ fn isolate_and_release(db: &big::Database) {
     }
     in_session(db, |ws| {
         let mut tx = ws.start_transaction(FORK_Y).unwrap();
-        tx.upsert_subtree(b"x", &ws.get_root(ROOT_A).unwrap()).unwrap();
+        tx.upsert_subtree(b"x", &ws.get_root(ROOT_A).unwrap())
+            .unwrap();
         tx.upsert(b"own", b"fork y").unwrap();
         tx.commit().unwrap();
     });
@@ -765,7 +801,10 @@ fn isolate_and_release(db: &big::Database) {
         roots_ahead: false,
     };
     let mut now = verify_now(db, "after root a moved on and was emptied", behind);
-    assert!(now.held == start.held, "a held subtree changed after its root was emptied");
+    assert!(
+        now.held == start.held,
+        "a held subtree changed after its root was emptied"
+    );
     assert!(now.seq_a == 0, "root a is not empty");
     assert!(
         now.x == Some(start.seq_a) && now.y == Some(start.seq_a + 30),
@@ -782,20 +821,33 @@ fn isolate_and_release(db: &big::Database) {
                 tx.primary().set_root(big::Tree::default()).unwrap(); // the whole fork
             } else {
                 // only the subtree
-                assert!(tx.remove(b"x").unwrap() == 0, "fork y has no subtree to remove");
+                assert!(
+                    tx.remove(b"x").unwrap() == 0,
+                    "fork y has no subtree to remove"
+                );
             }
             tx.commit().unwrap();
         });
         now = verify_now(db, &format!("after fork {fork} was dropped"), behind);
-        assert!(now.held == start.held, "a held subtree changed when a fork was dropped");
+        assert!(
+            now.held == start.held,
+            "a held subtree changed when a fork was dropped"
+        );
         assert!(
             now.x.is_none()
-                && if fork == FORK_Y { now.y.is_none() } else { now.y == Some(start.seq_a + 30) },
+                && if fork == FORK_Y {
+                    now.y.is_none()
+                } else {
+                    now.y == Some(start.seq_a + 30)
+                },
             "dropping a fork did not leave the other as it was"
         );
         settled(db, &format!("after fork {fork} was dropped"));
         let after = objects(db);
-        assert!(after < before, "dropping a fork released nothing ({before} then {after})");
+        assert!(
+            after < before,
+            "dropping a fork released nothing ({before} then {after})"
+        );
         before = after;
     }
 
@@ -811,12 +863,18 @@ fn isolate_and_release(db: &big::Database) {
         let key = left.remove(at).0;
         in_session(db, |ws| {
             let mut tx = ws.start_transaction(TOP_ROOT).unwrap();
-            assert!(tx.remove(&key).unwrap() == 0, "a held subtree is not there to remove");
+            assert!(
+                tx.remove(&key).unwrap() == 0,
+                "a held subtree is not there to remove"
+            );
             tx.commit().unwrap();
         });
         let when = format!("after {} was removed", text(&key));
         now = verify_now(db, &when, partial);
-        assert!(now.held == left, "removing one subtree changed which others are held");
+        assert!(
+            now.held == left,
+            "removing one subtree changed which others are held"
+        );
         if left.len() % 4 == 0 {
             settled(db, &when);
         }
@@ -830,7 +888,10 @@ fn isolate_and_release(db: &big::Database) {
     });
     settled(db, "after the last holder was removed");
     let at_end = objects(db);
-    assert!(at_end == 0, "{at_end} objects are allocated after every root was dropped");
+    assert!(
+        at_end == 0,
+        "{at_end} objects are allocated after every root was dropped"
+    );
 }
 
 /// What the parent compares across a close: a hash of the summary (C++
@@ -873,7 +934,8 @@ fn audit_copy(dir: &Path) {
                 tree.snapshot_cursor().unwrap().seek_begin().unwrap(),
                 "the audit: root {root} is empty"
             );
-            tx.upsert_subtree(format!("root/{root}").as_bytes(), &tree).unwrap();
+            tx.upsert_subtree(format!("root/{root}").as_bytes(), &tree)
+                .unwrap();
         }
         tx.commit().unwrap();
     }
@@ -885,7 +947,10 @@ fn audit_copy(dir: &Path) {
     let stats = read.root(AUDIT_ROOT).unwrap().stats().unwrap();
     let reachable: u64 = stats.objects.iter().sum();
     let allocated = read.allocator().control_blocks().total_allocations();
-    assert_eq!(allocated, with_all, "the audit: the object count across the close");
+    assert_eq!(
+        allocated, with_all,
+        "the audit: the object count across the close"
+    );
     assert!(
         allocated == reachable,
         "the audit: {allocated} objects are allocated, the roots reach {reachable} ({stats:?})"
@@ -926,10 +991,15 @@ fn kill_this_process() -> ! {
 
 /// C++ `small_tree`.
 fn small_tree(ws: &big::WriteSession, gen: u64) -> big::Tree {
-    let mut wt = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+    let mut wt = ws
+        .start_write_transaction(ws.create_temporary_tree().unwrap())
+        .unwrap();
     for j in 0..40usize {
-        wt.upsert(format!("sub/{j}").as_bytes(), &vec![b'a' + (gen % 26) as u8; 10 + j * 5])
-            .unwrap();
+        wt.upsert(
+            format!("sub/{j}").as_bytes(),
+            &vec![b'a' + (gen % 26) as u8; 10 + j * 5],
+        )
+        .unwrap();
     }
     wt.get_tree().unwrap()
 }
@@ -942,7 +1012,8 @@ fn readers_descend(dir: &Path) {
         let ws = db.start_write_session().unwrap();
         let mut tx = ws.start_transaction(0).unwrap();
         for j in 0..SUBTREES {
-            tx.upsert_subtree(format!("s/{}", 100 + j).as_bytes(), &small_tree(&ws, j)).unwrap();
+            tx.upsert_subtree(format!("s/{}", 100 + j).as_bytes(), &small_tree(&ws, j))
+                .unwrap();
         }
         tx.commit().unwrap();
     }
@@ -1017,7 +1088,9 @@ fn child() {
             let db = big::Database::open(&dir, OpenMode::CreateOnly, &cfg).unwrap();
             {
                 let w = Workload::new(&db, None);
-                w.run(publications(), 2, |running| running.finish(publications() / 4));
+                w.run(publications(), 2, |running| {
+                    running.finish(publications() / 4)
+                });
                 assert!(
                     w.published[0].load(SeqCst) == publications()
                         && w.published[1].load(SeqCst) == publications(),
@@ -1038,7 +1111,9 @@ fn child() {
             let db = big::Database::open(&dir, OpenMode::CreateOnly, &cfg).unwrap();
             {
                 let w = Workload::new(&db, None);
-                w.run(publications(), 2, |running| running.finish(publications() / 4));
+                w.run(publications(), 2, |running| {
+                    running.finish(publications() / 4)
+                });
             }
             let summary = verify_now(&db, "before the close", WHOLE);
             report(&scratch, &summary, settled(&db, "before the close"));
@@ -1095,7 +1170,10 @@ fn child() {
                 while w.revisions.load(SeqCst) < die_at {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                assert!(w.writers_running.load(SeqCst) == 2, "a writer ended before the death");
+                assert!(
+                    w.writers_running.load(SeqCst) == 2,
+                    "a writer ended before the death"
+                );
                 kill_this_process()
             })
         }
@@ -1166,7 +1244,13 @@ fn run_child(scratch: &Path, stage: &str, env: &[(&str, u64)], timeout_s: u64) -
     let log = std::fs::File::create(&log_path).unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", "child", "--ignored", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            "child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("STS_STAGE", stage)
         .env("STS_DIR", scratch)
         .stdin(Stdio::null())
@@ -1196,7 +1280,10 @@ fn run_child(scratch: &Path, stage: &str, env: &[(&str, u64)], timeout_s: u64) -
     );
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     // (the harness's "test child ... " may stand before a note)
-    for note in log.lines().filter_map(|l| l.find("subtree sessions: ").map(|at| &l[at..])) {
+    for note in log
+        .lines()
+        .filter_map(|l| l.find("subtree sessions: ").map(|at| &l[at..]))
+    {
         eprintln!("{note}");
     }
     (failure, log)
@@ -1243,8 +1330,14 @@ fn large_engine_subtrees_taken_from_other_sessions_roots_are_there_after_a_clean
         std::fs::remove_file(scratch.join("report")).unwrap();
         require_child(scratch, "reopen", &[("STS_PASS", pass)], 300);
         let after = read_report(scratch);
-        assert_eq!(after.0, before.0, "pass {pass}: what the store holds across a clean close");
-        assert_eq!(after.1, before.1, "pass {pass}: the object count across a clean close");
+        assert_eq!(
+            after.0, before.0,
+            "pass {pass}: what the store holds across a clean close"
+        );
+        assert_eq!(
+            after.1, before.1,
+            "pass {pass}: the object count across a clean close"
+        );
         assert!(big::Database::closed_cleanly(&dir));
     }
 }
@@ -1258,9 +1351,16 @@ fn large_engine_subtrees_taken_from_other_sessions_roots_survive_the_death_of_th
     let deaths = env_u64("STS_DEATHS", 2).min(3); // (MAX_SEQ)
     let mut acknowledged = 0; // revisions whose commit returned, over all lives
     for life in 0..deaths {
-        let (failure, log) =
-            run_child(scratch, "death", &[("STS_LIFE", life), ("STS_ACKNOWLEDGED", acknowledged)], 300);
-        assert!(failure == "the child died of signal 9", "life {life}: {failure:?}\n{log}");
+        let (failure, log) = run_child(
+            scratch,
+            "death",
+            &[("STS_LIFE", life), ("STS_ACKNOWLEDGED", acknowledged)],
+            300,
+        );
+        assert!(
+            failure == "the child died of signal 9",
+            "life {life}: {failure:?}\n{log}"
+        );
         acknowledged = acknowledged.max(acknowledged_in(scratch));
         assert!(acknowledged > 0);
         assert!(!big::Database::closed_cleanly(&dir));

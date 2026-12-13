@@ -59,7 +59,8 @@ fn env_number(name: &str, default: u64) -> u64 {
 #[test]
 fn the_handles_cross_threads_as_the_node_moves_them() {
     let temp = Scratch::new("threads-handles");
-    let db = big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
+    let db =
+        big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
 
     // A write session made here, used on another thread (the node's cache
     // root has a writer thread with a session of its own), and given back.
@@ -87,10 +88,16 @@ fn the_handles_cross_threads_as_the_node_moves_them() {
                 let mut c = rs.borrow_cursor(&shared).unwrap();
                 assert!(c.seek_begin().unwrap());
                 assert_eq!(c.key(), b"made on");
-                assert_eq!(c.value().unwrap().as_deref(), Some(&b"the writer thread"[..]));
+                assert_eq!(
+                    c.value().unwrap().as_deref(),
+                    Some(&b"the writer thread"[..])
+                );
                 // adopted: a tree of this thread's session
                 let tree = rs.adopt(&shared).unwrap();
-                assert_eq!(tree.get(b"made on").unwrap().as_deref(), Some(&b"the writer thread"[..]));
+                assert_eq!(
+                    tree.get(b"made on").unwrap().as_deref(),
+                    Some(&b"the writer thread"[..])
+                );
             });
         }
     });
@@ -130,7 +137,10 @@ fn the_handles_cross_threads_as_the_node_moves_them() {
             edit.upsert(b"added on a third thread", b"x").unwrap();
         });
         for i in 0..500u32 {
-            assert_eq!(tree.get(&i.to_be_bytes()).unwrap().as_deref(), Some(&[i as u8; 40][..]));
+            assert_eq!(
+                tree.get(&i.to_be_bytes()).unwrap().as_deref(),
+                Some(&[i as u8; 40][..])
+            );
         }
     });
     let edited = edit.get_tree().unwrap();
@@ -150,7 +160,8 @@ fn counter(value: Option<Vec<u8>>) -> u64 {
 #[test]
 fn a_second_writer_waits_for_the_first() {
     let temp = Scratch::new("threads-wait");
-    let db = big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
+    let db =
+        big::Database::open(temp.path(), OpenMode::CreateOnly, &config(SyncMode::None)).unwrap();
     let ws = db.start_write_session().unwrap();
 
     // The rule for one thread: asking for a root this thread is writing is an
@@ -160,14 +171,29 @@ fn a_second_writer_waits_for_the_first() {
         let other = db.start_write_session().unwrap();
         let started = Instant::now();
         let a = ws.start_transaction(0).unwrap();
-        assert!(matches!(ws.start_transaction(0), Err(Error::InvalidArgument(_))));
-        assert!(matches!(other.start_transaction(0), Err(Error::InvalidArgument(_))));
-        assert!(matches!(ws.try_start_transaction(0), Err(Error::InvalidArgument(_))));
-        assert!(matches!(other.set_root(0, &big::Tree::default()), Err(Error::InvalidArgument(_))));
+        assert!(matches!(
+            ws.start_transaction(0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            other.start_transaction(0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ws.try_start_transaction(0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            other.set_root(0, &big::Tree::default()),
+            Err(Error::InvalidArgument(_))
+        ));
         let mut b = other.start_transaction(1).unwrap();
         assert!(matches!(b.open_root(0), Err(Error::InvalidArgument(_))));
         assert!(matches!(b.try_open_root(0), Err(Error::InvalidArgument(_))));
-        assert!(started.elapsed() < Duration::from_secs(5), "one of them waited");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "one of them waited"
+        );
         drop(a);
         // free again: the other session gets it
         b.open_root(0).unwrap().upsert(b"k", b"v").unwrap();
@@ -197,7 +223,10 @@ fn a_second_writer_waits_for_the_first() {
                 tx.commit().unwrap();
             });
             held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-            assert!(matches!(ws.try_start_transaction(5), Err(Error::InvalidArgument(_))));
+            assert!(matches!(
+                ws.try_start_transaction(5),
+                Err(Error::InvalidArgument(_))
+            ));
             // readers do not wait for the writer, and see the root as committed
             let rs = db.start_read_session().unwrap();
             assert!(rs.get_root(5).unwrap().get(b"who").unwrap().is_none());
@@ -227,7 +256,10 @@ fn a_second_writer_waits_for_the_first() {
                     let session = db.start_write_session().unwrap();
                     barrier.wait();
                     for round in 0..rounds {
-                        assert!(Instant::now() < deadline, "the writers did not finish in time");
+                        assert!(
+                            Instant::now() < deadline,
+                            "the writers did not finish in time"
+                        );
                         let mut tx = session.start_transaction(9).unwrap();
                         let n = counter(tx.get(b"count").unwrap());
                         if round % 16 == t {
@@ -335,7 +367,10 @@ struct Shared {
 }
 impl Shared {
     fn announce(&self, root: u32, version: u64, model: &Model) {
-        self.digests.lock().unwrap().insert((root, version), Digest::of(model));
+        self.digests
+            .lock()
+            .unwrap()
+            .insert((root, version), Digest::of(model));
     }
     fn hand_over(&self, published: Published) {
         let mut handed = self.handed.lock().unwrap();
@@ -454,7 +489,9 @@ fn write_local(db: &big::Database, shared: &Shared, seed: u64) -> Model {
     let mut version = ws.get_root_versioned(LOCAL).unwrap().1;
     let mut commits = 0;
     while !shared.done(commits) {
-        let mut edit = ws.start_write_transaction(ws.get_root(LOCAL).unwrap()).unwrap();
+        let mut edit = ws
+            .start_write_transaction(ws.get_root(LOCAL).unwrap())
+            .unwrap();
         for _ in 0..1 + rng.below(25) {
             let key = stress_key(&mut rng);
             if rng.below(3) != 0 {
@@ -462,13 +499,18 @@ fn write_local(db: &big::Database, shared: &Shared, seed: u64) -> Model {
                 edit.upsert(&key, &value).unwrap();
                 model.insert(key, value);
             } else {
-                assert_eq!(edit.remove(&key).unwrap() == 0, model.remove(&key).is_some());
+                assert_eq!(
+                    edit.remove(&key).unwrap() == 0,
+                    model.remove(&key).is_some()
+                );
             }
         }
         if rng.below(60) == 0 {
             // the cache root's `clear()`
             drop(edit);
-            edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+            edit = ws
+                .start_write_transaction(ws.create_temporary_tree().unwrap())
+                .unwrap();
             model.clear();
         }
         let tree = edit.get_tree().unwrap();
@@ -513,9 +555,14 @@ fn write_owned(db: &big::Database, shared: &Shared, seed: u64) -> Model {
                 _ => {
                     let mut upper = key.clone();
                     upper.push(b'9');
-                    let doomed: Vec<Vec<u8>> =
-                        next.range(key.clone()..upper.clone()).map(|(k, _)| k.clone()).collect();
-                    assert_eq!(tx.remove_range_counted(&key, &upper).unwrap(), doomed.len() as u64);
+                    let doomed: Vec<Vec<u8>> = next
+                        .range(key.clone()..upper.clone())
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    assert_eq!(
+                        tx.remove_range_counted(&key, &upper).unwrap(),
+                        doomed.len() as u64
+                    );
                     for k in doomed {
                         next.remove(&k);
                     }
@@ -571,7 +618,9 @@ fn read(db: &big::Database, shared: &Shared, seed: u64, reader: u64) {
                         .lock()
                         .unwrap()
                         .get(&(root, version))
-                        .unwrap_or_else(|| panic!("commit {version} of root {root} was never announced")),
+                        .unwrap_or_else(|| {
+                            panic!("commit {version} of root {root} was never announced")
+                        }),
                 };
                 assert_eq!(got, expected, "root {root} at commit {version}");
                 shared.counts.committed_reads.fetch_add(1, Relaxed);
@@ -599,18 +648,26 @@ fn read(db: &big::Database, shared: &Shared, seed: u64, reader: u64) {
                     );
                 }
                 shared.counts.shared_reads.fetch_add(1, Relaxed);
-                shared.counts.entries_read.fetch_add(2 * published.model.len() as u64, Relaxed);
+                shared
+                    .counts
+                    .entries_read
+                    .fetch_add(2 * published.model.len() as u64, Relaxed);
             }
             // a writer's changes kept aside, merged over the tree they are on
             4 => {
                 let Some(pending) = pick(&shared.pending, &mut rng) else {
                     continue;
                 };
-                let merged =
-                    MergedCursor::new(pending.changes.clone(), rs.borrow_cursor(&pending.base).unwrap());
+                let merged = MergedCursor::new(
+                    pending.changes.clone(),
+                    rs.borrow_cursor(&pending.base).unwrap(),
+                );
                 require_same_scan(merged, &pending.merged);
                 shared.counts.pending_reads.fetch_add(1, Relaxed);
-                shared.counts.entries_read.fetch_add(2 * pending.merged.len() as u64, Relaxed);
+                shared
+                    .counts
+                    .entries_read
+                    .fetch_add(2 * pending.merged.len() as u64, Relaxed);
             }
             // changes of this reader's own over a shared tree (a query's
             // subjective writes): a `DeltaStore` made and read on this thread
@@ -637,24 +694,37 @@ fn read(db: &big::Database, shared: &Shared, seed: u64, reader: u64) {
                     let probe = stress_key(&mut rng);
                     let found = merged.lower_bound(&probe).unwrap();
                     let expected = model.range(probe.clone()..).next();
-                    assert_eq!(found.then(|| merged.key().to_vec()), expected.map(|(k, _)| k.clone()));
+                    assert_eq!(
+                        found.then(|| merged.key().to_vec()),
+                        expected.map(|(k, _)| k.clone())
+                    );
                     if found {
                         assert_eq!(merged.value().unwrap(), expected.map(|(_, v)| v.clone()));
                     }
                     let found = merged.upper_bound(&probe).unwrap();
                     let expected = model.range(..=probe.clone()).next_back();
-                    assert_eq!(found.then(|| merged.key().to_vec()), expected.map(|(k, _)| k.clone()));
+                    assert_eq!(
+                        found.then(|| merged.key().to_vec()),
+                        expected.map(|(k, _)| k.clone())
+                    );
                     assert_eq!(merged.get(&probe).unwrap(), model.get(&probe).cloned());
                 }
                 require_same_scan(merged, &model);
                 shared.counts.own_delta_reads.fetch_add(1, Relaxed);
-                shared.counts.entries_read.fetch_add(2 * model.len() as u64, Relaxed);
+                shared
+                    .counts
+                    .entries_read
+                    .fetch_add(2 * model.len() as u64, Relaxed);
             }
         }
         // a tree kept from before still shows what it showed
         if kept.len() > 6 || (!kept.is_empty() && rng.below(8) == 0) {
             let (tree, expected) = kept.pop_front().unwrap();
-            assert_eq!(Digest::of_cursor(tree.snapshot_cursor().unwrap()), expected, "a kept tree changed");
+            assert_eq!(
+                Digest::of_cursor(tree.snapshot_cursor().unwrap()),
+                expected,
+                "a kept tree changed"
+            );
         }
     }
 }
@@ -676,9 +746,9 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 fn fnv1a64(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)
+    })
 }
 /// The generator's "expected" file for flat roots.
 fn write_expected(file: &Path, roots: &BTreeMap<u32, Model>) {
@@ -704,12 +774,23 @@ fn cpp_verify(dir: &Path, roots: &BTreeMap<u32, Model>, what: &str) -> Option<(u
     write_expected(&expected, roots);
     let out = run_generator(
         &gen,
-        &["--verify", dir.join("db").to_str().unwrap(), expected.to_str().unwrap()],
+        &[
+            "--verify",
+            dir.join("db").to_str().unwrap(),
+            expected.to_str().unwrap(),
+        ],
         &dir.join("log"),
         what,
     );
-    let line = out.lines().find(|l| l.starts_with("objects ")).expect("an object count");
-    let counts: Vec<u64> = line.split(' ').skip(1).map(|n| n.parse().unwrap()).collect();
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("objects "))
+        .expect("an object count");
+    let counts: Vec<u64> = line
+        .split(' ')
+        .skip(1)
+        .map(|n| n.parse().unwrap())
+        .collect();
     Some((counts[0], counts[1]))
 }
 
@@ -786,8 +867,7 @@ fn writers_readers_and_the_compactor() {
         assert!(c.committed_reads.load(Relaxed) > 0 && c.shared_reads.load(Relaxed) > 0);
 
         // What is there in the end is what the writers say.
-        let roots: BTreeMap<u32, Model> =
-            [TOP, LOCAL, OWNED].into_iter().zip(models).collect();
+        let roots: BTreeMap<u32, Model> = [TOP, LOCAL, OWNED].into_iter().zip(models).collect();
         {
             let rs = db.start_read_session().unwrap();
             for (root, model) in &roots {
@@ -807,7 +887,8 @@ fn writers_readers_and_the_compactor() {
         {
             let ws = db.start_write_session().unwrap();
             let mut tx = ws.start_transaction(TOP).unwrap();
-            tx.remove_range_counted(b"", psitri::ABOVE_EVERY_KEY).unwrap();
+            tx.remove_range_counted(b"", psitri::ABOVE_EVERY_KEY)
+                .unwrap();
             tx.commit().unwrap();
             ws.set_root(LOCAL, &big::Tree::default()).unwrap();
             let mut tx = ws.start_transaction(OWNED).unwrap();
@@ -816,8 +897,10 @@ fn writers_readers_and_the_compactor() {
         }
         assert_eq!(settled_objects(&db), 0, "seed {seed}");
         db.close().unwrap();
-        let empty: BTreeMap<u32, Model> =
-            [TOP, LOCAL, OWNED].into_iter().map(|r| (r, Model::new())).collect();
+        let empty: BTreeMap<u32, Model> = [TOP, LOCAL, OWNED]
+            .into_iter()
+            .map(|r| (r, Model::new()))
+            .collect();
         if let Some(counts) = cpp_verify(dir, &empty, "after everything was removed") {
             assert_eq!(counts, (0, 0), "seed {seed}");
         }

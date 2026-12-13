@@ -24,9 +24,15 @@ fn key(i: u64) -> Vec<u8> {
 }
 fn value(rng: &mut Rng) -> Vec<u8> {
     // some in the page, some outside it
-    let len = if rng.below(8) == 0 { 3000 } else { 1 + rng.below(40) };
+    let len = if rng.below(8) == 0 {
+        3000
+    } else {
+        1 + rng.below(40)
+    };
     let salt = rng.next();
-    (0..len).map(|i| (i.wrapping_mul(31) ^ salt) as u8).collect()
+    (0..len)
+        .map(|i| (i.wrapping_mul(31) ^ salt) as u8)
+        .collect()
 }
 fn contents(tx: &big::Transaction) -> Model {
     let mut out = Model::new();
@@ -107,7 +113,11 @@ fn a_block_of_transactions_each_kept_or_given_up() {
                 for _ in 0..12 {
                     frame_of(&mut tx, &mut model, &mut rng, 3);
                 }
-                assert_eq!(committed(&db), at_start, "seed {seed}: nothing is seen before the commit");
+                assert_eq!(
+                    committed(&db),
+                    at_start,
+                    "seed {seed}: nothing is seen before the commit"
+                );
                 if block == 1 {
                     tx.abort().unwrap();
                     model = at_start;
@@ -120,7 +130,11 @@ fn a_block_of_transactions_each_kept_or_given_up() {
             db.close().unwrap();
         }
         let db = open(&temp, OpenMode::OpenExisting, SyncMode::None);
-        assert_eq!(committed(&db), model, "seed {seed}: after a close and an open");
+        assert_eq!(
+            committed(&db),
+            model,
+            "seed {seed}: after a close and an open"
+        );
     }
 }
 
@@ -174,7 +188,9 @@ fn a_frame_gives_up_a_nested_tree_and_a_replaced_root_too() {
     let ws = db.start_write_session().unwrap();
     // a tree to nest, built aside
     let nested = {
-        let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+        let mut edit = ws
+            .start_write_transaction(ws.create_temporary_tree().unwrap())
+            .unwrap();
         edit.upsert(b"inner", b"1").unwrap();
         edit.get_tree().unwrap()
     };
@@ -187,11 +203,17 @@ fn a_frame_gives_up_a_nested_tree_and_a_replaced_root_too() {
         frame.abort().unwrap();
     }
     assert_eq!(tx.get(b"plain").unwrap().as_deref(), Some(b"p".as_slice()));
-    assert!(tx.get_any(b"tree").unwrap().is_none(), "the nested tree went with the frame");
+    assert!(
+        tx.get_any(b"tree").unwrap().is_none(),
+        "the nested tree went with the frame"
+    );
     {
         // the whole working tree replaced inside a frame that is given up
         let mut frame = tx.sub_transaction().unwrap();
-        let displaced = frame.primary().set_root(ws.create_temporary_tree().unwrap()).unwrap();
+        let displaced = frame
+            .primary()
+            .set_root(ws.create_temporary_tree().unwrap())
+            .unwrap();
         assert!(frame.get(b"plain").unwrap().is_none());
         drop(displaced);
         frame.abort().unwrap();
@@ -209,7 +231,10 @@ fn a_frame_gives_up_a_nested_tree_and_a_replaced_root_too() {
     assert!(c.lower_bound(b"tree").unwrap());
     assert!(c.is_subtree().unwrap());
     let inner = c.subtree_cursor().unwrap().expect("a nested tree");
-    assert_eq!(inner.get(b"inner").unwrap().as_deref(), Some(b"1".as_slice()));
+    assert_eq!(
+        inner.get(b"inner").unwrap().as_deref(),
+        Some(b"1".as_slice())
+    );
 }
 
 #[test]
@@ -230,7 +255,10 @@ fn a_frame_left_open_when_the_transaction_ends_does_nothing() {
         let mut deeper = frame.sub_transaction().unwrap();
         deeper.upsert(b"c", b"3").unwrap();
     }
-    assert_eq!(committed(&db), Model::from([(b"a".to_vec(), b"1".to_vec())]));
+    assert_eq!(
+        committed(&db),
+        Model::from([(b"a".to_vec(), b"1".to_vec())])
+    );
     // the root is free again: the next transaction starts at once
     let mut tx = ws.start_transaction(0).unwrap();
     tx.upsert(b"d", b"4").unwrap();
@@ -250,7 +278,10 @@ fn the_sync_of_one_commit_is_the_callers() {
     tx.upsert(b"flushed", b"1").unwrap();
     tx.commit().unwrap();
     let after_one = flushes(&db);
-    assert!(after_one > at_start, "the database's mode: the commit flushed");
+    assert!(
+        after_one > at_start,
+        "the database's mode: the commit flushed"
+    );
     // the caller says none: published, not flushed
     let mut tx = ws.start_transaction(0).unwrap();
     tx.upsert(b"not-flushed", b"2").unwrap();
@@ -324,7 +355,10 @@ fn a_commit_hands_back_the_tree_it_published_whatever_is_committed_next() {
     let mut c = rs.create_cursor(SNAPSHOTS).unwrap();
     assert!(c.lower_bound(b"00000001/").unwrap());
     let state = c.subtree_cursor().unwrap().expect("the saved tree");
-    assert_eq!(state.get(b"height").unwrap().as_deref(), Some(b"1".as_slice()));
+    assert_eq!(
+        state.get(b"height").unwrap().as_deref(),
+        Some(b"1".as_slice())
+    );
     assert!(state.get(b"late").unwrap().is_none());
 }
 
@@ -372,7 +406,11 @@ fn a_speculative_run_reads_the_root_with_its_own_writes_and_leaves_nothing() {
     drop(two);
     let mut after = before.clone();
     after.insert(b"b".to_vec(), b"changed".to_vec());
-    assert_eq!(committed(&db), after, "nothing of a speculative run is left");
+    assert_eq!(
+        committed(&db),
+        after,
+        "nothing of a speculative run is left"
+    );
 }
 
 #[test]
@@ -401,10 +439,17 @@ fn a_speculative_run_starts_while_a_block_holds_the_root() {
         .join()
         .unwrap()
     };
-    assert_eq!(seen.0.as_deref(), Some(b"1".as_slice()), "the last committed state, not the block's");
+    assert_eq!(
+        seen.0.as_deref(),
+        Some(b"1".as_slice()),
+        "the last committed state, not the block's"
+    );
     assert_eq!(seen.1.as_deref(), Some(b"x".as_slice()));
     block.commit().unwrap();
-    assert_eq!(committed(&db), Model::from([(b"height".to_vec(), b"2".to_vec())]));
+    assert_eq!(
+        committed(&db),
+        Model::from([(b"height".to_vec(), b"2".to_vec())])
+    );
 }
 
 #[test]
@@ -465,7 +510,11 @@ fn every_blocks_tree_saved_under_another_root_stays_that_blocks_state() {
         assert_eq!(committed(&db), fork);
         // the saved trees are untouched by the fork's writes, block 20's included
         for block in [0, 19, 20, 21, BLOCKS - 1] {
-            assert_eq!(saved(&db, block), states[block as usize], "block {block} after the switch");
+            assert_eq!(
+                saved(&db, block),
+                states[block as usize],
+                "block {block} after the switch"
+            );
         }
         model = fork;
         drop(rs);
@@ -475,6 +524,10 @@ fn every_blocks_tree_saved_under_another_root_stays_that_blocks_state() {
     let db = open(&temp, OpenMode::OpenExisting, SyncMode::None);
     assert_eq!(committed(&db), model);
     for block in [0, 20, BLOCKS - 1] {
-        assert_eq!(saved(&db, block), states[block as usize], "block {block} after a reopen");
+        assert_eq!(
+            saved(&db, block),
+            states[block as usize],
+            "block {block} after a reopen"
+        );
     }
 }

@@ -24,7 +24,8 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 /// Addresses a queue holds.
 pub(crate) const CAPACITY: u64 = 1024 * 32;
-const _: () = assert!(sd::RELEASE_QUEUE_SIZE == (CAPACITY as usize * 4) + 2 * super::allocator_state::LINE);
+const _: () =
+    assert!(sd::RELEASE_QUEUE_SIZE == (CAPACITY as usize * 4) + 2 * super::allocator_state::LINE);
 
 /// The queue of one session slot.
 #[derive(Clone, Copy)]
@@ -36,19 +37,25 @@ pub(crate) struct ReleaseQueue<'a> {
 impl<'a> ReleaseQueue<'a> {
     pub fn of_session(header: &'a MemRegion, session: u32) -> Self {
         debug_assert!((session as usize) < sd::SESSION_CAP);
-        ReleaseQueue { region: header, at: sd::RELEASE_QUEUE + session as usize * sd::RELEASE_QUEUE_SIZE }
+        ReleaseQueue {
+            region: header,
+            at: sd::RELEASE_QUEUE + session as usize * sd::RELEASE_QUEUE_SIZE,
+        }
     }
     #[inline]
     fn push_pos(&self) -> &core::sync::atomic::AtomicU64 {
-        self.region.atomic_u64(self.at + sd::positions(CAPACITY as usize * 4).0)
+        self.region
+            .atomic_u64(self.at + sd::positions(CAPACITY as usize * 4).0)
     }
     #[inline]
     fn read_pos(&self) -> &core::sync::atomic::AtomicU64 {
-        self.region.atomic_u64(self.at + sd::positions(CAPACITY as usize * 4).1)
+        self.region
+            .atomic_u64(self.at + sd::positions(CAPACITY as usize * 4).1)
     }
     #[inline]
     fn slot(&self, pos: u64) -> &core::sync::atomic::AtomicU32 {
-        self.region.atomic_u32(self.at + ((pos & (CAPACITY - 1)) as usize) * 4)
+        self.region
+            .atomic_u32(self.at + ((pos & (CAPACITY - 1)) as usize) * 4)
     }
     /// `try_push`: the producer's. False if the queue is full (the caller
     /// then destroys the object itself: it never waits and never fails).

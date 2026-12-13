@@ -956,14 +956,18 @@ mod tests {
         let (live, offsets) = {
             let mut ses = AllocatorSession::new(&alloc).unwrap();
             let offset_of = |ses: &AllocatorSession, a: PtrAddress| {
-                ses.resolve(a).unwrap().bytes().as_ptr() as usize - alloc.segs_region().ptr() as usize
+                ses.resolve(a).unwrap().bytes().as_ptr() as usize
+                    - alloc.segs_region().ptr() as usize
             };
-            let fill = |b: u8| move |bytes: &mut [u8], _: crate::allocator::Reader<'_>| {
-                bytes[AllocHeader::SIZE..].fill(b)
+            let fill = |b: u8| {
+                move |bytes: &mut [u8], _: crate::allocator::Reader<'_>| {
+                    bytes[AllocHeader::SIZE..].fill(b)
+                }
             };
             let live = ses.alloc(HeaderType(5), SIZE, &[], fill(0xAB)).unwrap();
             let (_, writer) = ses.start_transaction(0).unwrap();
-            ses.transaction_commit(writer, live, SyncType::None).unwrap();
+            ses.transaction_commit(writer, live, SyncType::None)
+                .unwrap();
             let same = ses.alloc(HeaderType(5), SIZE, &[], fill(0x77)).unwrap();
             let mut other = AllocatorSession::new(&alloc).unwrap();
             let newer = other.alloc(HeaderType(5), SIZE, &[], fill(0x77)).unwrap();
@@ -1003,7 +1007,10 @@ mod tests {
         to[1] = 0;
         body(&mut to[AllocHeader::SIZE..], &from[AllocHeader::SIZE..]);
     }
-    fn root_bytes_after_recover(alloc: &mut Allocator, power_loss: bool) -> (Vec<u8>, RecoveryStats) {
+    fn root_bytes_after_recover(
+        alloc: &mut Allocator,
+        power_loss: bool,
+    ) -> (Vec<u8>, RecoveryStats) {
         let hooks = RecoveryHooks::default();
         let stats = if power_loss {
             alloc.recover_from_power_loss(&hooks).unwrap()
@@ -1120,14 +1127,20 @@ mod tests {
         (dir, alloc)
     }
     fn place(alloc: &Allocator, ses: &AllocatorSession, a: PtrAddress) -> (u32, u32) {
-        let at = ses.resolve(a).unwrap().bytes().as_ptr() as usize - alloc.segs_region().ptr() as usize;
-        ((at / SEGMENT_SIZE as usize) as u32, (at % SEGMENT_SIZE as usize) as u32)
+        let at =
+            ses.resolve(a).unwrap().bytes().as_ptr() as usize - alloc.segs_region().ptr() as usize;
+        (
+            (at / SEGMENT_SIZE as usize) as u32,
+            (at % SEGMENT_SIZE as usize) as u32,
+        )
     }
     fn filled(b: u8) -> impl FnOnce(&mut [u8], crate::allocator::Reader<'_>) {
         move |bytes, _| bytes[AllocHeader::SIZE..].fill(b)
     }
     fn whole(ses: &AllocatorSession, a: PtrAddress, b: u8) -> bool {
-        ses.resolve(a).unwrap().bytes()[AllocHeader::SIZE..].iter().all(|x| *x == b)
+        ses.resolve(a).unwrap().bytes()[AllocHeader::SIZE..]
+            .iter()
+            .all(|x| *x == b)
     }
 
     /// The last 8 grain positions a writer can leave its segment at, for every
@@ -1141,75 +1154,84 @@ mod tests {
     #[test]
     fn sync_headers_in_the_last_grains_of_a_segment_stay_out_of_its_footer() {
         for st in [SyncType::None, SyncType::MsyncSync, SyncType::Fsync] {
-          // 0: protection off; 1: on; 2: on at the tail
-          for protect in 0..3u32 {
-            for back in 0..8u32 {
-                for empty_commits in [true, false] {
-                    let what = format!("flush {st:?}, protection {protect}, {} before the end, empty commits {empty_commits}", 256 + back * 128);
-                    let (dir, alloc) =
-                        end_store_with(&format!("{st:?}-{protect}-{back}-{empty_commits}"), protect == 1);
-                    // (this port has no set_runtime_config: protection comes on
-                    // at the tail through the level that protects by itself)
-                    let tail = if protect == 2 { SyncType::Mprotect } else { st };
-                    {
-                        let mut ses = AllocatorSession::new(&alloc).unwrap();
-                        // one object up to the position
-                        let stop = SEG - 256 - back * 128;
-                        let big = ses.alloc(HeaderType(5), stop as usize, &[], filled(0xB1)).unwrap();
-                        let (seg, at) = place(&alloc, &ses, big);
-                        assert_eq!(at, 0);
-                        let (_, writer) = ses.start_transaction(0).unwrap();
-                        ses.transaction_commit(writer, big, st).unwrap();
-                        if empty_commits {
-                            for _ in 0..3 {
-                                // a commit that writes nothing: root information only
-                                let (_, writer) = ses.start_transaction(0).unwrap();
-                                ses.transaction_commit(writer, big, tail).unwrap();
+            // 0: protection off; 1: on; 2: on at the tail
+            for protect in 0..3u32 {
+                for back in 0..8u32 {
+                    for empty_commits in [true, false] {
+                        let what = format!("flush {st:?}, protection {protect}, {} before the end, empty commits {empty_commits}", 256 + back * 128);
+                        let (dir, alloc) = end_store_with(
+                            &format!("{st:?}-{protect}-{back}-{empty_commits}"),
+                            protect == 1,
+                        );
+                        // (this port has no set_runtime_config: protection comes on
+                        // at the tail through the level that protects by itself)
+                        let tail = if protect == 2 { SyncType::Mprotect } else { st };
+                        {
+                            let mut ses = AllocatorSession::new(&alloc).unwrap();
+                            // one object up to the position
+                            let stop = SEG - 256 - back * 128;
+                            let big = ses
+                                .alloc(HeaderType(5), stop as usize, &[], filled(0xB1))
+                                .unwrap();
+                            let (seg, at) = place(&alloc, &ses, big);
+                            assert_eq!(at, 0);
+                            let (_, writer) = ses.start_transaction(0).unwrap();
+                            ses.transaction_commit(writer, big, st).unwrap();
+                            if empty_commits {
+                                for _ in 0..3 {
+                                    // a commit that writes nothing: root information only
+                                    let (_, writer) = ses.start_transaction(0).unwrap();
+                                    ses.transaction_commit(writer, big, tail).unwrap();
+                                }
                             }
-                        }
-                        let small = ses.alloc(HeaderType(5), 128, &[], filled(7)).unwrap();
-                        ses.sync(tail, &[]).unwrap();
-                        ses.next_allocation_segment();
-                        let next = ses.alloc(HeaderType(5), 128, &[], filled(8)).unwrap();
-                        assert_ne!(place(&alloc, &ses, next).0, seg, "{what}");
-                        ses.sync(tail, &[]).unwrap();
+                            let small = ses.alloc(HeaderType(5), 128, &[], filled(7)).unwrap();
+                            ses.sync(tail, &[]).unwrap();
+                            ses.next_allocation_segment();
+                            let next = ses.alloc(HeaderType(5), 128, &[], filled(8)).unwrap();
+                            assert_ne!(place(&alloc, &ses, next).0, seg, "{what}");
+                            ses.sync(tail, &[]).unwrap();
 
-                        // the footer is what the writer left
-                        let s = alloc.segment(seg);
-                        assert!(s.is_finalized(), "{what}");
-                        assert!(s.is_read_only(), "{what}");
-                        let pos = s.alloc_pos();
-                        assert!(pos > stop && pos as u64 <= SEGMENT_END_POS, "{what}: {pos}");
-                        // every header continues the chain and its checksum
-                        // matches, to the segment's end
-                        let mut headers = 0;
-                        let (end, last) = alloc.scan_durable_prefix(seg, |_, _| headers += 1);
-                        assert_eq!(end, pos, "{what}");
-                        assert_eq!(last, s.last_aheader_pos(), "{what}");
-                        assert!(headers >= 1, "{what}");
-                        // the objects are whole
-                        assert!(whole(&ses, big, 0xB1), "{what}");
-                        assert!(whole(&ses, small, 7), "{what}");
-                        // with nothing live the freed count is exactly SEG - 64
-                        let small_there = place(&alloc, &ses, small).0 == seg;
-                        let (_, writer) = ses.start_transaction(0).unwrap();
-                        ses.transaction_commit(writer, NULL_PTR_ADDRESS, SyncType::None).unwrap();
-                        // (every reference to it given back: the allocation's and
-                        // what the commits of the same object left)
-                        while ses.ref_count(big) > 0 {
-                            ses.release(big).unwrap();
+                            // the footer is what the writer left
+                            let s = alloc.segment(seg);
+                            assert!(s.is_finalized(), "{what}");
+                            assert!(s.is_read_only(), "{what}");
+                            let pos = s.alloc_pos();
+                            assert!(pos > stop && pos as u64 <= SEGMENT_END_POS, "{what}: {pos}");
+                            // every header continues the chain and its checksum
+                            // matches, to the segment's end
+                            let mut headers = 0;
+                            let (end, last) = alloc.scan_durable_prefix(seg, |_, _| headers += 1);
+                            assert_eq!(end, pos, "{what}");
+                            assert_eq!(last, s.last_aheader_pos(), "{what}");
+                            assert!(headers >= 1, "{what}");
+                            // the objects are whole
+                            assert!(whole(&ses, big, 0xB1), "{what}");
+                            assert!(whole(&ses, small, 7), "{what}");
+                            // with nothing live the freed count is exactly SEG - 64
+                            let small_there = place(&alloc, &ses, small).0 == seg;
+                            let (_, writer) = ses.start_transaction(0).unwrap();
+                            ses.transaction_commit(writer, NULL_PTR_ADDRESS, SyncType::None)
+                                .unwrap();
+                            // (every reference to it given back: the allocation's and
+                            // what the commits of the same object left)
+                            while ses.ref_count(big) > 0 {
+                                ses.release(big).unwrap();
+                            }
+                            if small_there {
+                                ses.release(small).unwrap();
+                            }
+                            assert_eq!(
+                                alloc.meta_freed(seg).load(Relaxed) as u64,
+                                SEGMENT_END_POS,
+                                "{what}"
+                            );
+                            ses.finish().unwrap();
                         }
-                        if small_there {
-                            ses.release(small).unwrap();
-                        }
-                        assert_eq!(alloc.meta_freed(seg).load(Relaxed) as u64, SEGMENT_END_POS, "{what}");
-                        ses.finish().unwrap();
+                        alloc.close().unwrap();
+                        let _ = std::fs::remove_dir_all(&dir);
                     }
-                    alloc.close().unwrap();
-                    let _ = std::fs::remove_dir_all(&dir);
                 }
             }
-          }
         }
     }
 
@@ -1223,7 +1245,9 @@ mod tests {
         let (dir, alloc) = end_store("tail-protect");
         {
             let mut ses = AllocatorSession::new(&alloc).unwrap();
-            let big = ses.alloc(HeaderType(5), (SEG - 384) as usize, &[], filled(1)).unwrap();
+            let big = ses
+                .alloc(HeaderType(5), (SEG - 384) as usize, &[], filled(1))
+                .unwrap();
             let seg = place(&alloc, &ses, big).0;
             let (_, writer) = ses.start_transaction(0).unwrap();
             ses.transaction_commit(writer, big, SyncType::None).unwrap();
@@ -1231,7 +1255,8 @@ mod tests {
             assert_eq!(s.alloc_pos(), SEG - 256);
             assert!(!s.is_finalized());
             let (_, writer) = ses.start_transaction(0).unwrap();
-            ses.transaction_commit(writer, big, SyncType::Mprotect).unwrap();
+            ses.transaction_commit(writer, big, SyncType::Mprotect)
+                .unwrap();
             assert_eq!(s.alloc_pos() as u64, SEGMENT_END_POS);
             assert!(s.is_finalized() && s.is_read_only());
             let mut headers = 0;
@@ -1260,7 +1285,9 @@ mod tests {
         let image = dir.with_extension("image");
         {
             let mut ses = AllocatorSession::new(&alloc).unwrap();
-            let big = ses.alloc(HeaderType(5), (SEG - 384) as usize, &[], filled(0x77)).unwrap();
+            let big = ses
+                .alloc(HeaderType(5), (SEG - 384) as usize, &[], filled(0x77))
+                .unwrap();
             let seg = place(&alloc, &ses, big).0;
             ses.retain(big).unwrap();
             ses.retain(big).unwrap();
@@ -1280,9 +1307,13 @@ mod tests {
         }
         copy_tree(&dir, &image);
         {
-            let mut a =
-                Allocator::open_read_write(&image, end_config(), OpenMode::OpenExisting, Box::new(Plain))
-                    .unwrap();
+            let mut a = Allocator::open_read_write(
+                &image,
+                end_config(),
+                OpenMode::OpenExisting,
+                Box::new(Plain),
+            )
+            .unwrap();
             let hooks = RecoveryHooks {
                 truncate_unsynced_tails: true,
                 ..RecoveryHooks::default()
@@ -1313,7 +1344,9 @@ mod tests {
         let (dir, alloc) = end_store("closing");
         {
             let mut ses = AllocatorSession::new(&alloc).unwrap();
-            let big = ses.alloc(HeaderType(5), (SEG - 384) as usize, &[], filled(1)).unwrap();
+            let big = ses
+                .alloc(HeaderType(5), (SEG - 384) as usize, &[], filled(1))
+                .unwrap();
             let seg = place(&alloc, &ses, big).0;
             let (_, writer) = ses.start_transaction(0).unwrap();
             ses.transaction_commit(writer, big, SyncType::None).unwrap();
@@ -1336,7 +1369,9 @@ mod tests {
             assert_eq!(s.alloc_pos() as u64, SEGMENT_END_POS);
 
             // one position earlier there is room for a marker and the header after it
-            let other = ses.alloc(HeaderType(5), (SEG - 512) as usize, &[], filled(2)).unwrap();
+            let other = ses
+                .alloc(HeaderType(5), (SEG - 512) as usize, &[], filled(2))
+                .unwrap();
             let seg2 = place(&alloc, &ses, other).0;
             assert_ne!(seg2, seg);
             let s2 = alloc.segment(seg2);
@@ -1419,7 +1454,10 @@ mod tests {
                 std::fs::copy(roots_after(i), image.join("roots")).unwrap();
             }
             use std::os::unix::fs::FileExt;
-            let segs = std::fs::OpenOptions::new().write(true).open(image.join("segs")).unwrap();
+            let segs = std::fs::OpenOptions::new()
+                .write(true)
+                .open(image.join("segs"))
+                .unwrap();
             for &(pos, len, byte) in damage {
                 segs.write_all_at(&vec![byte; len], seg as u64 * SEGMENT_SIZE + pos as u64)
                     .unwrap();
@@ -1428,9 +1466,13 @@ mod tests {
         // What root 0 holds after a power-loss recovery of the image: the byte
         // its object is filled with (0: no root), and whether the object is whole.
         let root_after = || -> (u8, bool) {
-            let mut a =
-                Allocator::open_read_write(&image, end_config(), OpenMode::OpenExisting, Box::new(Plain))
-                    .unwrap();
+            let mut a = Allocator::open_read_write(
+                &image,
+                end_config(),
+                OpenMode::OpenExisting,
+                Box::new(Plain),
+            )
+            .unwrap();
             let hooks = RecoveryHooks {
                 truncate_unsynced_tails: true, // only what the sync headers vouch for
                 ..RecoveryHooks::default()

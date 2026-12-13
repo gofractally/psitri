@@ -672,14 +672,18 @@ mod tests {
             }
             let it = v.after(&key);
             let want = model
-                .range((std::ops::Bound::Excluded(key.clone()), std::ops::Bound::Unbounded))
+                .range((
+                    std::ops::Bound::Excluded(key.clone()),
+                    std::ops::Bound::Unbounded,
+                ))
                 .next();
             assert_eq!(it.is_end(), want.is_none());
             if let Some((k, _)) = want {
                 assert_eq!(it.key(), &k[..]);
             }
             assert_eq!(
-                v.find(&key).map(|e| (!e.removed).then(|| e.value().to_vec())),
+                v.find(&key)
+                    .map(|e| (!e.removed).then(|| e.value().to_vec())),
                 model.get(&key).cloned()
             );
         }

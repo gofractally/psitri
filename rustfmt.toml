@@ -1,0 +1,1 @@
+# Default rustfmt style, stable options only. Checked by: cargo fmt --check (in rust/)

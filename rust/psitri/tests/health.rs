@@ -26,7 +26,10 @@ fn value(i: u32) -> Vec<u8> {
 }
 fn check(what: &str, got: &Ops, want: &Ops) {
     for (i, name) in sal::SESSION_OPERATION_NAMES.iter().enumerate() {
-        assert_eq!(got[i], want[i], "{what}: {name}\ngot  {got:?}\nwant {want:?}");
+        assert_eq!(
+            got[i], want[i],
+            "{what}: {name}\ngot  {got:?}\nwant {want:?}"
+        );
     }
 }
 
@@ -61,7 +64,11 @@ fn the_operation_totals_are_the_operations_performed_by_kind() {
         expect[Op::TxnGet as usize] += 7;
         tx.commit().unwrap();
     }
-    check("after the transaction", &db.health().unwrap().operations, &expect);
+    check(
+        "after the transaction",
+        &db.health().unwrap().operations,
+        &expect,
+    );
 
     let rs = db.start_read_session().unwrap();
     {
@@ -200,7 +207,10 @@ fn a_sampler_thread_reads_while_writers_write() {
     });
     // each writer counted in its own row; the sum is all of them
     let h = reader.sample().unwrap();
-    assert_eq!(h.operations[Op::TxnUpsert as usize], (WRITERS * PER_WRITER) as u64);
+    assert_eq!(
+        h.operations[Op::TxnUpsert as usize],
+        (WRITERS * PER_WRITER) as u64
+    );
     db.close().unwrap();
 }
 
@@ -226,7 +236,10 @@ fn how_the_previous_owner_left_the_store() {
     let dir = scratch.path().join("db");
     {
         let db = open(&dir);
-        assert_eq!(db.health().unwrap().prior_shutdown, Some(PriorShutdown::Clean)); // new
+        assert_eq!(
+            db.health().unwrap().prior_shutdown,
+            Some(PriorShutdown::Clean)
+        ); // new
         let ws = db.start_write_session().unwrap();
         let mut tx = ws.start_transaction(0).unwrap();
         tx.upsert(b"k", b"v").unwrap();
@@ -237,10 +250,16 @@ fn how_the_previous_owner_left_the_store() {
     {
         let db = open(&dir);
         let reader = db.health_reader().unwrap();
-        assert_eq!(reader.sample().unwrap().prior_shutdown, Some(PriorShutdown::Clean));
+        assert_eq!(
+            reader.sample().unwrap().prior_shutdown,
+            Some(PriorShutdown::Clean)
+        );
         // constant for the run: the record says "open" now, a sample does not read it
         assert!(!big::Database::closed_cleanly(&dir));
-        assert_eq!(reader.sample().unwrap().prior_shutdown, Some(PriorShutdown::Clean));
+        assert_eq!(
+            reader.sample().unwrap().prior_shutdown,
+            Some(PriorShutdown::Clean)
+        );
         db.close().unwrap();
     }
     let status = Command::new(std::env::current_exe().unwrap())
@@ -260,7 +279,10 @@ fn how_the_previous_owner_left_the_store() {
     }
     {
         let db = open(&dir);
-        assert_eq!(db.health().unwrap().prior_shutdown, Some(PriorShutdown::Clean));
+        assert_eq!(
+            db.health().unwrap().prior_shutdown,
+            Some(PriorShutdown::Clean)
+        );
         db.close().unwrap();
     }
 }
@@ -283,8 +305,14 @@ fn compaction_thresholds_set_through_the_database_and_the_figures_beside_them() 
         assert_eq!(h.compact_pinned_threshold_bytes, 4 << 20);
         assert!(h.address_space_asked_bytes >= h.store_bytes);
         assert_eq!(h.address_space_granted_bytes, h.address_space_asked_bytes); // nothing refused
-        assert_eq!(h.address_space_asked_bytes, db.usage().unwrap().address_space_bytes);
-        assert_eq!((h.compactor_bytes_copied, h.syncs, h.sync_padding_bytes), (0, 0, 0));
+        assert_eq!(
+            h.address_space_asked_bytes,
+            db.usage().unwrap().address_space_bytes
+        );
+        assert_eq!(
+            (h.compactor_bytes_copied, h.syncs, h.sync_padding_bytes),
+            (0, 0, 0)
+        );
         assert_eq!(h.segments_queued, 0); // this port prepares nothing ahead
 
         // set from another thread while the compactor runs
@@ -295,7 +323,10 @@ fn compaction_thresholds_set_through_the_database_and_the_figures_beside_them() 
         let h = reader.sample().unwrap();
         assert_eq!(h.compact_unpinned_threshold_bytes, 8 << 20);
         assert_eq!(h.compact_pinned_threshold_bytes, 2 << 20);
-        assert_eq!(db.health().unwrap().compact_unpinned_threshold_bytes, 8 << 20);
+        assert_eq!(
+            db.health().unwrap().compact_unpinned_threshold_bytes,
+            8 << 20
+        );
         assert!(db.set_compact_thresholds(33, 2).is_err());
         assert_eq!(db.compact_thresholds().unwrap(), (8, 2));
         db.set_compact_thresholds(32, 0).unwrap();
@@ -323,7 +354,10 @@ fn compaction_thresholds_set_through_the_database_and_the_figures_beside_them() 
         let db = open(&dir);
         assert_eq!(db.compact_thresholds().unwrap(), (16, 4));
         let h = db.health().unwrap();
-        assert_eq!((h.compactor_bytes_copied, h.syncs, h.sync_padding_bytes), (0, 0, 0));
+        assert_eq!(
+            (h.compactor_bytes_copied, h.syncs, h.sync_padding_bytes),
+            (0, 0, 0)
+        );
         db.close().unwrap();
     }
 }

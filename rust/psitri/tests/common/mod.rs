@@ -97,7 +97,9 @@ where
     let mut it = expected.iter();
     let mut more = cursor.seek_begin().unwrap();
     while more {
-        let (key, value) = it.next().expect("the cursor shows more keys than the model");
+        let (key, value) = it
+            .next()
+            .expect("the cursor shows more keys than the model");
         assert_eq!(cursor.key(), &key[..]);
         assert_eq!(cursor.value().unwrap().as_deref(), Some(&value[..]));
         more = cursor.next().unwrap();
@@ -107,7 +109,9 @@ where
     let mut rit = expected.iter().rev();
     let mut more = cursor.seek_last().unwrap();
     while more {
-        let (key, _) = rit.next().expect("the cursor shows more keys than the model");
+        let (key, _) = rit
+            .next()
+            .expect("the cursor shows more keys than the model");
         assert_eq!(cursor.key(), &key[..]);
         more = cursor.prev().unwrap();
     }
@@ -260,13 +264,18 @@ pub fn open<E: TestEngine>(
 #[allow(dead_code)]
 pub fn settled_objects(db: &psitri::big::Database) -> u64 {
     assert!(
-        db.wait_for_compactor(std::time::Duration::from_secs(60)).unwrap(),
+        db.wait_for_compactor(std::time::Duration::from_secs(60))
+            .unwrap(),
         "deferred releases still pending: {:?}",
         db.release_stats().unwrap()
     );
     let stats = db.release_stats().unwrap();
     assert_eq!(
-        (stats.release_errors, stats.entries_still_shared, stats.entries_without_location),
+        (
+            stats.release_errors,
+            stats.entries_still_shared,
+            stats.entries_without_location
+        ),
         (0, 0, 0),
         "a deferred release went wrong (a reference released twice shows as an error): {stats:?}"
     );

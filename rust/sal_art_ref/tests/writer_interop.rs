@@ -77,7 +77,10 @@ fn rust_written_with(name: &str, read_cache: bool) {
     let _cache = ReadCacheRounds::new(read_cache);
     for seed in seeds() {
         let what = format!("rust-written {name} seed {seed}");
-        let scratch = Scratch::new(&format!("rw{}-{name}-{seed}", if read_cache { "c" } else { "" }));
+        let scratch = Scratch::new(&format!(
+            "rw{}-{name}-{seed}",
+            if read_cache { "c" } else { "" }
+        ));
         let dir = scratch.path();
         let mut e = Expected {
             shape: name.into(),
@@ -114,7 +117,10 @@ fn cpp_written_with(name: &str, read_cache: bool) {
     let _cache = ReadCacheRounds::new(read_cache);
     for seed in seeds() {
         let what = format!("cpp-written {name} seed {seed}");
-        let scratch = Scratch::new(&format!("cw{}-{name}-{seed}", if read_cache { "c" } else { "" }));
+        let scratch = Scratch::new(&format!(
+            "cw{}-{name}-{seed}",
+            if read_cache { "c" } else { "" }
+        ));
         let dir = scratch.path();
         run_generator(
             &gen,
@@ -154,7 +160,10 @@ fn cache_was_at_work(dir: &std::path::Path, what: &str) {
         "{what}: read cache totals {totals:?}; pinned {pinned:?}; segments {}",
         health.segment_count
     );
-    assert!(pinned.len() <= 2, "{what}: the budget is two segments: {pinned:?}");
+    assert!(
+        pinned.len() <= 2,
+        "{what}: the budget is two segments: {pinned:?}"
+    );
     assert_eq!(health.segments_pinned as usize, pinned.len(), "{what}");
     assert!(
         totals.policy_satisfied_bytes > 0,

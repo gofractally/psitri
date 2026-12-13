@@ -133,7 +133,11 @@ impl Allocator {
             move |thread| crate::release::release_loop(&alloc, thread),
         )
         .map_err(|e| Error::io(this.dir(), e))?;
-        Ok(BackgroundThreads { compactor, decay, release })
+        Ok(BackgroundThreads {
+            compactor,
+            decay,
+            release,
+        })
     }
 
     /// Runs one promotion pass of the read cache on the calling thread
@@ -170,8 +174,16 @@ impl Allocator {
         let now_ms = crate::allocator::now_msec();
         let candidates: Vec<u32> = (0..self.segment_count() as u32)
             .filter(|&seg| {
-                let flags = self.meta_flags(seg).load(core::sync::atomic::Ordering::Acquire);
-                qualifies(seg, self.segment_freed_space(seg), flags, now_ms, &thresholds)
+                let flags = self
+                    .meta_flags(seg)
+                    .load(core::sync::atomic::Ordering::Acquire);
+                qualifies(
+                    seg,
+                    self.segment_freed_space(seg),
+                    flags,
+                    now_ms,
+                    &thresholds,
+                )
             })
             .collect();
         let mut result = Ok(());
@@ -204,12 +216,15 @@ fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
         let mut worked = false;
         let mut promote = |ses: &mut AllocatorSession<'_>| {
             cache
-                && crate::read_cache::promote_rcache_data(alloc, ses, &mut promoted).unwrap_or(false)
+                && crate::read_cache::promote_rcache_data(alloc, ses, &mut promoted)
+                    .unwrap_or(false)
         };
         worked |= promote(&mut ses);
-        worked |= compact_threshold_pass(alloc, &mut ses, thread, &mut stats, true).unwrap_or(false);
+        worked |=
+            compact_threshold_pass(alloc, &mut ses, thread, &mut stats, true).unwrap_or(false);
         worked |= promote(&mut ses);
-        worked |= compact_threshold_pass(alloc, &mut ses, thread, &mut stats, false).unwrap_or(false);
+        worked |=
+            compact_threshold_pass(alloc, &mut ses, thread, &mut stats, false).unwrap_or(false);
         let before = stats.segments;
         let _ = compact_deadest_segments(alloc, &mut ses, thread, &mut stats);
         worked |= stats.segments != before;
@@ -340,7 +355,9 @@ fn compact_threshold_pass(
     let mut potential_free_space = 0u64;
     for seg in 0..total {
         // (acquire: the state word hands the segment over; see `may_compact`)
-        let flags = alloc.meta_flags(seg).load(core::sync::atomic::Ordering::Acquire);
+        let flags = alloc
+            .meta_flags(seg)
+            .load(core::sync::atomic::Ordering::Acquire);
         if (flags & state::segment_meta::PINNED != 0) != pinned {
             continue;
         }
@@ -388,7 +405,9 @@ fn compact_deadest_segments(
     let mut dead: Vec<(u32, u32)> = (0..alloc.segment_count() as u32)
         .map(|seg| (alloc.segment_freed_space(seg), seg))
         .filter(|&(freed, seg)| {
-            let flags = alloc.meta_flags(seg).load(core::sync::atomic::Ordering::Acquire);
+            let flags = alloc
+                .meta_flags(seg)
+                .load(core::sync::atomic::Ordering::Acquire);
             qualifies(seg, freed, flags, now_ms, &thresholds)
         })
         .collect();
@@ -628,7 +647,8 @@ fn copy_node(
         return Ok(false);
     }
     let size = obj.size() as u32;
-    let Some((dst_offset, compact_size)) = copy_out(alloc, ses, ops, cfg, obj, header, vage)? else {
+    let Some((dst_offset, compact_size)) = copy_out(alloc, ses, ops, cfg, obj, header, vage)?
+    else {
         return Ok(false);
     };
     if cb.cas_move(

@@ -38,7 +38,11 @@ fn key(r: &mut Rng) -> Vec<u8> {
 }
 fn value(r: &mut Rng) -> Vec<u8> {
     let kind = r.below(5);
-    let mut len = if kind == 0 { 300 + r.below(400) } else { r.below(12) };
+    let mut len = if kind == 0 {
+        300 + r.below(400)
+    } else {
+        r.below(12)
+    };
     let large = r.below(200);
     if large == 0 {
         len = 70000 + r.below(5000) * 13;
@@ -106,7 +110,12 @@ fn at<C: MergeableCursor<Error = psitri::Error>>(c: &mut C) -> String {
 fn scan<C: MergeableCursor<Error = psitri::Error>>(c: &mut C, forward: bool) -> String {
     let mut h = FNV_OFFSET;
     let mut count = 0u64;
-    let mut more = if forward { c.seek_begin() } else { c.seek_last() }.unwrap();
+    let mut more = if forward {
+        c.seek_begin()
+    } else {
+        c.seek_last()
+    }
+    .unwrap();
     while more {
         mix(&mut h, c.key());
         c.get_value(|bytes| mix(&mut h, bytes)).unwrap();
@@ -159,15 +168,33 @@ fn replay(dir: &std::path::Path, seed: u64, ops: u64) -> (String, u64) {
         } else if op < 62 {
             let mut c = tx.snapshot_cursor().unwrap();
             let lower = op < 58;
-            let mut ok = if lower { c.lower_bound(&k) } else { c.upper_bound(&k) }.unwrap();
-            write!(out, "{} {} {} {}", if lower { "lb" } else { "ub" }, K(&k), ok as i32, at(&mut c))
-                .unwrap();
+            let mut ok = if lower {
+                c.lower_bound(&k)
+            } else {
+                c.upper_bound(&k)
+            }
+            .unwrap();
+            write!(
+                out,
+                "{} {} {} {}",
+                if lower { "lb" } else { "ub" },
+                K(&k),
+                ok as i32,
+                at(&mut c)
+            )
+            .unwrap();
             let steps = r.below(5);
             for _ in 0..steps {
                 let forward = r.below(2) != 0;
                 ok = if forward { c.next() } else { c.prev() }.unwrap();
-                write!(out, " | {} {} {}", if forward { "n" } else { "p" }, ok as i32, at(&mut c))
-                    .unwrap();
+                write!(
+                    out,
+                    " | {} {} {}",
+                    if forward { "n" } else { "p" },
+                    ok as i32,
+                    at(&mut c)
+                )
+                .unwrap();
             }
             out.push('\n');
         } else if op < 70 {
@@ -386,18 +413,46 @@ fn a_delta_transaction_reads_and_commits_what_the_cpp_one_does() {
                 ),
             }
         }
-        assert!(cpp.ends_with("end\n"), "seed {seed}: the C++ output is not complete");
+        assert!(
+            cpp.ends_with("end\n"),
+            "seed {seed}: the C++ output is not complete"
+        );
         total_lines += line - 1;
     }
     // The run did what it is for: every kind of line occurred.
     for kind in [
-        "up", "rm", "get", "lb", "ub", "rr", "save", "rollback", "release", "order", "scan", "ck",
-        "commit", "abort", "root", "held", "cget", "kv", "up E", "order E", "rr to the end",
+        "up",
+        "rm",
+        "get",
+        "lb",
+        "ub",
+        "rr",
+        "save",
+        "rollback",
+        "release",
+        "order",
+        "scan",
+        "ck",
+        "commit",
+        "abort",
+        "root",
+        "held",
+        "cget",
+        "kv",
+        "up E",
+        "order E",
+        "rr to the end",
         "rr from the beginning",
     ] {
-        assert!(kinds.get(kind).copied().unwrap_or(0) > 0, "no `{kind}` line in the run");
+        assert!(
+            kinds.get(kind).copied().unwrap_or(0) > 0,
+            "no `{kind}` line in the run"
+        );
     }
-    assert!(through_the_engine > 0, "no range remove went to the engine's transaction");
+    assert!(
+        through_the_engine > 0,
+        "no range remove went to the engine's transaction"
+    );
     eprintln!(
         "delta_interop: {} seeds x {ops} operations, {total_lines} identical lines, {through_the_engine} \
          range removes through the engine's transaction; by kind: {kinds:?}",

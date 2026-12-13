@@ -12,7 +12,10 @@ use psitri::{big, DeltaStore, MergedCursor, OpenMode};
 use std::time::Instant;
 
 fn name(i: u64) -> String {
-    format!("acct/{:012}/bal", i.wrapping_mul(0x9E37_79B9_7F4A_7C15) % 1_000_000_000_000)
+    format!(
+        "acct/{:012}/bal",
+        i.wrapping_mul(0x9E37_79B9_7F4A_7C15) % 1_000_000_000_000
+    )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -30,7 +33,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tx.upsert(name(i).as_bytes(), b"0000000000000000")?;
         }
         tx.commit()?;
-        println!("write   psitri::big::Transaction   {:8.1} ns/key", per(t, keys));
+        println!(
+            "write   psitri::big::Transaction   {:8.1} ns/key",
+            per(t, keys)
+        );
 
         let tree = ws.get_root(0)?;
         let mut c = tree.snapshot_cursor()?;
@@ -41,7 +47,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             n += 1;
             more = c.next()?;
         }
-        println!("scan    psitri::big::Cursor         {:8.1} ns/key  ({n} keys, {bytes} bytes)", per(t, n));
+        println!(
+            "scan    psitri::big::Cursor         {:8.1} ns/key  ({n} keys, {bytes} bytes)",
+            per(t, n)
+        );
 
         let mut c = MergedCursor::new(DeltaStore::new().freeze(), tree.snapshot_cursor()?);
         let (t, mut n) = (Instant::now(), 0u64);
@@ -51,14 +60,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             n += 1;
             more = c.next()?;
         }
-        println!("scan    MergedCursor over it        {:8.1} ns/key  ({n} keys)", per(t, n));
+        println!(
+            "scan    MergedCursor over it        {:8.1} ns/key  ({n} keys)",
+            per(t, n)
+        );
 
         let t = Instant::now();
         let mut found = 0u64;
         for i in 0..keys {
             found += tree.get_with(name((i * 7919) % keys).as_bytes(), |_| {})? as u64;
         }
-        println!("get     psitri::big::Tree           {:8.1} ns/key  ({found} found)", per(t, keys));
+        println!(
+            "get     psitri::big::Tree           {:8.1} ns/key  ({found} found)",
+            per(t, keys)
+        );
         drop((c, tree, ws));
         db.close()?;
     }
@@ -72,13 +87,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         n += 1;
         more = c.next()?;
     }
-    println!("scan    sal_art_ref::Cursor         {:8.1} ns/key  ({n} keys, {bytes} bytes)", per(t, n));
+    println!(
+        "scan    sal_art_ref::Cursor         {:8.1} ns/key  ({n} keys, {bytes} bytes)",
+        per(t, n)
+    );
     let t = Instant::now();
     let mut found = 0u64;
     for i in 0..keys {
         found += root.get(name((i * 7919) % keys).as_bytes())?.is_some() as u64;
     }
-    println!("get     sal_art_ref::Tree           {:8.1} ns/key  ({found} found)", per(t, keys));
+    println!(
+        "get     sal_art_ref::Tree           {:8.1} ns/key  ({found} found)",
+        per(t, keys)
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

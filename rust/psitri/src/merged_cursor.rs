@@ -199,7 +199,11 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
 
     /// C++ `get(key, callback)`: a point read. It does not change where the
     /// cursor is.
-    pub fn get_with(&mut self, key: &[u8], callback: impl FnOnce(&[u8])) -> Result<bool, Base::Error> {
+    pub fn get_with(
+        &mut self,
+        key: &[u8],
+        callback: impl FnOnce(&[u8]),
+    ) -> Result<bool, Base::Error> {
         if let Some(entry) = self.delta.find(key) {
             if entry.removed {
                 return Ok(false);
@@ -288,7 +292,11 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
             }
             let delta_first = self.d_live && (!self.b_live || self.d.key() <= self.base.key());
             if !upper.is_empty() {
-                let first = if delta_first { self.d.key() } else { self.base.key() };
+                let first = if delta_first {
+                    self.d.key()
+                } else {
+                    self.base.key()
+                };
                 if first >= upper {
                     self.at = Position::AfterLast;
                     self.key.clear();
@@ -331,7 +339,11 @@ impl<Base: MergeableCursor> MergedCursor<Base> {
                 return Ok(false);
             }
             let delta_last = self.d_live && (!self.b_live || self.d.key() >= self.base.key());
-            let last = if delta_last { self.d.key() } else { self.base.key() };
+            let last = if delta_last {
+                self.d.key()
+            } else {
+                self.base.key()
+            };
             if last < lower {
                 self.at = Position::BeforeFirst;
                 self.key.clear();

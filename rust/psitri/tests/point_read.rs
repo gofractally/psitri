@@ -19,7 +19,9 @@ fn open(dir: &Path) -> big::Database {
     big::Database::open(dir, OpenMode::CreateOrOpen, &config).unwrap()
 }
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
-    (0..len).map(|i| seed.wrapping_add((i % 23 + i / 4096 % 7) as u8)).collect()
+    (0..len)
+        .map(|i| seed.wrapping_add((i % 23 + i / 4096 % 7) as u8))
+        .collect()
 }
 const SMALL: &[u8] = b"a small value";
 /// Out of line, in one allocation.
@@ -78,13 +80,19 @@ fn point<R: PointReader<Error: std::fmt::Debug>>(r: &R, key: &[u8]) -> Read {
         PointRead::NotFound | PointRead::Subtree => {
             assert_eq!(calls, 0, "the callback is for bytes only");
             assert_eq!(out, b"what was there");
-            if result == PointRead::Subtree { Read::Subtree } else { Read::Missing }
+            if result == PointRead::Subtree {
+                Read::Subtree
+            } else {
+                Read::Missing
+            }
         }
     }
 }
 
 fn build_subtree(ws: &big::WriteSession) -> big::Tree {
-    let mut edit = ws.start_write_transaction(ws.create_temporary_tree().unwrap()).unwrap();
+    let mut edit = ws
+        .start_write_transaction(ws.create_temporary_tree().unwrap())
+        .unwrap();
     edit.upsert(b"inner", b"inner value").unwrap();
     edit.upsert(b"inner/sub-empty", b"").unwrap();
     edit.get_tree().unwrap()
@@ -93,7 +101,11 @@ fn build(ws: &big::WriteSession) {
     let mut tx = ws.start_transaction(0).unwrap();
     for i in 0..2_000 {
         // enough keys for more than one page
-        tx.upsert(format!("filler/{i}").as_bytes(), format!("filler value {i}").as_bytes()).unwrap();
+        tx.upsert(
+            format!("filler/{i}").as_bytes(),
+            format!("filler value {i}").as_bytes(),
+        )
+        .unwrap();
     }
     tx.upsert(b"small", SMALL).unwrap();
     tx.upsert(b"external", &external()).unwrap();
@@ -155,7 +167,10 @@ fn bytes_not_found_and_subtree_through_every_read_handle() {
     assert_eq!(point(&sub, b"inner/"), Read::Missing);
     assert_eq!(point(&sub, b"small"), Read::Missing);
     // the empty tree
-    assert_eq!(point(&ws.create_temporary_tree().unwrap(), b"small"), Read::Missing);
+    assert_eq!(
+        point(&ws.create_temporary_tree().unwrap(), b"small"),
+        Read::Missing
+    );
 
     // a transaction with nothing written yet, and its editor
     let mut tx = ws.start_transaction(0).unwrap();
@@ -205,7 +220,8 @@ fn a_transaction_reads_its_uncommitted_changes() {
             assert_eq!($tx.remove(b"chunked").unwrap(), 0);
             assert_eq!($tx.remove(b"sub").unwrap(), 0);
             $tx.upsert_subtree(b"new-sub", &build_subtree(&ws)).unwrap();
-            $tx.upsert_subtree(b"filler/7", &build_subtree(&ws)).unwrap(); // a subtree over bytes
+            $tx.upsert_subtree(b"filler/7", &build_subtree(&ws))
+                .unwrap(); // a subtree over bytes
             $tx.upsert(&long_sub(), b"bytes over a subtree").unwrap();
         }};
     }
@@ -254,10 +270,22 @@ fn counted_as_the_callback_get_and_as_no_cursor_operation() {
     };
     // found, not found, subtree, and the buffer form: one count each
     fn four<R: PointReader<Error: std::fmt::Debug>>(r: &R) {
-        assert_eq!(r.get_point_with(b"small", |_| {}).unwrap(), PointRead::Found);
-        assert_eq!(r.get_point_with(b"absent", |_| {}).unwrap(), PointRead::NotFound);
-        assert_eq!(r.get_point_with(b"sub", |_| {}).unwrap(), PointRead::Subtree);
-        assert_eq!(r.get_point_into(b"small", &mut Vec::new()).unwrap(), PointRead::Found);
+        assert_eq!(
+            r.get_point_with(b"small", |_| {}).unwrap(),
+            PointRead::Found
+        );
+        assert_eq!(
+            r.get_point_with(b"absent", |_| {}).unwrap(),
+            PointRead::NotFound
+        );
+        assert_eq!(
+            r.get_point_with(b"sub", |_| {}).unwrap(),
+            PointRead::Subtree
+        );
+        assert_eq!(
+            r.get_point_into(b"small", &mut Vec::new()).unwrap(),
+            PointRead::Found
+        );
     }
 
     let rs = db.start_read_session().unwrap();

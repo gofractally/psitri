@@ -39,13 +39,20 @@ pub(crate) struct PinnedMap {
 
 impl PinnedMap {
     pub(crate) fn new(header: MemRegion) -> PinnedMap {
-        PinnedMap { region: header, at: p::MLOCK_SEGMENTS }
+        PinnedMap {
+            region: header,
+            at: p::MLOCK_SEGMENTS,
+        }
     }
     fn word(&self, level_at: usize, index: usize) -> u64 {
-        self.region.atomic_u64(self.at + level_at + index * 8).load(Relaxed)
+        self.region
+            .atomic_u64(self.at + level_at + index * 8)
+            .load(Relaxed)
     }
     fn set_word(&self, level_at: usize, index: usize, value: u64) {
-        self.region.atomic_u64(self.at + level_at + index * 8).store(value, Relaxed)
+        self.region
+            .atomic_u64(self.at + level_at + index * 8)
+            .store(value, Relaxed)
     }
     /// `count()`.
     pub(crate) fn count(&self) -> u32 {
@@ -63,7 +70,9 @@ impl PinnedMap {
             return false;
         }
         self.set_word(0, i0, old0 | bit);
-        self.region.atomic_u32(self.at + COUNT).store(self.count() + 1, Relaxed);
+        self.region
+            .atomic_u32(self.at + COUNT)
+            .store(self.count() + 1, Relaxed);
         if old0 == 0 {
             let i1 = i0 / 64;
             let old1 = self.word(L1, i1);
@@ -87,7 +96,9 @@ impl PinnedMap {
             return false;
         }
         self.set_word(0, i0, old0 & !bit);
-        self.region.atomic_u32(self.at + COUNT).store(self.count().saturating_sub(1), Relaxed);
+        self.region
+            .atomic_u32(self.at + COUNT)
+            .store(self.count().saturating_sub(1), Relaxed);
         if old0 == bit {
             let i1 = i0 / 64;
             let new1 = self.word(L1, i1) & !(1 << (i0 % 64));

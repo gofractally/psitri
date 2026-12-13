@@ -60,7 +60,8 @@ pub enum SessionOperation {
 }
 /// `session_operation_count`.
 pub const SESSION_OPERATION_COUNT: usize = 25;
-const _: () = assert!(SessionOperation::TreeRemoveRangeCounted as usize + 1 == SESSION_OPERATION_COUNT);
+const _: () =
+    assert!(SessionOperation::TreeRemoveRangeCounted as usize + 1 == SESSION_OPERATION_COUNT);
 /// `session_operation_names`.
 pub const SESSION_OPERATION_NAMES: [&str; SESSION_OPERATION_COUNT] = [
     "cursor.get",
@@ -481,11 +482,15 @@ impl HealthShared {
         out.compact_unpinned_threshold_bytes =
             crate::compactor::compact_threshold_bytes(unpinned_mb);
         out.compact_pinned_threshold_bytes = crate::compactor::compact_threshold_bytes(pinned_mb);
-        out.address_space_asked_bytes = h.atomic_u64(state::OFFSET_ADDRESS_SPACE_ASKED).load(Relaxed);
-        out.address_space_granted_bytes =
-            h.atomic_u64(state::OFFSET_ADDRESS_SPACE_GRANTED).load(Relaxed);
-        out.compactor_bytes_copied =
-            h.atomic_u64(state::OFFSET_COMPACTOR_BYTES_COPIED).load(Relaxed);
+        out.address_space_asked_bytes = h
+            .atomic_u64(state::OFFSET_ADDRESS_SPACE_ASKED)
+            .load(Relaxed);
+        out.address_space_granted_bytes = h
+            .atomic_u64(state::OFFSET_ADDRESS_SPACE_GRANTED)
+            .load(Relaxed);
+        out.compactor_bytes_copied = h
+            .atomic_u64(state::OFFSET_COMPACTOR_BYTES_COPIED)
+            .load(Relaxed);
         for seg in 0..out.segment_count as usize {
             let at = state::OFFSET_SEGMENT_DATA + seg * m::SIZE;
             let flags = h.atomic_u32(at + m::FLAGS).load(Relaxed);
@@ -554,12 +559,22 @@ impl HealthShared {
         out.cache_difficulty = h
             .atomic_u64(state::cache_difficulty::CACHE_DIFFICULTY)
             .load(Relaxed);
-        out.read_cache =
-            crate::mapped_memory::cache_difficulty::CacheDifficulty::new(&self.header, state::OFFSET_CACHE_DIFFICULTY)
-                .totals();
-        out.read_cache_backlog = queue_usage(h, state::session_data::RCACHE_QUEUE, state::session_data::RCACHE_QUEUE_SIZE);
+        out.read_cache = crate::mapped_memory::cache_difficulty::CacheDifficulty::new(
+            &self.header,
+            state::OFFSET_CACHE_DIFFICULTY,
+        )
+        .totals();
+        out.read_cache_backlog = queue_usage(
+            h,
+            state::session_data::RCACHE_QUEUE,
+            state::session_data::RCACHE_QUEUE_SIZE,
+        );
         out.release = self.release.stats(|| {
-            queue_usage(h, state::session_data::RELEASE_QUEUE, state::session_data::RELEASE_QUEUE_SIZE)
+            queue_usage(
+                h,
+                state::session_data::RELEASE_QUEUE,
+                state::session_data::RELEASE_QUEUE_SIZE,
+            )
         });
         if self.session_ops.len() >= session_ops::BYTES {
             for session in 0..session_ops::SESSIONS {

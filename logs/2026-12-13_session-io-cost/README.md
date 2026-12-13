@@ -7,18 +7,26 @@ their object in a pinned segment and in another one (`rust/sal/src/session_io.rs
 This is the measurement of what that costs the engine's users, before and
 after, with the engine's own benchmark programs, one thread and several.
 
-A measurement on a developer machine that was in use (load average 6 to 9 of
+A measurement on a developer machine that was in use (load average 6 to 10 of
 16 cores throughout). The first two runs, of the first version of the
-counters, were undisturbed. The two runs of the code as committed were not:
-the machine's speed came and went under them (see "Contention"), and what
-they show is taken from the runs that were not slowed. The result, in short:
+counters, were undisturbed. The first two runs of the code as committed were
+not: the machine's speed came and went under them (see "Contention"). A
+third, with the machine held awake for its length, was undisturbed, and the
+figures for the committed code are taken from it. The result, in short:
 
 - Writes, cursors and scans, and the read cache's sampling path: no
   difference that the runs of one binary do not show among themselves.
 - The fastest read there is (a point read of a 24-byte value through a tree
-  the thread keeps, 85 ns): 1 to 2 % slower in the release profile and about
-  3 % slower built as one codegen unit, 1 to 2.5 ns a read. That is
-  `user_read_bytes`, the only counter on that path.
+  the thread keeps, 82 to 87 ns): 1 to 2 % slower in the release profile and
+  2 to 3 % slower built as one codegen unit, 0.7 to 2.4 ns a read.
+- `user_read_bytes` is the only counter on that path, but that difference is
+  not the count itself. With the count compiled out (the feature
+  `user-read-bytes` off) the release-profile build reads 2.4 to 3.4 % faster
+  than with it, and the one-codegen-unit build 0.4 to 2.4 % *slower* than
+  with it. Where the compiler puts the read's code (whether
+  `Tree::get_range_with` is inlined into the caller's loop, for one) moves
+  this figure by more than the count does: the baseline itself differs by 5
+  to 6 % between the two builds.
 - Telling hot from cold at every read (a word of the pinned map and two adds
   for each object read) instead of estimating it from the sampled reads
   costs 2 to 5 % of point reads and 4 to 6 % of inserts and updates
@@ -36,9 +44,16 @@ Not release evidence.
   `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`.
 - before (`A`, `A1`): the parent of the commit that adds this directory (the
   benchmark programs, and no counter). after (`R`, `R1`): the code of the
-  commit that adds this directory (the binaries were built one step before
-  it, from the same code: the commit changed comments and a test after
-  them).
+  commit that adds this directory. For the first two runs of it the binaries
+  were built one step before that commit, from the same code (the commit
+  changed comments and a test after them); for the third run, from the
+  commit after it, which adds the feature `user-read-bytes` and leaves the
+  code that is compiled with the feature on as it was.
+- `N`, `N1` (third run): that same commit built with `--no-default-features`
+  on the package (`cargo build --release -p psitri --no-default-features
+  --example ...`, and the same for `sal_art_ref`): the feature
+  `user-read-bytes` off, so that `AllocatorSession::count_user_read` is
+  empty. Everything else of the counters stays.
 
 ## The programs
 
@@ -66,6 +81,7 @@ order of the variants rotated from round to round (`rounds.sh` in this
 directory). `tables.py` makes every table here from the raw output:
 
     python3 tables.py rounds A B raw/first-version.txt
+    python3 tables.py rounds A R raw/final-3.txt
     python3 tables.py undisturbed A R 5 raw/final-1.txt raw/final-2.txt
 
 `rounds` (for the undisturbed runs) gives, for each figure, the median and
@@ -83,6 +99,102 @@ variant has only one or two such runs of a figure, that figure is not worth
 more than they are. The full tables are in `tables/`.
 
 ## The code as committed
+
+`raw/final-3.txt`: nine rounds, `rounds.sh <logs> 9 1 A R N A1 R1 N1`, 17:10
+to 17:40, with the machine held awake for the length of the run (see
+"Contention"). Undisturbed: `A`'s spread is 1 to 7 % for 27 of the 36
+figures, 10 to 14 % for eight (`get_root`, the cursor at 2 and 8 threads,
+two of the scan's point reads, the update at 4 threads) and 60 % for
+`get_root` at 8 threads, where the threads contend for the root.
+`tables/final-3-*.md` have every figure, and best against best beside what
+is here: how much slower the second variant is than the first, as the
+median over the rounds of round N against round N.
+
+| figure | A median | A spread | R vs A | N vs A | R vs N | A1 median | A1 spread | R1 vs A1 | N1 vs A1 | R1 vs N1 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| get_cache: off, ns/op | 196.5 | 4.2% | +1.3% | +0.6% | +0.5% | 198.4 | 3.9% | +0.2% | -0.9% | +0.1% |
+| get_cache: on, no draw wins, ns/op | 196.6 | 4.0% | +1.1% | -0.1% | +0.8% | 198.6 | 4.6% | +0.2% | -0.6% | +0.5% |
+| get_cache: on, initial difficulty, ns/op | 197.2 | 4.8% | +2.0% | +1.0% | +1.1% | 199.4 | 4.0% | -0.3% | -0.3% | -0.2% |
+| get_cache: on, every draw wins, ns/op | 199.9 | 2.9% | +2.0% | +1.1% | +0.3% | 201.9 | 2.0% | +0.5% | -0.2% | +0.2% |
+| readers get_root, 1 thr, ops/s per thread | 5,183,457 | 12.2% | -2.7% | -4.3% | -0.8% | 5,197,390 | 8.4% | -4.3% | -3.7% | +0.2% |
+| readers shared, 1 thr, ops/s per thread | 11,488,307 | 3.1% | +0.8% | -1.5% | +3.4% | 12,193,946 | 1.8% | +1.7% | +4.5% | -1.4% |
+| readers shared, 2 thr, ops/s per thread | 11,358,289 | 1.8% | +1.9% | -1.4% | +3.1% | 12,014,274 | 3.7% | +2.9% | +5.0% | -2.1% |
+| readers shared, 4 thr, ops/s per thread | 11,159,904 | 3.0% | +1.5% | -1.3% | +2.6% | 11,887,851 | 3.3% | +2.2% | +4.9% | -2.4% |
+| readers shared, 8 thr, ops/s per thread | 11,176,685 | 2.9% | +1.7% | -0.7% | +2.4% | 11,773,510 | 8.3% | +1.7% | +2.8% | -0.4% |
+| readers cursor, 1 thr, ops/s per thread | 1,825,632 | 3.8% | -0.1% | -1.1% | +0.3% | 1,831,150 | 5.5% | +1.1% | -0.1% | +1.2% |
+| scan: write psitri::big::Transaction, ns/key | 557.0 | 2.9% | +1.3% | +1.4% | +0.5% | 590.6 | 3.7% | -0.8% | -1.2% | -0.2% |
+| scan: scan psitri::big::Cursor, ns/key | 35.9 | 7.0% | +1.7% | +1.7% | -0.3% | 36.6 | 2.5% | +1.4% | +0.5% | +0.5% |
+| scan: get psitri::big::Tree, ns/key | 299.5 | 10.1% | +0.7% | -0.3% | -1.3% | 298.7 | 3.2% | +0.4% | +0.1% | +0.6% |
+| write: sal_art_ref inserts, ops/s | 1,787,747 | 0.8% | -0.1% | -0.2% | +0.1% | 1,796,036 | 0.8% | +0.4% | +0.7% | -0.0% |
+| write: sal_art_ref gets in a transaction, ops/s | 8,135,858 | 4.5% | -1.0% | -0.2% | -2.8% | 8,135,841 | 6.3% | +0.5% | -0.3% | +0.4% |
+| writers insert, 1 thr, ops/s per thread | 1,864,558 | 4.1% | -0.8% | +0.6% | -0.3% | 1,849,255 | 3.5% | -0.9% | -0.6% | -0.1% |
+| writers update, 1 thr, ops/s per thread | 2,030,187 | 1.6% | +0.7% | +0.2% | +0.0% | 2,018,212 | 3.3% | +0.7% | +0.7% | -0.2% |
+| writers get, 1 thr, ops/s per thread | 10,819,059 | 3.6% | +0.1% | +0.1% | -0.0% | 10,899,760 | 5.8% | +1.3% | +2.0% | -0.5% |
+| writers insert, 4 thr, ops/s per thread | 1,260,949 | 7.4% | +2.0% | +0.9% | +1.3% | 1,210,789 | 18.4% | -5.4% | -2.5% | -0.3% |
+| writers update, 4 thr, ops/s per thread | 1,020,531 | 12.3% | -0.0% | +1.9% | -1.0% | 1,014,714 | 20.2% | -0.2% | -0.7% | +0.6% |
+| writers get, 4 thr, ops/s per thread | 9,681,299 | 2.2% | +0.0% | -0.6% | +0.5% | 9,744,313 | 1.4% | +1.6% | +1.6% | +0.1% |
+
+What can be said of them:
+
+- Nothing but the point reads is slower than before by more than the
+  baseline is from itself, in either build: inserts and updates, scans,
+  cursors, the sal_art_ref programs (its inserts are where the bytes
+  allocated are counted) and all four lines of `get_cache`, the last of
+  which pays for the estimate of hot and cold reads at every read. Over the
+  36 figures the median difference is +0.1 % (`R` against `A`) and +0.3 %
+  (`R1` against `A1`).
+- `readers shared` is slower at every number of threads: 0.8 to 1.9 % in the
+  release profile, 1.7 to 2.9 % as one codegen unit, which is 0.7 to 2.4 ns
+  of the 82 to 87 a read takes. Best against best: -0.8 to +1.9 %, and +0.6
+  to +1.6 %. The slowed runs had given 1 to 1.5 % and 2.3 to 3.7 % (below).
+- `writers get`, the same kind of read through a transaction, is unchanged
+  in the release profile (-0.9 to +0.1 % at 1 to 8 threads) and 1.3 to 2.2 %
+  slower as one codegen unit, with the count (`R1`) and without it (`N1`,
+  1.6 to 2.0 %) alike.
+
+### With the count compiled out
+
+If the count of the bytes handed over were what `readers shared` pays, the
+build without it would read as fast as the baseline, and the build with it
+slower than that one by what it is slower than the baseline. The two ways of
+building say two different things:
+
+| readers `shared` | R vs A | N vs A | R vs N | R1 vs A1 | N1 vs A1 | R1 vs N1 |
+|---|---|---|---|---|---|---|
+| 1 thread | +0.8 % | -1.5 % | +3.4 % | +1.7 % | +4.5 % | -1.4 % |
+| 2 threads | +1.9 % | -1.4 % | +3.1 % | +2.9 % | +5.0 % | -2.1 % |
+| 4 threads | +1.5 % | -1.3 % | +2.6 % | +2.2 % | +4.9 % | -2.4 % |
+| 8 threads | +1.7 % | -0.7 % | +2.4 % | +1.7 % | +2.8 % | -0.4 % |
+| best against best, 1 to 8 threads | -0.8 to +1.9 % | -1.7 to -0.7 % | +0.1 to +2.6 % | +0.6 to +1.6 % | +2.7 to +4.6 % | -3.8 to -1.3 % |
+
+- Release profile: without the count the read is 0.7 to 1.5 % faster than
+  the baseline, and 2.4 to 3.4 % faster than with the count.
+- One codegen unit: without the count it is 2.8 to 5.0 % slower than the
+  baseline, and 0.4 to 2.4 % slower than with the count.
+
+The builds do not differ in what they count but in where the compiler put
+the code. In the release profile's `bench_readers` of `R`,
+`psitri::big::Tree::get_range_with` is a function of its own that the
+benchmark's loop calls, for each of its two point reads (`nm -C` has
+`<psitri::engines::big::Tree>::get_range_with::<bench_readers::main::{closure..}>`
+twice); in `A` and in `N` it is inlined into the loop, as it is in all three
+one-codegen-unit builds. (`bench_writers` has
+`Transaction::get_range_with` standing alone in all three release-profile
+builds and in none of the others; `bench_scan` has `Tree::get_range_with`
+alone in all six.) So in the release profile `R` pays for a call that `A`
+and `N` do not make; and where the three are compiled alike, taking the
+count out gains nothing. The baseline, the same source, reads 5 to 6 %
+faster on this figure as one codegen unit than in the release profile
+(`tables/final-3-A-A1.md`).
+
+So the count alone has no figure that this method can give: it is below what
+the placement of the code does to this loop, 3 to 5 % either way. What the
+committed code costs this read as a whole is the 1 to 3 % above. An
+`#[inline]` on these read wrappers of `psitri::big` (a few lines each around
+the engine's read) would take the chance out of it; that is a change of its
+own, to be measured for itself.
+
+## The first two runs of the code as committed
 
 Two runs of nine rounds, `rounds.sh <logs> 9 1 A R A1 R1`, 16:06 to 16:29 and
 16:31 to 16:50, both slowed for most of their length (see "Contention"):
@@ -117,9 +229,11 @@ What can be said of them:
   that has undisturbed runs of both: 1 to 1.5 % in the release profile,
   2.3 to 3.7 % as one codegen unit; 1 to 2.5 ns of the 85 a read takes. The
   undisturbed runs of one binary lie within 2 % of each other for this
-  figure. This is the cost of `user_read_bytes`: the bytes a read hands over
-  are summed and added to the session's block after the read, and nothing
-  else was added to that path. (For comparison, counting the operations,
+  figure. `user_read_bytes` is the only counter on that path (the bytes a
+  read hands over are summed and added to the session's block after the
+  read), and these runs were first taken for its cost; the third run, with
+  the count compiled out, shows that it is not the count itself (above).
+  (For comparison, counting the operations,
   `logs/2026-12-04_op-count-cost`, cost a scan about 1 ns per key for its
   two counts.)
 - `writers get` in the one-codegen-unit build (+4.8 %, +3.5 % at 2 threads,
@@ -135,7 +249,8 @@ What can be said of them:
   against `A1`) differs by -5 to +9 % from figure to figure, best against
   best, which is the size of what the placement of code alone does here.
 
-This part is to be measured again on the machine when it is left alone.
+The third run is this measurement again with the machine held awake, and
+agrees with it where these runs have something to stand on.
 
 ## The first version, and what it cost
 
@@ -218,9 +333,10 @@ that allocate:
 ## Contention
 
 Two processes of the system (`spindump`, about two cores, and
-`mediaanalysisd`, about one) ran through all four runs, the undisturbed ones
-included, and are most of the load average given in the `rounds.txt` part of
-each raw file.
+`mediaanalysisd`, about one) ran through the first four runs, the undisturbed
+ones included, and are most of the load average given in the `rounds.txt`
+part of each raw file. (They were not looked for during the fifth; its load
+average was the same.)
 
 The machine was unattended, its display off. Until 15:28 it stayed awake.
 From 15:28 to 16:02, and again from 16:50, its power log shows it entering
@@ -232,6 +348,14 @@ on end, all variants alike, with the full speed returning in between (round
 1 of the first run is undisturbed in all four variants). The programs that
 go through `psitri::big` were hit much harder than the two that use
 `sal_art_ref` directly. What it was that slowed them was not found.
+
+The third run of the committed code (17:10 to 17:40) was started as
+`caffeinate -i -s ./rounds.sh ...`: the system's own command that keeps the
+machine from sleeping for as long as the command it is given runs, and
+changes no setting. The power log has its last maintenance sleep at 17:08
+and none during the run, and no program of any variant was slowed as in the
+two runs before. That the sleeps (or what the machine does between them)
+were what slowed those runs is what this suggests; it was not shown.
 
 ## Raw output
 

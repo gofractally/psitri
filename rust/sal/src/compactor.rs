@@ -311,7 +311,8 @@ pub const fn compact_threshold_bytes(mb: u32) -> u64 {
 /// THE one decision: the compactor's pass ([`compact_pass`]) and the health
 /// figures' count of compactable segments (`HealthShared::sample`) both call
 /// it, so the two cannot disagree, and a change of policy is a change of this
-/// function's body. The C++ has the same function with the same cases.
+/// function's body. The C++ has the same function with the same cases, but
+/// for the wait since sealing, which is this port's so far.
 ///
 /// * `seg`: the segment (not looked at today: for a policy that keeps state
 ///   per segment)
@@ -334,11 +335,14 @@ pub const fn compact_threshold_bytes(mb: u32) -> u64 {
 /// sealed.
 ///
 /// "Sealed for at least": `now_ms - sealed_ms >= min_sealed_ms`. A sealing
-/// time that is not known, or that lies after `now_ms` (the clock counts from
-/// the machine's start: a segment sealed before the last restart can carry
-/// any time), is taken for long ago: such a segment waits for nothing, and no
-/// segment waits longer than `min_sealed_ms` from the moment the store is
-/// opened.
+/// time that is not known, or that lies after `now_ms`, is taken for long
+/// ago: such a segment waits for nothing. (The clock counts from the
+/// machine's start, so a segment sealed before the last restart can carry
+/// any time: one after now, or one before now by less than the wait, and
+/// then it waits until the clock has passed that time by `min_sealed_ms`,
+/// which is never longer than `min_sealed_ms` from the first look at it.
+/// A segment sealed AFTER the caller read `now_ms` is not such a segment:
+/// [`sealed_ms_for`] tells the two apart.)
 #[inline]
 pub const fn qualifies(
     seg: u32,
@@ -369,23 +373,42 @@ pub const fn qualifies(
 /// for sealed long ago.
 pub const SEALED_NOT_KNOWN: u64 = 0;
 
-/// The sealing time [`qualifies`] is to be given for segment `seg` of the
-/// segment file `segs`: the close time in the segment's footer, read only
-/// where the answer can depend on it (a wait is set, and the segment is the
-/// compactor's to take and over the threshold of its kind);
-/// [`SEALED_NOT_KNOWN`] otherwise. So with no wait set, which is the default,
-/// no pass and no health sample reads a segment, as before; with one, the
-/// last page of each segment that is over its threshold is read.
+/// What a caller that read the clock at `now_ms` gives [`qualifies`] for a
+/// close time `close_ms` it read from a footer after that. A pass reads the
+/// clock once and then scans; a segment that is sealed during the scan
+/// carries a time after `now_ms`, and [`qualifies`] takes a time after now
+/// for one from before the machine's last start: long ago. So a time after
+/// `now_ms` is held against the clock as it is at this moment (`clock`):
+/// not after that either, the segment was sealed since the caller read its
+/// clock, and it is given `now_ms`: sealed this moment, it waits.
+#[inline]
+pub(crate) fn sealed_as_of(close_ms: u64, now_ms: u64, clock: impl FnOnce() -> u64) -> u64 {
+    if close_ms > now_ms && close_ms <= clock() {
+        now_ms
+    } else {
+        close_ms
+    }
+}
+
+/// The sealing time [`qualifies`] is to be given, with `now_ms`, for segment
+/// `seg` of the segment file `segs`: the close time in the segment's footer
+/// ([`sealed_as_of`] `now_ms`), read only where the answer can depend on it
+/// (a wait is set, and the segment is the compactor's to take and over the
+/// threshold of its kind); [`SEALED_NOT_KNOWN`] otherwise. So with no wait
+/// set, which is the default, no pass and no health sample reads a segment,
+/// as before; with one, the last page of each segment that is over its
+/// threshold is read, at each pass and each sample, for as long as it waits.
 ///
 /// The caller has loaded `flags` with acquire if it acts on the answer (the
 /// footer's close time is stored before the state word hands the segment
-/// over), and `seg` lies in the file.
+/// over), read `now_ms` from the store's clock, and `seg` lies in the file.
 #[inline]
 pub(crate) fn sealed_ms_for(
     segs: MemRegion,
     seg: u32,
     freed: u32,
     flags: u32,
+    now_ms: u64,
     thresholds: &CompactThresholds,
 ) -> u64 {
     // (the clause of a store that cannot grow never asks for the time)
@@ -401,7 +424,11 @@ pub(crate) fn sealed_ms_for(
     {
         return SEALED_NOT_KNOWN;
     }
-    Segment::new(segs, seg).close_time()
+    sealed_as_of(
+        Segment::new(segs, seg).close_time(),
+        now_ms,
+        crate::allocator::now_msec,
+    )
 }
 
 /// One segment in a list of a threshold pass: what the list is ordered by
@@ -471,7 +498,7 @@ fn compact_threshold_pass(
             continue;
         }
         let freed = alloc.segment_freed_space(seg);
-        let sealed_ms = sealed_ms_for(alloc.segs_region(), seg, freed, flags, &thresholds);
+        let sealed_ms = sealed_ms_for(alloc.segs_region(), seg, freed, flags, now_ms, &thresholds);
         if !qualifies(seg, freed, flags, sealed_ms, now_ms, &thresholds) {
             continue;
         }
@@ -825,6 +852,42 @@ mod tests {
         fn recovery_walk(&self, _: Object<'_>, _: &mut RecoveryContext<'_>) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// gofractally/psitri#63: a pass reads its clock once, then scans. A
+    /// segment sealed during the scan carries a time after the pass's clock;
+    /// taken as it is, `qualifies` would call it sealed before the machine's
+    /// last start, long ago, and the pass would take it without its wait.
+    #[test]
+    fn a_segment_sealed_after_the_pass_read_its_clock_is_not_one_sealed_long_ago() {
+        let wait = CompactThresholds {
+            unpinned_bytes: 1,
+            pinned_bytes: 1,
+            cannot_grow_bytes: 0,
+            min_sealed_ms: 30_000,
+        };
+        let read_only = state::segment_meta::READ_ONLY;
+        let now = 1_000_000;
+        let never = || -> u64 { panic!("the clock is read only for a time after now") };
+        // not after the pass's clock: as it is, the clock is not asked again
+        assert_eq!(sealed_as_of(now, now, never), now);
+        assert_eq!(sealed_as_of(now - 1, now, never), now - 1);
+        assert_eq!(sealed_as_of(SEALED_NOT_KNOWN, now, never), SEALED_NOT_KNOWN);
+        // sealed 5 ms after the pass read its clock; the clock is 7 ms on
+        // (or exactly there): sealed this moment, it waits
+        for clock in [now + 7, now + 5] {
+            let sealed = sealed_as_of(now + 5, now, || clock);
+            assert_eq!(sealed, now);
+            assert!(!qualifies(1, 2, read_only, sealed, now, &wait));
+        }
+        // (taken as it is it would not wait: what this is for)
+        assert!(qualifies(1, 2, read_only, now + 5, now, &wait));
+        // after the clock as it is now, too: from before the last start,
+        // long ago, it waits for nothing
+        let sealed = sealed_as_of(now + 5, now, || now + 4);
+        assert_eq!(sealed, now + 5);
+        assert!(qualifies(1, 2, read_only, sealed, now, &wait));
+        assert_eq!(sealed_as_of(u64::MAX, now, || now + 4), u64::MAX);
     }
 
     #[test]

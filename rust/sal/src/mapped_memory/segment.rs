@@ -81,6 +81,8 @@ const O_SESSION_ID: usize = FOOT + offset_of!(SegmentFooter, session_id);
 const O_SEG_SEQUENCE: usize = FOOT + offset_of!(SegmentFooter, seg_sequence);
 const O_OPEN_TIME: usize = FOOT + offset_of!(SegmentFooter, open_time_usec);
 const O_CLOSE_TIME: usize = FOOT + offset_of!(SegmentFooter, close_time_usec);
+// (read and written as an atomic word: `Segment::close_time`)
+const _: () = assert!(O_CLOSE_TIME % 8 == 0);
 const O_PROVIDER_SEQUENCE: usize = FOOT + offset_of!(SegmentFooter, provider_sequence);
 const O_LAST_AHEADER_POS: usize = FOOT + offset_of!(SegmentFooter, last_aheader_pos);
 const O_AGE: usize = FOOT + offset_of!(SegmentFooter, age_accumulator);

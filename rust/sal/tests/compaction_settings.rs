@@ -876,6 +876,14 @@ fn a_segment_over_its_threshold_waits_until_it_has_been_sealed_for_the_time_set(
     assert_eq!(a.compact_thresholds_now().min_sealed_ms, 600_000);
     assert_eq!(h.segments_compactable, 0);
     assert_eq!(count_qualifying(&a), 0);
+    // A wait that is over for all four (no compactor runs yet): health
+    // counts them again, as the pass would take them.
+    a.set_compact_min_sealed_ms(1).unwrap();
+    assert!(eventually(|| sal::current_time_msec() > youngest));
+    assert_eq!(through_reader(&a).segments_compactable, 4);
+    assert_eq!(count_qualifying(&a), 4);
+    a.set_compact_min_sealed_ms(600_000).unwrap();
+    assert_eq!(through_reader(&a).segments_compactable, 0);
     let mut bg = Allocator::start_background_threads(&a).unwrap();
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(a.health().compactor_bytes_copied, 0);
@@ -910,13 +918,15 @@ fn a_segment_over_its_threshold_waits_until_it_has_been_sealed_for_the_time_set(
         "moved {} ms after the youngest was sealed",
         moved_at - youngest
     );
-    assert!(seen_waiting > 0);
     assert!(eventually(|| whole
         .iter()
         .all(|&s| all_moved(&a, &ses, &f, s))));
     assert_eq!(a.health().compactor_bytes_copied, live);
+    // (how many samples fell into the wait depends on how the machine ran
+    // this test: printed, not asserted)
     println!(
-        "[settings] a wait of {WAIT} ms: first move seen {} ms after the youngest was sealed",
+        "[settings] a wait of {WAIT} ms: first move seen {} ms after the youngest was sealed, \
+         {seen_waiting} samples before it showed nothing compactable",
         moved_at - youngest
     );
 
@@ -928,6 +938,111 @@ fn a_segment_over_its_threshold_waits_until_it_has_been_sealed_for_the_time_set(
     assert_eq!(a.compact_min_sealed_ms(), 0);
     assert_eq!(a.health().compact_min_sealed_ms, 0);
     close(a);
+}
+
+/// The wait since sealing is the compactor thread's: `compact_now`, which
+/// takes what its caller's threshold says, does not wait.
+#[test]
+fn compact_now_does_not_wait_since_sealing() {
+    let dir = Scratch::new("sealed-now");
+    let a = open(&dir, config(8, 8), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    let mut f = fill(&a, &mut ses, 2);
+    let whole: Vec<u32> = f
+        .by_segment
+        .keys()
+        .copied()
+        .filter(|&s| s != f.active)
+        .collect();
+    for &seg in &whole {
+        free_to_just_under(&a, &mut ses, &mut f, seg, 8 * MIB, true);
+    }
+    ses.sync(SyncType::None, &[]).unwrap();
+    a.set_compact_min_sealed_ms(600_000).unwrap();
+    assert_eq!(through_reader(&a).segments_compactable, 0);
+    let stats = a.compact_now((8 * MIB) as u32).unwrap();
+    assert_eq!(stats.segments, 2);
+    for &seg in &whole {
+        assert!(all_moved(&a, &ses, &f, seg), "segment {seg}");
+    }
+    ses.finish().unwrap();
+    close(a);
+}
+
+/// A close cuts the free segments off the end of the file. With a wait since
+/// sealing set a health sample reads segment footers, so the cut holds
+/// samples back for its moment; it does not end them: after
+/// `close_in_place` a reader goes on answering, with the segments that are
+/// left, and it answers `None` only once the store is dropped.
+#[test]
+fn a_reader_answers_through_a_close_that_cuts_the_file_and_until_the_drop() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    let dir = Scratch::new("sealed-close");
+    let a = open(&dir, config(8, 8), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    let mut f = fill(&a, &mut ses, 6);
+    // Everything but the first segment's objects is released, and the
+    // segments that held it are taken back (nothing is live in them, nothing
+    // is copied): what is behind the first segment is free at the close.
+    let first = *f.by_segment.keys().next().unwrap();
+    for (&seg, objects) in f.by_segment.iter_mut() {
+        if seg != first {
+            for o in objects.drain(..) {
+                ses.release(o).unwrap();
+            }
+        }
+    }
+    ses.sync(SyncType::None, &[]).unwrap();
+    ses.finish().unwrap();
+    // (the first has freed only the end no object fitted in)
+    assert!(segments(&a)[first as usize].freed < OBJECT_BYTES);
+    let stats = a.compact_now(OBJECT_BYTES).unwrap();
+    assert_eq!((stats.segments, stats.bytes_moved), (6, 0));
+    // The first segment is over its threshold, and a wait is set: a sample
+    // reads its footer.
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    free_to_just_under(&a, &mut ses, &mut f, first, 8 * MIB, true);
+    ses.finish().unwrap();
+    assert_eq!(through_reader(&a).segments_compactable, 1);
+    a.set_compact_min_sealed_ms(600_000).unwrap();
+    assert_eq!(through_reader(&a).segments_compactable, 0);
+    let reader = a.health_reader();
+    let before = reader.sample().expect("open").segment_count;
+    assert!(before >= 7, "{before}");
+
+    let stop = AtomicBool::new(false);
+    let samples = AtomicU64::new(0);
+    let mut a = Arc::try_unwrap(a).ok().expect("the only owner");
+    std::thread::scope(|scope| {
+        let sampler = scope.spawn(|| {
+            // every sample answers, before, during and after the cut
+            while !stop.load(Relaxed) {
+                let h = reader.sample().expect("the store is not dropped");
+                assert!(h.segment_count <= before);
+                samples.fetch_add(1, Relaxed);
+            }
+        });
+        let at_least = |n: u64| {
+            let from = samples.load(Relaxed);
+            assert!(eventually(|| samples.load(Relaxed) >= from + n));
+        };
+        at_least(100);
+        a.close_in_place().unwrap();
+        at_least(100);
+        stop.store(true, Relaxed);
+        sampler.join().unwrap();
+    });
+    let after = reader.sample().expect("closed in place, not dropped");
+    assert!(
+        after.segment_count < before,
+        "the close cut nothing: {} of {before} segments left",
+        after.segment_count
+    );
+    assert_eq!(after.segment_count, first + 1);
+    assert_eq!(after.compact_min_sealed_ms, 600_000);
+    assert_eq!(after.segments_compactable, 0);
+    drop(a);
+    assert!(reader.sample().is_none());
 }
 
 /// The C++ keeps one prepared segment per active write session. This port

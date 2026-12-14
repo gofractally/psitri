@@ -12,10 +12,21 @@
 //! another with relaxed loads: they may disagree with each other by what
 //! happened between two loads.
 //!
+//! One exception, and only where the store's owner has set a wait since
+//! sealing ([`crate::Allocator::set_compact_min_sealed_ms`]; the default is
+//! none): to count the compactable segments as the compactor would, a sample
+//! then reads the close time in the footer of each segment that is over its
+//! threshold, one word in the segment's last page. That page is the
+//! segment's sync and footer page and as a rule in memory; where it is not,
+//! the sample waits for it to be read from the file.
+//!
 //! The reader is a handle of its own: it shares with the allocator only the
 //! regions of those files and a gate. The allocator closes the gate before it
 //! unmaps anything (waiting for a sample that is under way, which takes
-//! microseconds); a reader that outlives its store answers `None`.
+//! microseconds, or with a wait since sealing set as long as its footer reads
+//! take); a reader that outlives its store answers `None`. While a close
+//! cuts the free segments off the file's end the gate holds samples back:
+//! one that comes then waits for the cut, and counts what is left.
 //!
 //! The fields have the names and meanings of the C++ `sal::store_health`.
 
@@ -361,7 +372,10 @@ pub struct SegmentHealth {
 }
 const _: () = assert!(core::mem::size_of::<SegmentHealth>() == 16);
 
+/// The gate word: the samples under way, and above them two bits.
 const GATE_CLOSED: u32 = 1 << 31;
+/// Samples are held back for a moment ([`HealthShared::hold_samples`]).
+const GATE_HELD: u32 = 1 << 30;
 const PRIOR_UNKNOWN: u8 = 255;
 
 /// What a [`HealthReader`] and its allocator share.
@@ -481,16 +495,46 @@ impl HealthShared {
     /// on, and the one that is under way (if any) is waited for.
     pub(crate) fn retire(&self) {
         self.gate.fetch_or(GATE_CLOSED, SeqCst);
-        while self.gate.load(SeqCst) & !GATE_CLOSED != 0 {
+        self.wait_for_samples();
+    }
+    /// The allocator is about to cut segments off the end of its file
+    /// (`close`: the free tail) and stays usable for reads after it: no
+    /// sample is under way when this returns, and one that comes while the
+    /// value returned is alive waits until it is dropped. A sample can be
+    /// reading a footer (with a wait since sealing set) of a segment it saw
+    /// read-only a moment ago; the cut unmaps that page.
+    pub(crate) fn hold_samples(&self) -> SamplesHeld<'_> {
+        self.gate.fetch_or(GATE_HELD, SeqCst);
+        self.wait_for_samples();
+        SamplesHeld(self)
+    }
+    fn wait_for_samples(&self) {
+        while self.gate.load(SeqCst) & !(GATE_CLOSED | GATE_HELD) != 0 {
             std::thread::yield_now();
         }
     }
+    /// A sample starts: counted in the gate, unless the gate is closed
+    /// (false) or held (waited for). The count goes up only from a gate
+    /// word that has neither bit, so once either is set no sample starts.
     fn enter(&self) -> bool {
-        if self.gate.fetch_add(1, SeqCst) & GATE_CLOSED != 0 {
-            self.gate.fetch_sub(1, SeqCst);
-            return false;
+        let mut gate = self.gate.load(SeqCst);
+        loop {
+            if gate & GATE_CLOSED != 0 {
+                return false;
+            }
+            if gate & GATE_HELD != 0 {
+                std::thread::yield_now();
+                gate = self.gate.load(SeqCst);
+                continue;
+            }
+            match self
+                .gate
+                .compare_exchange_weak(gate, gate + 1, SeqCst, SeqCst)
+            {
+                Ok(_) => return true,
+                Err(now) => gate = now,
+            }
         }
-        true
     }
     fn leave(&self) {
         self.gate.fetch_sub(1, SeqCst);
@@ -558,8 +602,14 @@ impl HealthShared {
             }
             // (a footer is read only with a wait since sealing set, and then
             // only of a segment that is over its threshold)
-            let sealed_ms =
-                crate::compactor::sealed_ms_for(self.segs, seg as u32, freed, flags, &thresholds);
+            let sealed_ms = crate::compactor::sealed_ms_for(
+                self.segs,
+                seg as u32,
+                freed,
+                flags,
+                now_ms,
+                &thresholds,
+            );
             if crate::compactor::qualifies(seg as u32, freed, flags, sealed_ms, now_ms, &thresholds)
             {
                 out.segments_compactable += 1;
@@ -670,6 +720,14 @@ impl HealthShared {
             };
         }
         n
+    }
+}
+
+/// [`HealthShared::hold_samples`]: samples start again when this is dropped.
+pub(crate) struct SamplesHeld<'a>(&'a HealthShared);
+impl Drop for SamplesHeld<'_> {
+    fn drop(&mut self) {
+        self.0.gate.fetch_and(!GATE_HELD, SeqCst);
     }
 }
 

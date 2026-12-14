@@ -1122,7 +1122,10 @@ impl Database {
         self.core.with_sa(|db| Ok(db.health()))
     }
     /// A handle that samples the health figures by itself: relaxed loads of
-    /// atomics in the mapped header and `session_ops.bin`. No segment is read,
+    /// atomics in the mapped header and `session_ops.bin`. No segment is read
+    /// (but, with a wait since sealing set, the close time in the footer of
+    /// each segment that is over its threshold:
+    /// [`Database::set_compact_min_sealed_ms`]),
     /// no lock is taken (not this database's, not the store's provider lock),
     /// nothing is allocated, the filesystem is not asked. For a thread that is
     /// not a session, as often as wanted, while writers and the compactor

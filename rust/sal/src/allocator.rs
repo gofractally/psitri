@@ -1480,6 +1480,11 @@ impl Allocator {
     /// the compactor runs: in force from its next pass and in the health
     /// figures at once. Refused on a store opened read-only (it has no
     /// compactor).
+    ///
+    /// It cannot be given at open: an engine that starts the compactor in its
+    /// open runs it without a wait until this is called. What that reaches is
+    /// a segment sealed less than `ms` before the store was last closed, on a
+    /// store reopened within that time and already over its threshold.
     pub fn set_compact_min_sealed_ms(&self, ms: u64) -> Result<()> {
         if self.read_only() {
             return Err(Error::InvalidArgument(
@@ -1496,8 +1501,11 @@ impl Allocator {
     }
     /// When the writer of segment `seg` finished it, on the store's clock
     /// (milliseconds since the machine started): the close time in the
-    /// segment's footer. 0 for a segment that is being written or is free, and
-    /// for a number past the file's end.
+    /// segment's footer. 0 for a segment that is being written, for one that
+    /// has never been written, and for a number past the file's end. A
+    /// segment that is free after having been compacted keeps the time of its
+    /// last sealing until it is handed out again: it says something only
+    /// about a segment that is read-only.
     pub fn segment_sealed_ms(&self, seg: u32) -> u64 {
         if (seg as u64) < self.segment_count() {
             self.segment(seg).close_time()
@@ -2237,11 +2245,12 @@ impl Allocator {
             // The tail's pages are unmapped here. A health sample may be
             // reading the close time in a segment's footer
             // (`compactor::sealed_ms_for`, with a wait since sealing set), of a
-            // segment it saw read-only a moment ago: no sample is under way,
-            // and none starts, from here on. (The allocator is at its end
-            // either way: `close` consumes it and `Drop` is where this runs
-            // otherwise.)
-            self.health.retire();
+            // segment it saw read-only a moment ago: none is under way while
+            // the tail is cut, and one that comes meanwhile waits and counts
+            // the segments that are left. (After `close_in_place` a reader
+            // goes on answering, as before.)
+            let health = Arc::clone(&self.health);
+            let _held = health.hold_samples();
             self.rw_mut().segs.truncate(keep)?;
             let len = self.rw().segs.file_size();
             self.segs_len.store(len, Release);

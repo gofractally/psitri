@@ -116,6 +116,7 @@ pub use sal::{CompactStats, StorageBound, StorageFull, StorageUsage};
 pub use sal::{
     HealthLimitKind, HealthReader, SegmentHealth, SessionIoCounts, SessionIoRow, SessionKind,
     SessionOperation, StoreHealth, SESSION_OPERATION_COUNT, SESSION_OPERATION_NAMES,
+    USER_READ_BYTES_COUNTED,
 };
 pub use sal_art_ref::RecoveryMode;
 

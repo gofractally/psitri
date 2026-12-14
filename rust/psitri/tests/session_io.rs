@@ -25,9 +25,10 @@ fn io(db: &big::Database) -> (u64, u64) {
 }
 
 /// What `user_read_bytes` shows of `read` bytes handed over: all of them, or
-/// nothing where the count is compiled out (the feature `user-read-bytes`).
+/// nothing where the count is compiled out (sal's feature `user-read-bytes`,
+/// by what the engine itself says of this build).
 fn counted(read: u64) -> u64 {
-    if cfg!(feature = "user-read-bytes") {
+    if big::USER_READ_BYTES_COUNTED {
         read
     } else {
         0

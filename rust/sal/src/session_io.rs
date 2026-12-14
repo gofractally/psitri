@@ -43,7 +43,11 @@
 //!
 //! (`user_read_bytes` is counted with the crate's feature `user-read-bytes`,
 //! which is on by default. Without it that count is compiled out and stays
-//! 0: a build for measuring what the count costs a read.)
+//! 0: a build for measuring what the count costs a read. Cargo builds one
+//! `sal` for a whole program, with the feature on if any crate of the build
+//! asks for it, and a dependency on `sal`, `sal_art_ref` or `psitri` with
+//! its default features does: the count is off only where every one of them
+//! is taken without. [`USER_READ_BYTES_COUNTED`] says what a build got.)
 //!
 //! # Bytes allocated: the advance of the allocation positions
 //!
@@ -318,6 +322,11 @@ unsafe fn piece<T>(slot: &AtomicPtr<T>) -> &T {
     // SAFETY: the caller's: not freed while `slot` is borrowed.
     unsafe { &*p }
 }
+
+/// Whether this build counts `user_read_bytes` (the feature
+/// `user-read-bytes`). Where it does not, the figure is 0 and says nothing
+/// of what was read.
+pub const USER_READ_BYTES_COUNTED: bool = cfg!(feature = "user-read-bytes");
 
 impl SessionIo {
     /// The engine handed `bytes` of keys and values to its caller.

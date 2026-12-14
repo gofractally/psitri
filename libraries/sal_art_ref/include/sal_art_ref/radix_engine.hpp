@@ -8368,13 +8368,14 @@ namespace sal_art_ref::radix
                                                            min_free_disk_space);
       }
       /// Change the compaction thresholds of an open store, in MiB of freed space: a
-      /// segment that is not pinned is compacted from `unpinned_mb` on, a pinned one
-      /// from `pinned_mb` on. 0..sal::max_compact_threshold_mb (the segment size, 32);
-      /// the largest value means only a segment that is wholly freed. Out of range:
-      /// std::invalid_argument, nothing changed. Any thread, while the compactor runs;
-      /// in force from the compactor's next pass and in health() at once. The values
-      /// given in the config passed to open are in force from the open (defaults 16
-      /// and 4). See sal::allocator::set_compact_thresholds.
+      /// segment that is not pinned qualifies for compaction from `unpinned_mb` on, a
+      /// pinned one from `pinned_mb` on. 0..sal::max_compact_threshold_mb (the segment
+      /// size, 32); the largest value means only a segment that is wholly freed. Out of
+      /// range: std::invalid_argument, nothing changed. Any thread, while the compactor
+      /// runs; in force from the compactor's next pass and in health() at once. The
+      /// values given in the config passed to open are in force from the open (defaults
+      /// 16 and 4). Which of the segments that qualify a pass moves: see
+      /// sal::allocator::set_compact_thresholds.
       void set_compact_thresholds(uint32_t unpinned_mb, uint32_t pinned_mb)
       {
          _engine.underlying_allocator().set_compact_thresholds(unpinned_mb, pinned_mb);

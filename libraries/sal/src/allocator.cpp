@@ -240,7 +240,7 @@ namespace sal
     * Uses binary search to find insertion point and rotation for efficient insertion.
     * 
     * @tparam N Size of the array
-    * @tparam T Type of the first element in pair (segment number type)
+    * @tparam T Type of the first element in pair (what is listed)
     * @param arr The array to insert into
     * @param current_size Current number of elements in the array
     * @param new_value Pair to be inserted
@@ -260,7 +260,8 @@ namespace sal
          auto begin = arr.begin();
          auto end   = arr.begin() + std::min(N, static_cast<size_t>(current_size));
 
-         // Find insertion position using binary search (for descending order by age)
+         // Find insertion position using binary search (for descending order of the
+         // pairs' second: an age, or a count of freed bytes)
          auto insertion_point =
              std::upper_bound(begin, end, new_value,
                               [](const auto& a, const auto& b) { return a.second > b.second; });

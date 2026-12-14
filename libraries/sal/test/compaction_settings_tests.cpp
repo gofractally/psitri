@@ -4,7 +4,7 @@
 // them (segment size, thresholds, address space asked and granted, bytes the
 // compactor copied, syncs and their padding).
 //
-// The Rust port has the same cases: rust/sal_art_ref/tests/compaction_settings.rs.
+// The Rust port has the same cases: rust/sal/tests/compaction_settings.rs.
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
 #include <atomic>
@@ -673,16 +673,17 @@ TEST_CASE("the threshold pass counts the freed space of the segments it moves",
       live_in_young += f.by_segment[seg].size() * uint64_t(object_bytes);
    const uint64_t deferrals_before = a.storage().background_deferrals;
    a.start_background_threads();
-   CHECK(eventually([&] {
+   const bool young_moved = eventually([&] {
       for (auto seg : young)
          if (!all_moved(a, *ses, f, seg))
             return false;
       return true;
-   }));
+   });
    std::this_thread::sleep_for(std::chrono::milliseconds(150));
    // (a segment the compactor had no room for is left for a later pass, and the passes
    // after it see other lists: a failure below with this not 0 is that, not the gate)
    CAPTURE(a.storage().background_deferrals - deferrals_before);
+   CHECK(young_moved);
    for (auto seg : old)
    {
       INFO("segment " << seg);

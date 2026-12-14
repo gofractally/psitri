@@ -1136,8 +1136,10 @@ impl Database {
         self.core.with_sa(|db| Ok(db.health_reader()))
     }
     /// C++ `database::set_compact_thresholds`: changes the compaction thresholds
-    /// of the open store, in MiB of freed space: a segment is compacted from
-    /// `unpinned_mb` on, a pinned one from `pinned_mb` on.
+    /// of the open store, in MiB of freed space: a segment qualifies for
+    /// compaction from `unpinned_mb` on, a pinned one from `pinned_mb` on
+    /// (which of those that qualify a pass moves:
+    /// [`sal::Allocator::set_compact_thresholds`]).
     /// 0..=32 (the segment size; 32: only a segment that is wholly freed). Out
     /// of range: [`Error::InvalidArgument`], nothing changed. Any thread, while
     /// the compactor runs; in force from the compactor's next pass and in the

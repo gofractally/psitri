@@ -308,7 +308,7 @@ pub const fn compact_threshold_bytes(mb: u32) -> u64 {
 /// C++ `sal::qualifies`: does segment `seg` qualify for compaction now?
 /// (gofractally/psitri#52)
 ///
-/// THE one decision: the compactor's pass ([`compact_pass`]) and the health
+/// THE one decision: the compactor's pass (`compact_threshold_pass`) and the health
 /// figures' count of compactable segments (`HealthShared::sample`) both call
 /// it, so the two cannot disagree, and a change of policy is a change of this
 /// function's body. The C++ has the same function with the same cases, but
@@ -334,15 +334,21 @@ pub const fn compact_threshold_bytes(mb: u32) -> u64 {
 /// freed space is at or over `thresholds.cannot_grow_bytes`, whenever it was
 /// sealed.
 ///
-/// "Sealed for at least": `now_ms - sealed_ms >= min_sealed_ms`. A sealing
+/// "Sealed for at least": `now_ms - sealed_ms >= min_sealed_ms`, both in
+/// whole milliseconds (a segment can be taken up to 1 ms early). A sealing
 /// time that is not known, or that lies after `now_ms`, is taken for long
-/// ago: such a segment waits for nothing. (The clock counts from the
-/// machine's start, so a segment sealed before the last restart can carry
-/// any time: one after now, or one before now by less than the wait, and
-/// then it waits until the clock has passed that time by `min_sealed_ms`,
-/// which is never longer than `min_sealed_ms` from the first look at it.
-/// A segment sealed AFTER the caller read `now_ms` is not such a segment:
-/// [`sealed_ms_for`] tells the two apart.)
+/// ago: such a segment qualifies now.
+///
+/// The clock counts from the machine's start, so a segment sealed before the
+/// last restart can carry any time. One after now qualifies until the clock
+/// reaches it and, if it has not been moved by then, does not for the
+/// `min_sealed_ms` that follow; one before now by less than the wait does
+/// not until the clock has passed it by `min_sealed_ms`. Either way such a
+/// segment is held back once, for `min_sealed_ms` at most. A segment sealed
+/// AFTER the caller read `now_ms` is not such a segment and must wait:
+/// [`sealed_ms_for`] holds a time after `now_ms` against the clock as it
+/// is by then. (A time from before the restart that falls between the two
+/// readings is taken for one of these, in that one evaluation.)
 #[inline]
 pub const fn qualifies(
     seg: u32,
@@ -396,8 +402,10 @@ pub(crate) fn sealed_as_of(close_ms: u64, now_ms: u64, clock: impl FnOnce() -> u
 /// (a wait is set, and the segment is the compactor's to take and over the
 /// threshold of its kind); [`SEALED_NOT_KNOWN`] otherwise. So with no wait
 /// set, which is the default, no pass and no health sample reads a segment,
-/// as before; with one, the last page of each segment that is over its
-/// threshold is read, at each pass and each sample, for as long as it waits.
+/// as before; with one, one word in the last page of each segment that is
+/// read-only and over its threshold is read at each pass and each sample:
+/// while the segment waits, and after its wait for as long as the pass does
+/// not move it (an idle compactor makes a pass about every millisecond).
 ///
 /// The caller has loaded `flags` with acquire if it acts on the answer (the
 /// footer's close time is stored before the state word hands the segment
@@ -888,6 +896,75 @@ mod tests {
         assert_eq!(sealed, now + 5);
         assert!(qualifies(1, 2, read_only, sealed, now, &wait));
         assert_eq!(sealed_as_of(u64::MAX, now, || now + 4), u64::MAX);
+    }
+
+    /// The same through [`sealed_ms_for`], which a pass and a health sample
+    /// call: the close time in a footer, held against the clock of this
+    /// machine. One segment of zeroes stands for the segment file.
+    #[test]
+    fn the_sealing_time_read_from_a_footer_after_the_callers_clock() {
+        let mut file = vec![0u64; SEGMENT_SIZE as usize / 8];
+        // SAFETY: the vector outlives the region, and nothing else touches it.
+        let segs = unsafe { MemRegion::new(file.as_mut_ptr().cast(), SEGMENT_SIZE as usize) };
+        let read_only = state::segment_meta::READ_ONLY;
+        let wait = CompactThresholds {
+            unpinned_bytes: 16 << 20,
+            pinned_bytes: 16 << 20,
+            cannot_grow_bytes: 0,
+            min_sealed_ms: 30_000,
+        };
+        let over = 16 << 20;
+        let clock = crate::allocator::now_msec();
+        assert!(clock > 5, "the machine started a moment ago");
+        let sealed = |close_ms: u64, freed: u32, flags: u32, now_ms: u64, t: &CompactThresholds| {
+            Segment::new(segs, 0).set_close_time(close_ms);
+            sealed_ms_for(segs, 0, freed, flags, now_ms, t)
+        };
+        // Sealed now, by a caller whose clock reading is 5 ms old: the time
+        // in the footer lies after that reading and not after the clock. It
+        // is given the caller's now, and waits.
+        let now_ms = clock - 5;
+        let at = sealed(clock, over, read_only, now_ms, &wait);
+        assert_eq!(at, now_ms);
+        assert!(!qualifies(0, over, read_only, at, now_ms, &wait));
+        // sealed before the caller's reading: as it is
+        assert_eq!(
+            sealed(now_ms - 1, over, read_only, now_ms, &wait),
+            now_ms - 1
+        );
+        assert_eq!(sealed(now_ms, over, read_only, now_ms, &wait), now_ms);
+        // a time this machine's clock will not reach during the test (from
+        // before its last start): as it is, long ago
+        let far = clock + 1_000_000_000;
+        let at = sealed(far, over, read_only, now_ms, &wait);
+        assert_eq!(at, far);
+        assert!(qualifies(0, over, read_only, at, now_ms, &wait));
+        // The footer is read only where the answer can depend on it: not
+        // with no wait set, not under the threshold, not in another state,
+        // and not for the clause of a store that cannot grow.
+        let none = CompactThresholds {
+            min_sealed_ms: 0,
+            ..wait
+        };
+        assert_eq!(
+            sealed(clock, over, read_only, now_ms, &none),
+            SEALED_NOT_KNOWN
+        );
+        assert_eq!(
+            sealed(clock, over - 1, read_only, now_ms, &wait),
+            SEALED_NOT_KNOWN
+        );
+        let active = state::segment_meta::ACTIVE;
+        assert_eq!(sealed(clock, over, active, now_ms, &wait), SEALED_NOT_KNOWN);
+        let full = CompactThresholds {
+            cannot_grow_bytes: DEADEST_MIN_FREED_BYTES,
+            ..wait
+        };
+        assert_eq!(
+            sealed(clock, over - 1, read_only, now_ms, &full),
+            SEALED_NOT_KNOWN
+        );
+        drop(file);
     }
 
     #[test]

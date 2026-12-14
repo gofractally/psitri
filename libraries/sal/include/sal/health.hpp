@@ -69,10 +69,12 @@ namespace sal
       /// Flag pinned (beside any state). The mlock bitmap is mutex-guarded and is not
       /// read; this is the flag the provider sets with it.
       uint32_t segments_pinned = 0;
-      /// Segments the compactor would take now: read-only and in no other state
-      /// (segment_meta::may_compact), with freed space at or over the configured
-      /// threshold for their kind (compact_pinned_unused_threshold_mb for pinned,
-      /// compact_unpinned_unused_threshold_mb for the others).
+      /// Segments that qualify for compaction now (sal::qualifies): read-only and in no
+      /// other state (segment_meta::may_compact), with freed space at or over the
+      /// configured threshold for their kind (compact_pinned_unused_threshold_mb for
+      /// pinned, compact_unpinned_unused_threshold_mb for the others). A pass moves
+      /// segments only when those it would move give back a whole segment between
+      /// them: this can stay above 0 while nothing is moved.
       uint32_t segments_compactable = 0;
       /// Sum of freed space over segments that are not free.
       uint64_t reclaimable_bytes = 0;

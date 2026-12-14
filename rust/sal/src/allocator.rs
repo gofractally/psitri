@@ -1417,6 +1417,13 @@ impl Allocator {
     /// a pass may see the new value of one and the old of the other.
     ///
     /// Each applies to the segments of its kind, by the `pinned` flag.
+    ///
+    /// To qualify is not yet to be moved (gofractally/psitri#66): of the
+    /// segments of a kind that qualify, a pass moves the 8 youngest (16 of the
+    /// pinned) when those hold a whole segment of freed space between them,
+    /// else the 8 (16) deadest if those do, else none. So a low threshold
+    /// copies nothing for less than a segment back, and does not keep what is
+    /// dead waiting behind what is young.
     pub fn set_compact_thresholds(&self, unpinned_mb: u32, pinned_mb: u32) -> Result<()> {
         use crate::config::{RuntimeConfig as C, MAX_COMPACT_THRESHOLD_MB as MOST};
         if self.read_only() {

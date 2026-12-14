@@ -466,7 +466,7 @@ fn thresholds_set_at_run_time_decide_what_the_compactor_takes() {
         assert!(none_moved(&a, &ses, &f, seg));
     }
 
-    // What health counts as compactable is what the pass takes: with the
+    // What health counts as compactable is what qualifies for the pass: with the
     // compactor stopped, at each threshold, the count is the one
     // `sal::qualifies` gives for the segments as they are, and at 8 MiB it is
     // the segments freed to just over it.
@@ -591,110 +591,139 @@ fn the_largest_threshold_takes_only_a_segment_that_is_wholly_freed() {
     close(a);
 }
 
-/// The unpinned threshold pass's choice over the segments as they are, as the
-/// pass makes it: scanned by number, the 8 youngest (by virtual age; of two of
-/// one age the one scanned first) of the segments that qualify. Returns the
-/// freed space of every segment that was in the list at some point of the
-/// scan, and of the segments in the list at its end.
-fn threshold_scan(a: &Allocator) -> (u64, u64, Vec<u32>) {
+/// The unpinned threshold pass's lists over the segments as they are, as the
+/// pass makes them: scanned by number, of the segments that qualify the 8
+/// youngest (by virtual age; of two of one age the one scanned first) and the
+/// 8 deadest (by freed space; of two equally dead the one scanned first).
+struct Scan {
+    /// The freed space of every segment that was in the list of the youngest
+    /// at some point of the scan (what the gate summed before psitri#66).
+    entered: u64,
+    /// The youngest, by number, and the freed space they hold between them.
+    youngest: Vec<u32>,
+    youngest_hold: u64,
+    /// The deadest, the deadest first, and what they hold.
+    deadest: Vec<u32>,
+    deadest_hold: u64,
+}
+fn threshold_scan(a: &Allocator) -> Scan {
     const N: usize = 8;
     let t = a.compact_thresholds_now().for_threshold_pass();
-    let mut list: Vec<(u32, u64, u64)> = Vec::new(); // (segment, age, freed)
+    let mut youngest: Vec<(u32, u64, u64)> = Vec::new(); // (segment, age, freed)
+    let mut deadest: Vec<(u32, u64)> = Vec::new(); // (segment, freed)
     let mut entered = 0u64;
     for (seg, s) in segments(a).iter().enumerate() {
         if s.flags & PINNED != 0 || !qualifies(seg as u32, s.freed, s.flags, 0, 0, &t) {
             continue;
         }
-        if list.len() < N || s.vage > list[list.len() - 1].1 {
-            let at = list.partition_point(|&(_, v, _)| v >= s.vage);
-            list.insert(at, (seg as u32, s.vage, s.freed as u64));
-            list.truncate(N);
-            entered += s.freed as u64;
+        let freed = s.freed as u64;
+        if youngest.len() < N || s.vage > youngest[youngest.len() - 1].1 {
+            let at = youngest.partition_point(|&(_, v, _)| v >= s.vage);
+            youngest.insert(at, (seg as u32, s.vage, freed));
+            youngest.truncate(N);
+            entered += freed;
+        }
+        if deadest.len() < N || freed > deadest[deadest.len() - 1].1 {
+            let at = deadest.partition_point(|&(_, f)| f >= freed);
+            deadest.insert(at, (seg as u32, freed));
+            deadest.truncate(N);
         }
     }
-    (
+    let mut by_number: Vec<u32> = youngest.iter().map(|&(seg, _, _)| seg).collect();
+    by_number.sort_unstable();
+    Scan {
         entered,
-        list.iter().map(|&(_, _, freed)| freed).sum(),
-        list.iter().map(|&(seg, _, _)| seg).collect(),
-    )
+        youngest: by_number,
+        youngest_hold: youngest.iter().map(|&(_, _, freed)| freed).sum(),
+        deadest: deadest.iter().map(|&(seg, _)| seg).collect(),
+        deadest_hold: deadest.iter().map(|&(_, freed)| freed).sum(),
+    }
 }
-
-/// gofractally/psitri#66: the threshold pass moves the n youngest segments that
-/// qualify when THEY give back a whole segment between them. A segment that
-/// was in the list during the scan and was pushed out of it by a younger one
-/// is not moved, and its freed space does not count.
-///
-/// Ten segments, the two oldest freed to just over 15 MiB, the eight youngest
-/// to just over 1 MiB, at a threshold of 1 MiB: all ten qualify, the eight
-/// youngest are the list, and they hold 8.5 MiB of freed space at most. The
-/// two old ones were in the list while the scan passed them (38 MiB over the
-/// scan). Moving the eight would write 248 MiB to get 8 back.
-#[test]
-fn the_threshold_pass_counts_the_freed_space_of_the_segments_it_moves() {
-    let dir = Scratch::new("gate-sum");
-    let a = open(&dir, config(32, 32), OpenMode::CreateNew);
-    let mut ses = AllocatorSession::new(&a).unwrap();
-
-    const OLD: usize = 2;
-    const YOUNG: usize = 8; // the pass's n for segments that are not pinned
-    let mut f = fill_paced(&a, &mut ses, OLD + YOUNG, Duration::from_millis(4));
+/// Ten segments filled one after the other, each younger than the one before:
+/// the two oldest and the eight youngest (the pass's n for segments that are
+/// not pinned), by number.
+fn two_old_and_eight_young(
+    a: &Allocator,
+    ses: &mut AllocatorSession<'_>,
+) -> (Filled, Vec<u32>, Vec<u32>) {
+    let f = fill_paced(a, ses, 10, Duration::from_millis(4));
     let whole: Vec<u32> = f
         .by_segment
         .keys()
         .copied()
         .filter(|&s| s != f.active)
         .collect();
-    assert_eq!(whole.len(), OLD + YOUNG);
+    assert_eq!(whole.len(), 10);
     // filled in the order of their numbers, each younger than the one before
     for pair in whole.windows(2) {
-        let s = segments(&a);
+        let s = segments(a);
         assert!(s[pair[0] as usize].vage < s[pair[1] as usize].vage);
         assert_eq!(s[pair[0] as usize].flags & !PINNED, READ_ONLY);
         assert_eq!(s[pair[1] as usize].flags & !PINNED, READ_ONLY);
     }
-    let (old, young) = whole.split_at(OLD);
+    let young = whole[2..].to_vec();
+    (f, whole[..2].to_vec(), young)
+}
 
-    for &seg in old {
-        let now = free_to_just_under(&a, &mut ses, &mut f, seg, 15 * MIB, true) as u64;
-        assert!(now >= 15 * MIB && now < 15 * MIB + OBJECT_BYTES as u64);
+/// gofractally/psitri#66: the threshold pass moves segments when the ones it
+/// MOVES give back a whole segment between them. A segment that was in the
+/// list of the youngest during the scan and was pushed out of it by a younger
+/// one does not count for them.
+///
+/// Ten segments, the two oldest freed to just over 7 MiB, the eight youngest
+/// to just over 2.25 MiB, at a threshold of 1 MiB: all ten qualify. Over the
+/// scan the list of the youngest held 32.6 MiB; at its end it holds 18.5, and
+/// the eight deadest hold 28. No eight of them give a segment back: moving
+/// the eight youngest would write 237 MiB to get 18.5 back.
+#[test]
+fn the_threshold_pass_counts_the_freed_space_of_the_segments_it_moves() {
+    let dir = Scratch::new("gate-sum");
+    let a = open(&dir, config(32, 32), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    let (mut f, old, young) = two_old_and_eight_young(&a, &mut ses);
+
+    for &seg in &old {
+        let now = free_to_just_under(&a, &mut ses, &mut f, seg, 7 * MIB, true) as u64;
+        assert!(now >= 7 * MIB && now < 7 * MIB + OBJECT_BYTES as u64);
     }
-    for &seg in young {
-        let now = free_to_just_under(&a, &mut ses, &mut f, seg, MIB, true) as u64;
-        assert!(now >= MIB && now < MIB + OBJECT_BYTES as u64);
+    for &seg in &young {
+        let now = free_to_just_under(&a, &mut ses, &mut f, seg, 9 * MIB / 4, true) as u64;
+        assert!(now >= 9 * MIB / 4 && now < 9 * MIB / 4 + OBJECT_BYTES as u64);
     }
     ses.sync(SyncType::None, &[]).unwrap();
     a.set_compact_thresholds(1, 1).unwrap();
 
     // The case: every one of the ten qualifies; over the scan the list held a
-    // segment's worth of freed space and more, at its end it does not.
-    assert_eq!(a.health().segments_compactable as usize, OLD + YOUNG);
-    let (entered, in_list, mut list) = threshold_scan(&a);
-    list.sort_unstable();
-    assert_eq!(list, young);
-    assert!(entered >= SEGMENT_SIZE, "{entered}");
-    assert!(in_list < SEGMENT_SIZE, "{in_list}");
+    // segment's worth of freed space and more; at its end it does not, and
+    // neither do the eight deadest.
+    assert_eq!(a.health().segments_compactable, 10);
+    let scan = threshold_scan(&a);
+    assert_eq!(scan.youngest, young);
+    assert!(scan.entered >= SEGMENT_SIZE, "{}", scan.entered);
+    assert!(scan.youngest_hold < SEGMENT_SIZE, "{}", scan.youngest_hold);
+    assert!(scan.deadest_hold < SEGMENT_SIZE, "{}", scan.deadest_hold);
 
     // Nothing is moved, pass after pass.
     let mut bg = Allocator::start_background_threads(&a).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(a.health().compactor_bytes_copied, 0);
-    for &seg in &whole {
+    for &seg in old.iter().chain(&young) {
         assert!(none_moved(&a, &ses, &f, seg), "segment {seg}");
         assert_eq!(segments(&a)[seg as usize].flags & !PINNED, READ_ONLY);
     }
     assert!(bg.stop());
 
-    // The eight youngest freed to just over 4 MiB each: now the list holds a
-    // whole segment, and the eight are moved. The two old ones are the list
-    // after that, with 30 MiB and a little between them: they stay.
-    for &seg in young {
+    // The eight youngest freed to just over 4 MiB each: now they hold a whole
+    // segment, and they are the ones that are moved, though the two old ones
+    // are deader. Those two are what qualifies after that, with 14 MiB between
+    // them: they stay.
+    for &seg in &young {
         free_to_just_under(&a, &mut ses, &mut f, seg, 4 * MIB, true);
     }
     ses.sync(SyncType::None, &[]).unwrap();
-    let (_, in_list, mut list) = threshold_scan(&a);
-    list.sort_unstable();
-    assert_eq!(list, young);
-    assert!(in_list >= SEGMENT_SIZE, "{in_list}");
+    let scan = threshold_scan(&a);
+    assert_eq!(scan.youngest, young);
+    assert!(scan.youngest_hold >= SEGMENT_SIZE, "{}", scan.youngest_hold);
     let live_in_young: u64 = young
         .iter()
         .map(|s| f.by_segment[s].len() as u64 * OBJECT_BYTES as u64)
@@ -704,11 +733,83 @@ fn the_threshold_pass_counts_the_freed_space_of_the_segments_it_moves() {
         .iter()
         .all(|&s| all_moved(&a, &ses, &f, s))));
     std::thread::sleep(Duration::from_millis(150));
-    for &seg in old {
+    for &seg in &old {
         assert!(none_moved(&a, &ses, &f, seg), "segment {seg}");
         assert_eq!(segments(&a)[seg as usize].flags & !PINNED, READ_ONLY);
     }
     assert_eq!(a.health().compactor_bytes_copied, live_in_young);
+
+    assert!(bg.stop());
+    ses.finish().unwrap();
+    close(a);
+}
+
+/// gofractally/psitri#66, the other half: when the n youngest that qualify do
+/// not hold a segment between them and there are more than n, the pass does
+/// not wait for them: it takes the n DEADEST of the segments that qualify, if
+/// those hold one. Without this a store with a low threshold stops being
+/// compacted: the list of the youngest is full of segments that have only
+/// just crossed the threshold, and whatever is older waits behind them,
+/// however dead.
+///
+/// Ten segments, the two oldest freed to just over 15 MiB, the eight youngest
+/// to just over 1 MiB, at a threshold of 1 MiB. The eight youngest hold
+/// 8.5 MiB. The eight deadest are the two old ones and six of the young, with
+/// 36.5 MiB: those are moved, the two old ones among them. The two that are
+/// left hold 2 MiB and stay.
+#[test]
+fn when_the_youngest_do_not_hold_a_segment_the_deadest_that_do_are_moved() {
+    let dir = Scratch::new("gate-deadest");
+    let a = open(&dir, config(32, 32), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    let (mut f, old, young) = two_old_and_eight_young(&a, &mut ses);
+
+    for &seg in &old {
+        let now = free_to_just_under(&a, &mut ses, &mut f, seg, 15 * MIB, true) as u64;
+        assert!(now >= 15 * MIB && now < 15 * MIB + OBJECT_BYTES as u64);
+    }
+    for &seg in &young {
+        let now = free_to_just_under(&a, &mut ses, &mut f, seg, MIB, true) as u64;
+        assert!(now >= MIB && now < MIB + OBJECT_BYTES as u64);
+    }
+    ses.sync(SyncType::None, &[]).unwrap();
+    a.set_compact_thresholds(1, 1).unwrap();
+
+    // The case: the list of the youngest is full and does not hold a segment;
+    // the deadest do, and the two old ones are the first of them.
+    assert_eq!(a.health().segments_compactable, 10);
+    let scan = threshold_scan(&a);
+    assert_eq!(scan.youngest, young);
+    assert!(scan.youngest_hold < SEGMENT_SIZE, "{}", scan.youngest_hold);
+    assert!(scan.deadest_hold >= SEGMENT_SIZE, "{}", scan.deadest_hold);
+    assert_eq!(scan.deadest.len(), 8);
+    let mut first_two = scan.deadest[..2].to_vec();
+    first_two.sort_unstable();
+    assert_eq!(first_two, old);
+    let left: Vec<u32> = young
+        .iter()
+        .copied()
+        .filter(|s| !scan.deadest.contains(s))
+        .collect();
+    assert_eq!(left.len(), 2);
+    let live_in_deadest: u64 = scan
+        .deadest
+        .iter()
+        .map(|s| f.by_segment[s].len() as u64 * OBJECT_BYTES as u64)
+        .sum();
+
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    assert!(eventually(|| scan
+        .deadest
+        .iter()
+        .all(|&s| all_moved(&a, &ses, &f, s))));
+    // what is left does not hold a segment, and is not a full list
+    std::thread::sleep(Duration::from_millis(150));
+    for &seg in &left {
+        assert!(none_moved(&a, &ses, &f, seg), "segment {seg}");
+        assert_eq!(segments(&a)[seg as usize].flags & !PINNED, READ_ONLY);
+    }
+    assert_eq!(a.health().compactor_bytes_copied, live_in_deadest);
 
     assert!(bg.stop());
     ses.finish().unwrap();

@@ -183,15 +183,19 @@ namespace
          n += sal::qualifies(sal::segment_number(i), s[i].freed, s[i].flags, now, t);
       return n;
    }
-   // The unpinned threshold pass's choice over the segments as they are, as the pass
-   // makes it: scanned by number, the 8 youngest (by virtual age; of two of one age
-   // the one scanned first) of the segments that qualify.
+   // The unpinned threshold pass's lists over the segments as they are, as the pass
+   // makes them: scanned by number, of the segments that qualify the 8 youngest (by
+   // virtual age; of two of one age the one scanned first) and the 8 deadest (by freed
+   // space; of two equally dead the one scanned first).
    struct scan
    {
-      uint64_t              entered = 0;  // freed space of every segment that was in the
-                                          // list at some point of the scan
-      uint64_t              in_list = 0;  // ... of the segments in the list at its end
-      std::vector<uint32_t> list;         // those segments, by number
+      uint64_t              entered = 0;  // freed space of every segment that was in the list
+                                          // of the youngest at some point of the scan (what
+                                          // the gate summed before psitri#66)
+      std::vector<uint32_t> youngest;     // the youngest, by number
+      uint64_t              youngest_hold = 0;  // ... and the freed space they hold
+      std::vector<uint32_t> deadest;      // the deadest, the deadest first
+      uint64_t              deadest_hold = 0;
    };
    scan threshold_scan(const sal::allocator& a)
    {
@@ -199,35 +203,77 @@ namespace
       struct entry
       {
          uint32_t seg;
-         uint64_t vage;
+         uint64_t key;  // age, or freed space
          uint64_t freed;
       };
       const auto         t   = a.compact_thresholds_now().for_threshold_pass();
       const uint64_t     now = *sal::get_current_time_msec();
       const auto         s   = segments(a);
-      std::vector<entry> list;
+      std::vector<entry> youngest, deadest;
       scan               out;
+      // (true when the entry went in)
+      auto keep_largest = [](std::vector<entry>& list, entry e) {
+         if (list.size() == N and not(e.key > list.back().key))
+            return false;
+         auto at = std::find_if(list.begin(), list.end(),
+                                [&](const entry& have) { return have.key < e.key; });
+         list.insert(at, e);
+         if (list.size() > N)
+            list.pop_back();
+         return true;
+      };
       for (uint32_t i = 0; i < s.size(); ++i)
       {
          if ((s[i].flags & meta::pinned) or
              not sal::qualifies(sal::segment_number(i), s[i].freed, s[i].flags, now, t))
             continue;
-         if (list.size() < N or s[i].vage > list.back().vage)
-         {
-            auto at = std::find_if(list.begin(), list.end(),
-                                   [&](const entry& e) { return e.vage < s[i].vage; });
-            list.insert(at, entry{i, s[i].vage, s[i].freed});
-            if (list.size() > N)
-               list.pop_back();
+         if (keep_largest(youngest, entry{i, s[i].vage, s[i].freed}))
             out.entered += s[i].freed;
-         }
+         keep_largest(deadest, entry{i, s[i].freed, s[i].freed});
       }
-      for (const auto& e : list)
+      for (const auto& e : youngest)
       {
-         out.in_list += e.freed;
-         out.list.push_back(e.seg);
+         out.youngest_hold += e.freed;
+         out.youngest.push_back(e.seg);
       }
-      std::sort(out.list.begin(), out.list.end());
+      std::sort(out.youngest.begin(), out.youngest.end());
+      for (const auto& e : deadest)
+      {
+         out.deadest_hold += e.freed;
+         out.deadest.push_back(e.seg);
+      }
+      return out;
+   }
+   // Ten segments filled one after the other, each younger than the one before: the two
+   // oldest and the eight youngest (the pass's n for segments that are not pinned), by
+   // number.
+   struct ten
+   {
+      filled                f;
+      std::vector<uint32_t> old, young;
+   };
+   ten two_old_and_eight_young(sal::allocator& a, sal::allocator_session& ses)
+   {
+      ten out;
+      out.f = fill(a, ses, 10, std::chrono::milliseconds(4));
+      std::vector<uint32_t> whole;
+      for (auto& [seg, objs] : out.f.by_segment)
+         if (seg != out.f.active)
+         {
+            (out.old.size() < 2 ? out.old : out.young).push_back(seg);
+            whole.push_back(seg);
+         }
+      REQUIRE(out.young.size() == 8);
+      // filled in the order of their numbers, each younger than the one before
+      REQUIRE(eventually([&] {
+         const auto s = segments(a);
+         for (auto seg : whole)
+            if ((s[seg].flags & ~uint32_t(meta::pinned)) != meta::read_only)
+               return false;
+         return true;
+      }));
+      for (size_t i = 1; i < whole.size(); ++i)
+         REQUIRE(segments(a)[whole[i - 1]].vage < segments(a)[whole[i]].vage);
       return out;
    }
 }  // namespace
@@ -417,7 +463,7 @@ TEST_CASE("compaction thresholds set at run time decide what the compactor takes
    for (auto seg : f.by_segment)
       CHECK(none_moved(a, *ses, f, seg.first));
 
-   // What health counts as compactable is what the pass takes: with the compactor
+   // What health counts as compactable is what qualifies for the pass: with the compactor
    // stopped, at each threshold, the count is the one sal::qualifies gives for the
    // segments as they are, and at 8 MiB it is the segments freed to just over it.
    a.stop_compactor_thread();
@@ -550,16 +596,15 @@ TEST_CASE("the largest threshold takes only a segment that is wholly freed",
          ses->release(adr);
 }
 
-// gofractally/psitri#66: the threshold pass moves the n youngest segments that
-// qualify when THEY give back a whole segment between them. A segment that was in
-// the list during the scan and was pushed out of it by a younger one is not moved,
-// and its freed space does not count.
+// gofractally/psitri#66: the threshold pass moves segments when the ones it MOVES give
+// back a whole segment between them. A segment that was in the list of the youngest
+// during the scan and was pushed out of it by a younger one does not count for them.
 //
-// Ten segments, the two oldest freed to just over 15 MiB, the eight youngest to just
-// over 1 MiB, at a threshold of 1 MiB: all ten qualify, the eight youngest are the
-// list, and they hold 8.5 MiB of freed space at most. The two old ones were in the
-// list while the scan passed them (38 MiB over the scan). Moving the eight would
-// write 248 MiB to get 8 back.
+// Ten segments, the two oldest freed to just over 7 MiB, the eight youngest to just
+// over 2.25 MiB, at a threshold of 1 MiB: all ten qualify. Over the scan the list of the
+// youngest held 32.6 MiB; at its end it holds 18.5, and the eight deadest hold 28. No
+// eight of them give a segment back: moving the eight youngest would write 237 MiB to
+// get 18.5 back.
 TEST_CASE("the threshold pass counts the freed space of the segments it moves",
           "[sal][compaction][settings]")
 {
@@ -569,28 +614,109 @@ TEST_CASE("the threshold pass counts the freed space of the segments it moves",
    a.start_background_threads();
    a.stop_compactor_thread();
    auto ses = a.create_session();
+   auto [f, old, young] = two_old_and_eight_young(a, *ses);
 
-   constexpr uint32_t old_count = 2;
-   constexpr uint32_t young_count = 8;  // the pass's n for segments that are not pinned
-   auto f = fill(a, *ses, old_count + young_count, std::chrono::milliseconds(4));
-   std::vector<uint32_t> old, young, whole;
-   for (auto& [seg, objs] : f.by_segment)
-      if (seg != f.active)
+   for (auto seg : old)
+   {
+      const uint64_t now = free_to_just_under(a, *ses, f, seg, 7 * MiB, true);
+      CHECK(now >= 7 * MiB);
+      CHECK(now < 7 * MiB + object_bytes);
+   }
+   for (auto seg : young)
+   {
+      const uint64_t now = free_to_just_under(a, *ses, f, seg, 9 * MiB / 4, true);
+      CHECK(now >= 9 * MiB / 4);
+      CHECK(now < 9 * MiB / 4 + object_bytes);
+   }
+   ses->sync(sal::sync_type::none);
+   a.set_compact_thresholds(1, 1);
+
+   // The case: every one of the ten qualifies; over the scan the list held a segment's
+   // worth of freed space and more; at its end it does not, and neither do the eight
+   // deadest.
+   REQUIRE(a.health().segments_compactable == 10);
+   {
+      const scan now = threshold_scan(a);
+      REQUIRE(now.youngest == young);
+      REQUIRE(now.entered >= sal::segment_size);
+      REQUIRE(now.youngest_hold < sal::segment_size);
+      REQUIRE(now.deadest_hold < sal::segment_size);
+   }
+
+   // Nothing is moved, pass after pass.
+   a.start_background_threads();  // (restarts them all)
+   std::this_thread::sleep_for(std::chrono::milliseconds(300));
+   CHECK(a.health().compactor_bytes_copied == 0);
+   for (auto* part : {&old, &young})
+      for (auto seg : *part)
       {
-         (old.size() < old_count ? old : young).push_back(seg);
-         whole.push_back(seg);
+         INFO("segment " << seg);
+         CHECK(none_moved(a, *ses, f, seg));
+         CHECK((segments(a)[seg].flags & ~uint32_t(meta::pinned)) == meta::read_only);
       }
-   REQUIRE(young.size() == young_count);
-   // filled in the order of their numbers, each younger than the one before
-   REQUIRE(eventually([&] {
-      const auto s = segments(a);
-      for (auto seg : whole)
-         if ((s[seg].flags & ~uint32_t(meta::pinned)) != meta::read_only)
+   a.stop_compactor_thread();
+   REQUIRE(a.health().compactor_bytes_copied == 0);
+
+   // The eight youngest freed to just over 4 MiB each: now they hold a whole segment,
+   // and they are the ones that are moved, though the two old ones are deader. Those two
+   // are what qualifies after that, with 14 MiB between them: they stay.
+   for (auto seg : young)
+      free_to_just_under(a, *ses, f, seg, 4 * MiB, true);
+   ses->sync(sal::sync_type::none);
+   {
+      const scan now = threshold_scan(a);
+      CHECK(now.youngest == young);
+      CHECK(now.youngest_hold >= sal::segment_size);
+   }
+   uint64_t live_in_young = 0;
+   for (auto seg : young)
+      live_in_young += f.by_segment[seg].size() * uint64_t(object_bytes);
+   const uint64_t deferrals_before = a.storage().background_deferrals;
+   a.start_background_threads();
+   CHECK(eventually([&] {
+      for (auto seg : young)
+         if (!all_moved(a, *ses, f, seg))
             return false;
       return true;
    }));
-   for (size_t i = 1; i < whole.size(); ++i)
-      REQUIRE(segments(a)[whole[i - 1]].vage < segments(a)[whole[i]].vage);
+   std::this_thread::sleep_for(std::chrono::milliseconds(150));
+   // (a segment the compactor had no room for is left for a later pass, and the passes
+   // after it see other lists: a failure below with this not 0 is that, not the gate)
+   CAPTURE(a.storage().background_deferrals - deferrals_before);
+   for (auto seg : old)
+   {
+      INFO("segment " << seg);
+      CHECK(none_moved(a, *ses, f, seg));
+      CHECK((segments(a)[seg].flags & ~uint32_t(meta::pinned)) == meta::read_only);
+   }
+   CHECK(a.health().compactor_bytes_copied == live_in_young);
+
+   for (auto& [seg, objs] : f.by_segment)
+      for (auto adr : objs)
+         ses->release(adr);
+}
+
+// gofractally/psitri#66, the other half: when the n youngest that qualify do not hold a
+// segment between them and there are more than n, the pass does not wait for them: it
+// takes the n DEADEST of the segments that qualify, if those hold one. Without this a
+// store with a low threshold stops being compacted: the list of the youngest is full of
+// segments that have only just crossed the threshold, and whatever is older waits behind
+// them, however dead.
+//
+// Ten segments, the two oldest freed to just over 15 MiB, the eight youngest to just
+// over 1 MiB, at a threshold of 1 MiB. The eight youngest hold 8.5 MiB. The eight
+// deadest are the two old ones and six of the young, with 36.5 MiB: those are moved,
+// the two old ones among them. The two that are left hold 2 MiB and stay.
+TEST_CASE("when the youngest do not hold a segment the deadest that do are moved",
+          "[sal][compaction][settings]")
+{
+   temp_store     dir("gate_deadest");
+   sal::allocator a(dir.path, config(32, 32), false);
+   a.register_type_ops<cs_node>();
+   a.start_background_threads();
+   a.stop_compactor_thread();
+   auto ses = a.create_session();
+   auto [f, old, young] = two_old_and_eight_young(a, *ses);
 
    for (auto seg : old)
    {
@@ -607,60 +733,48 @@ TEST_CASE("the threshold pass counts the freed space of the segments it moves",
    ses->sync(sal::sync_type::none);
    a.set_compact_thresholds(1, 1);
 
-   // The case: every one of the ten qualifies; over the scan the list held a segment's
-   // worth of freed space and more, at its end it does not.
-   REQUIRE(a.health().segments_compactable == old_count + young_count);
+   // The case: the list of the youngest is full and does not hold a segment; the
+   // deadest do, and the two old ones are the first of them.
+   REQUIRE(a.health().segments_compactable == 10);
+   const scan now = threshold_scan(a);
+   REQUIRE(now.youngest == young);
+   REQUIRE(now.youngest_hold < sal::segment_size);
+   REQUIRE(now.deadest_hold >= sal::segment_size);
+   REQUIRE(now.deadest.size() == 8);
    {
-      const scan now = threshold_scan(a);
-      REQUIRE(now.list == young);
-      REQUIRE(now.entered >= sal::segment_size);
-      REQUIRE(now.in_list < sal::segment_size);
+      std::vector<uint32_t> first_two(now.deadest.begin(), now.deadest.begin() + 2);
+      std::sort(first_two.begin(), first_two.end());
+      REQUIRE(first_two == old);
    }
+   std::vector<uint32_t> left;
+   for (auto seg : young)
+      if (std::find(now.deadest.begin(), now.deadest.end(), seg) == now.deadest.end())
+         left.push_back(seg);
+   REQUIRE(left.size() == 2);
+   uint64_t live_in_deadest = 0;
+   for (auto seg : now.deadest)
+      live_in_deadest += f.by_segment[seg].size() * uint64_t(object_bytes);
 
-   // Nothing is moved, pass after pass.
+   const uint64_t deferrals_before = a.storage().background_deferrals;
    a.start_background_threads();  // (restarts them all)
-   std::this_thread::sleep_for(std::chrono::milliseconds(300));
-   CHECK(a.health().compactor_bytes_copied == 0);
-   for (auto seg : whole)
-   {
-      INFO("segment " << seg);
-      CHECK(none_moved(a, *ses, f, seg));
-      CHECK((segments(a)[seg].flags & ~uint32_t(meta::pinned)) == meta::read_only);
-   }
-   a.stop_compactor_thread();
-
-   // The eight youngest freed to just over 4 MiB each: now the list holds a whole
-   // segment, and the eight are moved. The two old ones are the list after that,
-   // with 30 MiB and a little between them: they stay.
-   for (auto seg : young)
-      if (none_moved(a, *ses, f, seg))  // (as it must be: so that a failure above stays one)
-         free_to_just_under(a, *ses, f, seg, 4 * MiB, true);
-   ses->sync(sal::sync_type::none);
-   {
-      const scan now = threshold_scan(a);
-      CHECK(now.list == young);
-      CHECK(now.in_list >= sal::segment_size);
-   }
-   uint64_t live_in_young = 0;
-   for (auto seg : young)
-      live_in_young += f.by_segment[seg].size() * uint64_t(object_bytes);
-   const uint64_t copied_before = a.health().compactor_bytes_copied;
-   a.start_background_threads();
-   CHECK(eventually([&] {
-      for (auto seg : young)
+   // (see the case above for what a deferral does to a failure here)
+   const bool all = eventually([&] {
+      for (auto seg : now.deadest)
          if (!all_moved(a, *ses, f, seg))
             return false;
       return true;
-   }));
+   });
+   CAPTURE(a.storage().background_deferrals - deferrals_before);
+   CHECK(all);
+   // what is left does not hold a segment, and is not a full list
    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-   for (auto seg : old)
+   for (auto seg : left)
    {
       INFO("segment " << seg);
       CHECK(none_moved(a, *ses, f, seg));
       CHECK((segments(a)[seg].flags & ~uint32_t(meta::pinned)) == meta::read_only);
    }
-   CHECK(copied_before == 0);
-   CHECK(a.health().compactor_bytes_copied == live_in_young);
+   CHECK(a.health().compactor_bytes_copied == live_in_deadest);
 
    for (auto& [seg, objs] : f.by_segment)
       for (auto adr : objs)

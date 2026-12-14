@@ -235,6 +235,26 @@ namespace sal
    }
 
    ///@}
+   /// A segment in the list of a threshold pass (compact_pinned_segment,
+   /// compact_unpinned_segment): its number and its freed space as the scan read it.
+   struct qualifying_segment
+   {
+      segment_number seg;
+      uint32_t       freed = 0;
+   };
+   /// The freed space of the segments in the list as the scan left it: the segments the
+   /// pass moves. A segment a younger one pushed out of the list is not moved, and its
+   /// freed space does not count (gofractally/psitri#66). 64 bits: no number of
+   /// segments makes this sum wrap.
+   template <size_t N>
+   uint64_t freed_space_of(const std::array<std::pair<qualifying_segment, int64_t>, N>& list,
+                           size_t                                                      size)
+   {
+      uint64_t sum = 0;
+      for (size_t i = 0; i < size; ++i)
+         sum += list[i].first.freed;
+      return sum;
+   }
    /** 
     * Insert a new element into a sorted array of pairs, maintaining sort order.
     * Uses binary search to find insertion point and rotation for efficient insertion.
@@ -2348,11 +2368,10 @@ namespace sal
 
       size_t total_qualifying = 0;
       // Define N as the maximum number of top segments to track
-      constexpr int                                     N = 16;  // Number of top segments to track
-      std::array<std::pair<segment_number, int64_t>, N> qualifying_segments;
+      constexpr int                                         N = 16;  // Number of top segments to track
+      std::array<std::pair<qualifying_segment, int64_t>, N> qualifying_segments;
 
-      uint32_t    potential_free_space = 0;
-      const auto& seg_data             = _mapped_state->_segment_data;
+      const auto& seg_data = _mapped_state->_segment_data;
       // The thresholds as they are now: loaded at each pass, never kept between passes
       // (set_compact_thresholds). sal::qualifies decides, as it does for health().
       const compact_thresholds thresholds = compact_thresholds_now().for_threshold_pass();
@@ -2370,9 +2389,10 @@ namespace sal
 
          // Check if this segment should be included (if array isn't full yet or if the vage is
          // higher than the lowest one we have)
-         if (insert_sorted_pair(qualifying_segments, total_qualifying, {i, vage}))
-            potential_free_space += freed_space;
+         insert_sorted_pair(qualifying_segments, total_qualifying, {{i, freed_space}, vage});
       }
+      // (the gate: the segments that are moved give back a whole segment between them)
+      const uint64_t potential_free_space = freed_space_of(qualifying_segments, total_qualifying);
       if (potential_free_space < segment_size)
       {
          usleep(1000);
@@ -2383,7 +2403,7 @@ namespace sal
       {
          if (thread && thread->get_stop_flag().load(std::memory_order_relaxed))
             return false;
-         compact_segment(ses, qualifying_segments[i].first, thread);
+         compact_segment(ses, qualifying_segments[i].first.seg, thread);
       }
       return total_qualifying != N;
    }
@@ -2394,11 +2414,10 @@ namespace sal
       size_t total_qualifying = 0;
 
       // Define N as the maximum number of top segments to track
-      constexpr int                                     N = 8;  // Number of top segments to track
-      std::array<std::pair<segment_number, int64_t>, N> qualifying_segments;
+      constexpr int                                         N = 8;  // Number of top segments to track
+      std::array<std::pair<qualifying_segment, int64_t>, N> qualifying_segments;
 
-      uint32_t    potential_free_space = 0;
-      const auto& seg_data             = _mapped_state->_segment_data;
+      const auto& seg_data = _mapped_state->_segment_data;
 
       // Debug counters — compiled out unless debug_compactor is set
       uint32_t not_compactable = 0, pinned_count = 0, below_threshold = 0;
@@ -2438,9 +2457,10 @@ namespace sal
 
          // Check if this segment should be included (if array isn't full yet or if the vage is
          // higher than the lowest one we have)
-         if (insert_sorted_pair(qualifying_segments, total_qualifying, {i, vage}))
-            potential_free_space += freed_space;
+         insert_sorted_pair(qualifying_segments, total_qualifying, {{i, freed_space}, vage});
       }
+      // (the gate: the segments that are moved give back a whole segment between them)
+      const uint64_t potential_free_space = freed_space_of(qualifying_segments, total_qualifying);
       if (potential_free_space < segment_size)
       {
          if constexpr (debug_compactor)
@@ -2465,7 +2485,7 @@ namespace sal
       {
          if (thread && thread->get_stop_flag().load(std::memory_order_relaxed))
             return false;
-         compact_segment(ses, qualifying_segments[i].first, thread);
+         compact_segment(ses, qualifying_segments[i].first.seg, thread);
       }
 
       return total_qualifying != N;

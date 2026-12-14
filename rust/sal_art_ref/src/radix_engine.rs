@@ -1144,9 +1144,11 @@ impl Database {
     }
     /// C++ `database::health()`: the store's health figures, read passively
     /// (see [`sal::health`]): relaxed loads of atomics in the mapped header and
-    /// `session_ops.bin`; no segment is read, no lock taken, nothing
-    /// allocated, the filesystem not asked. Any thread, while writers and the
-    /// compactor run.
+    /// `session_ops.bin`; no segment is read (but, with a wait since sealing
+    /// set, the close time in the footer of each segment that is over its
+    /// threshold: [`sal::Allocator::set_compact_min_sealed_ms`]), no lock
+    /// taken, nothing allocated, the filesystem not asked. Any thread, while
+    /// writers and the compactor run.
     pub fn health(&self) -> sal::StoreHealth {
         self.alloc.health()
     }
@@ -1158,6 +1160,17 @@ impl Database {
     /// health figures at once. See [`sal::Allocator::set_compact_thresholds`].
     pub fn set_compact_thresholds(&self, unpinned_mb: u32, pinned_mb: u32) -> sal::Result<()> {
         self.alloc.set_compact_thresholds(unpinned_mb, pinned_mb)
+    }
+    /// The compactor takes a segment that is over its threshold only when it
+    /// has been sealed for `ms` milliseconds at least (0, the default: no
+    /// wait). A setting of this open, not stored. See
+    /// [`sal::Allocator::set_compact_min_sealed_ms`].
+    pub fn set_compact_min_sealed_ms(&self, ms: u64) -> sal::Result<()> {
+        self.alloc.set_compact_min_sealed_ms(ms)
+    }
+    /// The wait since sealing in force, milliseconds.
+    pub fn compact_min_sealed_ms(&self) -> u64 {
+        self.alloc.compact_min_sealed_ms()
     }
     /// Changes the read cache's settings of the open store (whether reads are
     /// sampled, the window, the pinned cache's size). See

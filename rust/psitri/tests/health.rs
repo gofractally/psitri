@@ -334,6 +334,17 @@ fn compaction_thresholds_set_through_the_database_and_the_figures_beside_them() 
         assert_eq!(h.compact_unpinned_threshold_bytes, sal::SEGMENT_SIZE - 64);
         assert_eq!(h.compact_pinned_threshold_bytes, 0);
 
+        // the wait since sealing (gofractally/psitri#63): 0 unless set, and a
+        // setting of this open
+        assert_eq!(db.compact_min_sealed_ms().unwrap(), 0);
+        assert_eq!(h.compact_min_sealed_ms, 0);
+        db.set_compact_min_sealed_ms(30_000).unwrap();
+        assert_eq!(db.compact_min_sealed_ms().unwrap(), 30_000);
+        assert_eq!(reader.sample().unwrap().compact_min_sealed_ms, 30_000);
+        assert_eq!(db.health().unwrap().compact_min_sealed_ms, 30_000);
+        db.set_compact_min_sealed_ms(0).unwrap();
+        assert_eq!(reader.sample().unwrap().compact_min_sealed_ms, 0);
+
         // every commit that has something new syncs once
         let ws = db.start_write_session().unwrap();
         for i in 0..5 {

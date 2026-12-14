@@ -137,11 +137,18 @@ impl Segment {
     pub(crate) fn set_open_time(&self, ms: u64) {
         self.segs.write::<u64>(self.base + O_OPEN_TIME, ms);
     }
+    /// `_close_time_usec` (milliseconds, whatever its name): when the
+    /// segment's writer finished it, 0 while it has not. An atomic: the
+    /// compactor and a health sample read it of segments that are not theirs
+    /// (`compactor::sealed_ms_for`), and a segment that is handed out again is
+    /// given 0 while such a read may be under way.
     pub(crate) fn close_time(&self) -> u64 {
-        self.segs.read::<u64>(self.base + O_CLOSE_TIME)
+        self.segs.atomic_u64(self.base + O_CLOSE_TIME).load(Relaxed)
     }
     pub(crate) fn set_close_time(&self, ms: u64) {
-        self.segs.write::<u64>(self.base + O_CLOSE_TIME, ms);
+        self.segs
+            .atomic_u64(self.base + O_CLOSE_TIME)
+            .store(ms, Relaxed);
     }
     /// `is_finalized()`.
     pub(crate) fn is_finalized(&self) -> bool {

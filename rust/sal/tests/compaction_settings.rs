@@ -204,10 +204,14 @@ fn all_moved(a: &Allocator, ses: &AllocatorSession<'_>, f: &Filled, seg: u32) ->
 }
 fn count_qualifying(a: &Allocator) -> u32 {
     let t = a.compact_thresholds_now();
+    let now = sal::current_time_msec();
     segments(a)
         .iter()
         .enumerate()
-        .filter(|(i, s)| qualifies(*i as u32, s.freed, s.flags, 0, &t))
+        .filter(|(i, s)| {
+            let sealed = a.segment_sealed_ms(*i as u32);
+            qualifies(*i as u32, s.freed, s.flags, sealed, now, &t)
+        })
         .count() as u32
 }
 
@@ -219,6 +223,7 @@ fn qualifies_cases() {
         unpinned_bytes: 16 * MIB,
         pinned_bytes: 4 * MIB,
         cannot_grow_bytes: 0,
+        min_sealed_ms: 0,
     };
     let seg_bytes = SEGMENT_SIZE as u32;
     let m16 = (16 * MIB) as u32;
@@ -249,34 +254,41 @@ fn qualifies_cases() {
     ];
     for &(freed, flags, expect) in table {
         assert_eq!(
-            qualifies(7, freed, flags, 1234, &t),
+            qualifies(7, freed, flags, 1000, 1234, &t),
             expect,
             "freed {freed} flags {flags}"
         );
-        // neither the segment's number nor the time decides today
+        // with no wait since sealing set, neither the segment's number nor
+        // the times decide
         assert_eq!(
-            qualifies(0, freed, flags, 0, &t),
+            qualifies(0, freed, flags, 0, 0, &t),
+            expect,
+            "freed {freed} flags {flags}"
+        );
+        assert_eq!(
+            qualifies(0, freed, flags, 1234, 1234, &t),
             expect,
             "freed {freed} flags {flags}"
         );
     }
     // a threshold of 0: everything the compactor may take
     let zero = CompactThresholds::default();
-    assert!(qualifies(1, 0, READ_ONLY, 0, &zero));
-    assert!(qualifies(1, 0, READ_ONLY | PINNED, 0, &zero));
-    assert!(!qualifies(1, 0, ACTIVE, 0, &zero));
+    assert!(qualifies(1, 0, READ_ONLY, 0, 0, &zero));
+    assert!(qualifies(1, 0, READ_ONLY | PINNED, 0, 0, &zero));
+    assert!(!qualifies(1, 0, ACTIVE, 0, 0, &zero));
     // the largest threshold: only a segment with nothing live
     let whole = compact_threshold_bytes(MAX_COMPACT_THRESHOLD_MB);
     let most = CompactThresholds {
         unpinned_bytes: whole,
         pinned_bytes: whole,
         cannot_grow_bytes: 0,
+        min_sealed_ms: 0,
     };
     assert_eq!(whole, SEGMENT_SIZE - 64);
     assert_eq!(whole, WHOLLY_FREED_BYTES);
-    assert!(qualifies(1, whole as u32, READ_ONLY, 0, &most));
-    assert!(!qualifies(1, whole as u32 - 128, READ_ONLY, 0, &most));
-    assert!(qualifies(1, whole as u32, READ_ONLY | PINNED, 0, &most));
+    assert!(qualifies(1, whole as u32, READ_ONLY, 0, 0, &most));
+    assert!(!qualifies(1, whole as u32 - 128, READ_ONLY, 0, 0, &most));
+    assert!(qualifies(1, whole as u32, READ_ONLY | PINNED, 0, 0, &most));
     // A store that cannot grow: from 64 KiB of freed space on, whatever the
     // kind; the state word decides as before.
     let full = CompactThresholds {
@@ -284,18 +296,74 @@ fn qualifies_cases() {
         ..t
     };
     assert_eq!(sal::DEADEST_MIN_FREED_BYTES, 64 * 1024);
-    assert!(qualifies(1, 64 * 1024, READ_ONLY, 0, &full));
-    assert!(!qualifies(1, 64 * 1024 - 1, READ_ONLY, 0, &full));
-    assert!(qualifies(1, 64 * 1024, READ_ONLY | PINNED, 0, &full));
-    assert!(!qualifies(1, seg_bytes, ACTIVE, 0, &full));
-    assert!(!qualifies(1, seg_bytes, READ_ONLY | PENDING, 0, &full));
-    assert!(!qualifies(1, 64 * 1024, READ_ONLY, 0, &t)); // can grow
-                                                         // what each pass goes by
+    assert!(qualifies(1, 64 * 1024, READ_ONLY, 0, 0, &full));
+    assert!(!qualifies(1, 64 * 1024 - 1, READ_ONLY, 0, 0, &full));
+    assert!(qualifies(1, 64 * 1024, READ_ONLY | PINNED, 0, 0, &full));
+    assert!(!qualifies(1, seg_bytes, ACTIVE, 0, 0, &full));
+    assert!(!qualifies(1, seg_bytes, READ_ONLY | PENDING, 0, 0, &full));
+    assert!(!qualifies(1, 64 * 1024, READ_ONLY, 0, 0, &t)); // can grow
+                                                            // what each pass goes by
     assert_eq!(full.for_threshold_pass(), t);
     let deadest = CompactThresholds::for_deadest_pass();
-    assert!(qualifies(1, 64 * 1024, READ_ONLY, 0, &deadest));
-    assert!(!qualifies(1, 64 * 1024 - 1, READ_ONLY, 0, &deadest));
-    assert!(!qualifies(1, seg_bytes, QUEUED, 0, &deadest));
+    assert!(qualifies(1, 64 * 1024, READ_ONLY, 0, 0, &deadest));
+    assert!(!qualifies(1, 64 * 1024 - 1, READ_ONLY, 0, 0, &deadest));
+    assert!(!qualifies(1, seg_bytes, QUEUED, 0, 0, &deadest));
+
+    // gofractally/psitri#63: a wait since sealing. Over the threshold of its
+    // kind AND sealed for that long.
+    let wait = CompactThresholds {
+        min_sealed_ms: 30_000,
+        ..t
+    };
+    let now = 1_000_000;
+    for (flags, freed) in [(READ_ONLY, m16), (READ_ONLY | PINNED, m4)] {
+        assert!(!qualifies(1, freed, flags, now, now, &wait)); // sealed this moment
+        assert!(!qualifies(1, freed, flags, now - 29_999, now, &wait));
+        assert!(qualifies(1, freed, flags, now - 30_000, now, &wait)); // exactly that long
+        assert!(qualifies(1, freed, flags, now - 30_001, now, &wait));
+        assert!(qualifies(1, freed, flags, 1, now, &wait));
+        // however dead: the wait is not a second threshold
+        assert!(!qualifies(1, seg_bytes, flags, now - 29_999, now, &wait));
+        // the wait does not make a segment qualify that is under its threshold
+        assert!(!qualifies(1, freed - 1, flags, now - 30_000, now, &wait));
+        // a time that is not known, and one after now (sealed before the
+        // machine was last started): long ago, the segment waits for nothing
+        assert!(qualifies(
+            1,
+            freed,
+            flags,
+            sal::SEALED_NOT_KNOWN,
+            now,
+            &wait
+        ));
+        assert!(qualifies(1, freed, flags, now + 1, now, &wait));
+        assert!(qualifies(1, freed, flags, u64::MAX, now, &wait));
+        // (and in the first 30 s after the machine's start nothing known waits longer)
+        assert!(!qualifies(1, freed, flags, 5, 29_000, &wait));
+        assert!(qualifies(1, freed, flags, 5, 30_005, &wait));
+    }
+    // the state word decides as before
+    assert!(!qualifies(1, seg_bytes, ACTIVE, 1, now, &wait));
+    assert!(!qualifies(1, seg_bytes, READ_ONLY | PENDING, 1, now, &wait));
+    // a store that cannot grow does not wait
+    let full_wait = CompactThresholds {
+        cannot_grow_bytes: sal::DEADEST_MIN_FREED_BYTES,
+        ..wait
+    };
+    assert!(qualifies(1, 64 * 1024, READ_ONLY, now, now, &full_wait));
+    assert!(qualifies(1, m16, READ_ONLY, now, now, &full_wait));
+    assert!(!qualifies(
+        1,
+        64 * 1024 - 1,
+        READ_ONLY,
+        now,
+        now,
+        &full_wait
+    ));
+    // what each pass goes by: the threshold pass waits, the deadest pass does not
+    assert_eq!(full_wait.for_threshold_pass(), wait);
+    assert_eq!(CompactThresholds::for_deadest_pass().min_sealed_ms, 0);
+    assert_eq!(sal::SEALED_NOT_KNOWN, 0);
     // MiB to bytes
     assert_eq!(compact_threshold_bytes(0), 0);
     assert_eq!(compact_threshold_bytes(16), 16 * MIB);
@@ -534,7 +602,7 @@ fn threshold_scan(a: &Allocator) -> (u64, u64, Vec<u32>) {
     let mut list: Vec<(u32, u64, u64)> = Vec::new(); // (segment, age, freed)
     let mut entered = 0u64;
     for (seg, s) in segments(a).iter().enumerate() {
-        if s.flags & PINNED != 0 || !qualifies(seg as u32, s.freed, s.flags, 0, &t) {
+        if s.flags & PINNED != 0 || !qualifies(seg as u32, s.freed, s.flags, 0, 0, &t) {
             continue;
         }
         if list.len() < N || s.vage > list[list.len() - 1].1 {
@@ -644,6 +712,120 @@ fn the_threshold_pass_counts_the_freed_space_of_the_segments_it_moves() {
 
     assert!(bg.stop());
     ses.finish().unwrap();
+    close(a);
+}
+
+/// gofractally/psitri#63, rule b: with a wait since sealing set, a segment
+/// that is over its threshold is taken once it has been sealed for that long
+/// and not before, and health counts it as compactable from then on.
+///
+/// Four segments freed to just over 8 MiB each, at a threshold of 8 MiB: the
+/// gate needs all four (three hold 24 MiB and a little), so nothing is moved
+/// before the youngest of them has been sealed for the wait.
+#[test]
+fn a_segment_over_its_threshold_waits_until_it_has_been_sealed_for_the_time_set() {
+    let dir = Scratch::new("sealed-wait");
+    let a = open(&dir, config(8, 8), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    // the default: no wait
+    assert_eq!(a.compact_min_sealed_ms(), 0);
+    assert_eq!(a.health().compact_min_sealed_ms, 0);
+    assert_eq!(a.compact_thresholds_now().min_sealed_ms, 0);
+
+    let before_fill = sal::current_time_msec();
+    let mut f = fill(&a, &mut ses, 4);
+    let whole: Vec<u32> = f
+        .by_segment
+        .keys()
+        .copied()
+        .filter(|&s| s != f.active)
+        .collect();
+    assert_eq!(whole.len(), 4);
+    for &seg in &whole {
+        let now = free_to_just_under(&a, &mut ses, &mut f, seg, 8 * MIB, true) as u64;
+        assert!(now >= 8 * MIB && now < 8 * MIB + OBJECT_BYTES as u64);
+    }
+    ses.sync(SyncType::None, &[]).unwrap();
+    let live: u64 = whole
+        .iter()
+        .map(|s| f.by_segment[s].len() as u64 * OBJECT_BYTES as u64)
+        .sum();
+
+    // When each was sealed is in its footer, on the store's clock; a segment
+    // that is being written has no such time, nor has one past the file.
+    let sealed: Vec<u64> = whole.iter().map(|&s| a.segment_sealed_ms(s)).collect();
+    let after_fill = sal::current_time_msec();
+    for &at in &sealed {
+        assert!(at >= before_fill.max(1) && at <= after_fill, "{at}");
+    }
+    let youngest = *sealed.iter().max().unwrap();
+    assert_eq!(a.segment_sealed_ms(f.active), 0);
+    assert_eq!(a.segment_sealed_ms(u32::MAX), 0);
+
+    // No wait: all four qualify.
+    assert_eq!(through_reader(&a).segments_compactable, 4);
+    assert_eq!(count_qualifying(&a), 4);
+
+    // A wait far longer than this test: none qualifies, and the running
+    // compactor takes none, pass after pass.
+    a.set_compact_min_sealed_ms(600_000).unwrap();
+    let h = through_reader(&a);
+    assert_eq!(h.compact_min_sealed_ms, 600_000);
+    assert_eq!(a.compact_min_sealed_ms(), 600_000);
+    assert_eq!(a.compact_thresholds_now().min_sealed_ms, 600_000);
+    assert_eq!(h.segments_compactable, 0);
+    assert_eq!(count_qualifying(&a), 0);
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(a.health().compactor_bytes_copied, 0);
+    for &seg in &whole {
+        assert!(none_moved(&a, &ses, &f, seg), "segment {seg}");
+    }
+
+    // The wait shortened while the compactor runs, to end a second and a half
+    // after the youngest was sealed. Until then: nothing compactable, nothing
+    // copied. (The clock is read AFTER each sample: a sample taken before the
+    // wait was over must show nothing.)
+    const WAIT: u64 = 1500;
+    a.set_compact_min_sealed_ms(WAIT).unwrap();
+    let oldest = *sealed.iter().min().unwrap();
+    let mut seen_waiting = 0;
+    let moved_at = loop {
+        let h = a.health();
+        let now = sal::current_time_msec();
+        if h.compactor_bytes_copied != 0 {
+            break now;
+        }
+        if now < oldest + WAIT {
+            assert_eq!(h.segments_compactable, 0);
+            seen_waiting += 1;
+        }
+        assert!(now < youngest + WAIT + 60_000, "nothing was moved");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // (the pass that moved decided on a time before this reading of the clock)
+    assert!(
+        moved_at >= youngest + WAIT,
+        "moved {} ms after the youngest was sealed",
+        moved_at - youngest
+    );
+    assert!(seen_waiting > 0);
+    assert!(eventually(|| whole
+        .iter()
+        .all(|&s| all_moved(&a, &ses, &f, s))));
+    assert_eq!(a.health().compactor_bytes_copied, live);
+    println!(
+        "[settings] a wait of {WAIT} ms: first move seen {} ms after the youngest was sealed",
+        moved_at - youngest
+    );
+
+    assert!(bg.stop());
+    ses.finish().unwrap();
+    close(a);
+    // The wait is a setting of an open, not of the store: gone with it.
+    let a = open(&dir, config(8, 8), OpenMode::OpenExisting);
+    assert_eq!(a.compact_min_sealed_ms(), 0);
+    assert_eq!(a.health().compact_min_sealed_ms, 0);
     close(a);
 }
 
@@ -784,6 +966,9 @@ fn health_reports_the_address_space_asked_for_and_granted() {
         assert_eq!(h.compact_unpinned_threshold_bytes, 16 * MIB);
         // and its configuration cannot be changed
         assert!(a.set_compact_thresholds(8, 8).is_err());
+        // (nor a wait set for a compactor it does not have)
+        assert!(a.set_compact_min_sealed_ms(1).is_err());
+        assert_eq!(h.compact_min_sealed_ms, 0);
     }
 }
 
@@ -1096,7 +1281,7 @@ fn health_and_the_compactor_agree_on_a_store_that_cannot_grow() {
         segments(&a)
             .iter()
             .enumerate()
-            .filter(|(i, s)| qualifies(*i as u32, s.freed, s.flags, 0, &by_threshold))
+            .filter(|(i, s)| qualifies(*i as u32, s.freed, s.flags, 0, 0, &by_threshold))
             .count(),
         0
     );

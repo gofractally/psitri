@@ -137,6 +137,8 @@ pub(crate) fn thresholds_in_force(header: MemRegion) -> crate::compactor::Compac
         unpinned_bytes: crate::compactor::compact_threshold_bytes(unpinned),
         pinned_bytes: crate::compactor::compact_threshold_bytes(pinned),
         cannot_grow_bytes: 0,
+        // (not in the mapped configuration: `HealthShared::thresholds_now`)
+        min_sealed_ms: 0,
     }
 }
 
@@ -215,7 +217,9 @@ pub struct StoreHealth {
     /// Segments the compactor would take now: read-only and in no other state
     /// (`may_compact`), with freed space at or over the threshold the
     /// compactor thread of this port goes by: [`crate::compactor::qualifies`]
-    /// with [`crate::Allocator::compact_thresholds_now`], as its pass does.
+    /// with [`crate::Allocator::compact_thresholds_now`], as its pass does
+    /// (with a wait since sealing set, `compact_min_sealed_ms`, a segment
+    /// over its threshold counts once it has been sealed that long).
     pub segments_compactable: u32,
     /// Sum of freed space over segments that are not free.
     pub reclaimable_bytes: u64,
@@ -334,6 +338,11 @@ pub struct StoreHealth {
     pub read_sessions: u32,
     pub write_sessions: u32,
     pub background_sessions: u32,
+    /// The least time a segment has been sealed before the threshold of its
+    /// kind takes it, milliseconds
+    /// ([`crate::Allocator::set_compact_min_sealed_ms`]); 0: no wait. A
+    /// setting of this open, not of the store.
+    pub compact_min_sealed_ms: u64,
 }
 
 /// C++ `sal::segment_health`: one segment's meta as it lies in the header.
@@ -356,6 +365,14 @@ const PRIOR_UNKNOWN: u8 = 255;
 /// What a [`HealthReader`] and its allocator share.
 pub(crate) struct HealthShared {
     header: MemRegion,
+    /// The segment file as the allocator has it mapped. Read only where a
+    /// wait since sealing is set, and then only the close time in the footer
+    /// of a segment that is over its threshold
+    /// ([`crate::compactor::sealed_ms_for`]).
+    segs: MemRegion,
+    /// [`crate::Allocator::set_compact_min_sealed_ms`]: process memory, not
+    /// the store's configuration.
+    min_sealed_ms: AtomicU64,
     /// The sessions' I/O counters ([`crate::session_io`]): process memory,
     /// alive as long as this value.
     pub(crate) io: crate::session_io::SessionIoTable,
@@ -393,12 +410,15 @@ unsafe impl Sync for HealthShared {}
 impl HealthShared {
     pub(crate) fn new(
         header: MemRegion,
+        segs: MemRegion,
         session_ops: MemRegion,
         ptrs: (MemRegion, usize, u32),
         segs_len: u64,
     ) -> HealthShared {
         HealthShared {
             header,
+            segs,
+            min_sealed_ms: AtomicU64::new(0),
             io: Default::default(),
             session_ops,
             ptrs,
@@ -433,10 +453,15 @@ impl HealthShared {
     pub(crate) fn set_max_database_size(&self, bytes: i64) {
         self.max_database_size.store(bytes.max(0) as u64, Relaxed);
     }
+    pub(crate) fn set_min_sealed_ms(&self, ms: u64) {
+        self.min_sealed_ms.store(ms, Relaxed);
+    }
     /// The thresholds in force: the configured ones as this port applies them,
-    /// and the clause of a store that cannot grow while it cannot.
+    /// the wait since sealing set for this open, and the clause of a store
+    /// that cannot grow while it cannot.
     pub(crate) fn thresholds_now(&self) -> crate::compactor::CompactThresholds {
         let mut t = thresholds_in_force(self.header);
+        t.min_sealed_ms = self.min_sealed_ms.load(Relaxed);
         if self.cannot_grow.load(Relaxed) || self.no_room.load(Relaxed) {
             t.cannot_grow_bytes = crate::compactor::DEADEST_MIN_FREED_BYTES;
         }
@@ -502,6 +527,7 @@ impl HealthShared {
         out.max_database_size_bytes = self.max_database_size.load(Relaxed);
         let (unpinned_mb, pinned_mb) = configured_thresholds_mb(h);
         out.segment_bytes = SEGMENT_SIZE;
+        out.compact_min_sealed_ms = thresholds.min_sealed_ms;
         out.compact_unpinned_threshold_bytes =
             crate::compactor::compact_threshold_bytes(unpinned_mb);
         out.compact_pinned_threshold_bytes = crate::compactor::compact_threshold_bytes(pinned_mb);
@@ -528,7 +554,12 @@ impl HealthShared {
             if flags & m::FREE == 0 {
                 out.reclaimable_bytes += freed as u64;
             }
-            if crate::compactor::qualifies(seg as u32, freed, flags, now_ms, &thresholds) {
+            // (a footer is read only with a wait since sealing set, and then
+            // only of a segment that is over its threshold)
+            let sealed_ms =
+                crate::compactor::sealed_ms_for(self.segs, seg as u32, freed, flags, &thresholds);
+            if crate::compactor::qualifies(seg as u32, freed, flags, sealed_ms, now_ms, &thresholds)
+            {
                 out.segments_compactable += 1;
             }
         }

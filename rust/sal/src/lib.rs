@@ -83,15 +83,15 @@ pub mod shutdown_record;
 
 pub use alloc_header::{AllocHeader, HeaderType, PtrAddressSeq, SyncHeader};
 pub use allocator::{
-    Allocator, DestroyContext, Object, ObjectTypeOps, OpenMode, ReadCacheSettings, Reader,
-    RecoveryContext, RootObjectRecord, StorageUsage,
+    current_time_msec, Allocator, DestroyContext, Object, ObjectTypeOps, OpenMode,
+    ReadCacheSettings, Reader, RecoveryContext, RootObjectRecord, StorageUsage,
 };
 pub use allocator_session::{AllocatorSession, RootWriter};
 #[doc(hidden)]
 pub use block_allocator::testing_refuse_address_space_above;
 pub use compactor::{
     compact_threshold_bytes, qualifies, BackgroundThreads, CompactStats, CompactThresholds,
-    DEADEST_MIN_FREED_BYTES, WHOLLY_FREED_BYTES,
+    DEADEST_MIN_FREED_BYTES, SEALED_NOT_KNOWN, WHOLLY_FREED_BYTES,
 };
 pub use config::{RuntimeConfig, SyncType};
 pub use config::{CACHELINE_SIZE, MAX_COMPACT_THRESHOLD_MB, SEGMENT_SIZE};

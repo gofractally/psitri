@@ -1222,6 +1222,22 @@ impl Database {
     pub fn compact_thresholds(&self) -> Result<(u32, u32)> {
         self.core.with_sa(|db| Ok(db.compact_thresholds()))
     }
+    /// The compactor takes a segment that is over its threshold only when it
+    /// has been sealed (its writer has finished it) for `ms` milliseconds at
+    /// least. 0, the default: no wait, as before this setting. What is
+    /// short-lived in a segment dies in the first seconds after it is sealed;
+    /// waiting them out, less is copied. A setting of this open, kept in the
+    /// process and not stored: set it after every open. Any thread, while the
+    /// compactor runs; in force from its next pass and in the health figures
+    /// (`compact_min_sealed_ms`) at once. A store that cannot grow does not
+    /// wait. See [`sal::Allocator::set_compact_min_sealed_ms`].
+    pub fn set_compact_min_sealed_ms(&self, ms: u64) -> Result<()> {
+        self.core.with_sa(|db| db.set_compact_min_sealed_ms(ms))
+    }
+    /// The wait since sealing in force, milliseconds.
+    pub fn compact_min_sealed_ms(&self) -> Result<u64> {
+        self.core.with_sa(|db| Ok(db.compact_min_sealed_ms()))
+    }
     /// C++ `underlying_allocator().get_runtime_config()`: the configuration as
     /// the store holds it.
     pub fn runtime_config(&self) -> Result<RuntimeConfig> {

@@ -49,7 +49,8 @@ use crate::config::{SyncType, CACHELINE_SIZE, MAX_COMPACT_THRESHOLD_MB, MB, SEGM
 use crate::error::{Error, Result};
 use crate::location::Location;
 use crate::mapped_memory::allocator_state as state;
-use crate::mapped_memory::segment::{SEGMENT_END_POS, SEGMENT_FOOTER_SIZE};
+use crate::mapped_memory::segment::{Segment, SEGMENT_END_POS, SEGMENT_FOOTER_SIZE};
+use crate::mapping::MemRegion;
 use crate::segment_thread::{SegmentThread, ThreadControl};
 use core::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -166,10 +167,12 @@ impl Allocator {
         let mut stats = CompactStats::default();
         // the segments there are now: not the ones this pass fills
         // (`qualifies` decides, with the caller's threshold for both kinds)
+        // (and no wait since sealing: the caller's threshold alone)
         let thresholds = CompactThresholds {
             unpinned_bytes: min_freed as u64,
             pinned_bytes: min_freed as u64,
             cannot_grow_bytes: 0,
+            min_sealed_ms: 0,
         };
         let now_ms = crate::allocator::now_msec();
         let candidates: Vec<u32> = (0..self.segment_count() as u32)
@@ -181,6 +184,7 @@ impl Allocator {
                     seg,
                     self.segment_freed_space(seg),
                     flags,
+                    SEALED_NOT_KNOWN,
                     now_ms,
                     &thresholds,
                 )
@@ -248,6 +252,14 @@ pub struct CompactThresholds {
     /// `compact_deadest_segments` takes the deadest of them). 0: the store can
     /// grow, the thresholds above decide alone.
     pub cannot_grow_bytes: u64,
+    /// The least time, milliseconds, a segment has been sealed (its writer has
+    /// finished it: the close time in its footer) before the threshold of its
+    /// kind takes it ([`Allocator::set_compact_min_sealed_ms`];
+    /// gofractally/psitri#63). A segment that has just been sealed is still
+    /// losing what was short-lived in it: moved now, bytes are copied that are
+    /// dead a moment later. 0, the default: no wait. The clause of a store that
+    /// cannot grow does not wait: there space is what is short.
+    pub min_sealed_ms: u64,
 }
 impl CompactThresholds {
     /// What the threshold pass goes by: the thresholds of the two kinds alone.
@@ -256,6 +268,7 @@ impl CompactThresholds {
             unpinned_bytes: self.unpinned_bytes,
             pinned_bytes: self.pinned_bytes,
             cannot_grow_bytes: 0,
+            min_sealed_ms: self.min_sealed_ms,
         }
     }
     /// What the pass of a store that cannot grow goes by: the cannot-grow
@@ -265,6 +278,7 @@ impl CompactThresholds {
             unpinned_bytes: u64::MAX,
             pinned_bytes: u64::MAX,
             cannot_grow_bytes: DEADEST_MIN_FREED_BYTES,
+            min_sealed_ms: 0,
         }
     }
 }
@@ -303,33 +317,91 @@ pub const fn compact_threshold_bytes(mb: u32) -> u64 {
 ///   per segment)
 /// * `freed`: its freed-space count, bytes
 /// * `flags`: its state word (`segment_meta::segment_flags`)
-/// * `now_ms`: the store's clock, milliseconds (the base of a segment's
-///   virtual age); not looked at today
+/// * `sealed_ms`: when its writer finished it, on the store's clock,
+///   milliseconds: the close time in its footer
+///   ([`Allocator::segment_sealed_ms`]), or [`SEALED_NOT_KNOWN`]. Looked at
+///   only where `thresholds.min_sealed_ms` is not 0 ([`sealed_ms_for`] reads
+///   the footer only then)
+/// * `now_ms`: the store's clock, milliseconds
 /// * `thresholds`: the thresholds in force
 ///   ([`Allocator::compact_thresholds_now`])
 ///
 /// Today: the state word gives the segment to the compactor (read-only and in
-/// no other state; `pinned` is beside the state) and its freed space is at or
-/// over the threshold of its kind, or, while the store cannot grow, at or over
-/// `thresholds.cannot_grow_bytes`.
+/// no other state; `pinned` is beside the state), its freed space is at or
+/// over the threshold of its kind and it has been sealed for
+/// `thresholds.min_sealed_ms` at least; or, while the store cannot grow, its
+/// freed space is at or over `thresholds.cannot_grow_bytes`, whenever it was
+/// sealed.
+///
+/// "Sealed for at least": `now_ms - sealed_ms >= min_sealed_ms`. A sealing
+/// time that is not known, or that lies after `now_ms` (the clock counts from
+/// the machine's start: a segment sealed before the last restart can carry
+/// any time), is taken for long ago: such a segment waits for nothing, and no
+/// segment waits longer than `min_sealed_ms` from the moment the store is
+/// opened.
 #[inline]
 pub const fn qualifies(
     seg: u32,
     freed: u32,
     flags: u32,
+    sealed_ms: u64,
     now_ms: u64,
     thresholds: &CompactThresholds,
 ) -> bool {
     use state::segment_meta as m;
-    let _ = (seg, now_ms);
+    let _ = seg;
+    let sealed_long_enough = thresholds.min_sealed_ms == 0
+        || sealed_ms == SEALED_NOT_KNOWN
+        || sealed_ms > now_ms
+        || now_ms - sealed_ms >= thresholds.min_sealed_ms;
     flags & !m::PINNED == m::READ_ONLY
-        && (freed as u64
-            >= if flags & m::PINNED != 0 {
-                thresholds.pinned_bytes
-            } else {
-                thresholds.unpinned_bytes
-            }
+        && ((sealed_long_enough
+            && freed as u64
+                >= if flags & m::PINNED != 0 {
+                    thresholds.pinned_bytes
+                } else {
+                    thresholds.unpinned_bytes
+                })
             || (thresholds.cannot_grow_bytes != 0 && freed as u64 >= thresholds.cannot_grow_bytes))
+}
+
+/// A sealing time for [`qualifies`] that says nothing: the segment is taken
+/// for sealed long ago.
+pub const SEALED_NOT_KNOWN: u64 = 0;
+
+/// The sealing time [`qualifies`] is to be given for segment `seg` of the
+/// segment file `segs`: the close time in the segment's footer, read only
+/// where the answer can depend on it (a wait is set, and the segment is the
+/// compactor's to take and over the threshold of its kind);
+/// [`SEALED_NOT_KNOWN`] otherwise. So with no wait set, which is the default,
+/// no pass and no health sample reads a segment, as before; with one, the
+/// last page of each segment that is over its threshold is read.
+///
+/// The caller has loaded `flags` with acquire if it acts on the answer (the
+/// footer's close time is stored before the state word hands the segment
+/// over), and `seg` lies in the file.
+#[inline]
+pub(crate) fn sealed_ms_for(
+    segs: MemRegion,
+    seg: u32,
+    freed: u32,
+    flags: u32,
+    thresholds: &CompactThresholds,
+) -> u64 {
+    // (the clause of a store that cannot grow never asks for the time)
+    if thresholds.min_sealed_ms == 0
+        || !qualifies(
+            seg,
+            freed,
+            flags,
+            SEALED_NOT_KNOWN,
+            0,
+            &thresholds.for_threshold_pass(),
+        )
+    {
+        return SEALED_NOT_KNOWN;
+    }
+    Segment::new(segs, seg).close_time()
 }
 
 /// `compact_pinned_segment` (`pinned`, the 16 youngest that qualify) or
@@ -362,7 +434,8 @@ fn compact_threshold_pass(
             continue;
         }
         let freed = alloc.segment_freed_space(seg);
-        if !qualifies(seg, freed, flags, now_ms, &thresholds) {
+        let sealed_ms = sealed_ms_for(alloc.segs_region(), seg, freed, flags, &thresholds);
+        if !qualifies(seg, freed, flags, sealed_ms, now_ms, &thresholds) {
             continue;
         }
         // insert_sorted_pair: descending by age, at most n
@@ -410,7 +483,8 @@ fn compact_deadest_segments(
             let flags = alloc
                 .meta_flags(seg)
                 .load(core::sync::atomic::Ordering::Acquire);
-            qualifies(seg, freed, flags, now_ms, &thresholds)
+            // (this clause does not wait since sealing: no footer is read)
+            qualifies(seg, freed, flags, SEALED_NOT_KNOWN, now_ms, &thresholds)
         })
         .collect();
     dead.sort_unstable_by_key(|d| core::cmp::Reverse(d.0));

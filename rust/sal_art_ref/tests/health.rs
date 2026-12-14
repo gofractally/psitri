@@ -41,10 +41,11 @@ fn compactable(cfg: &sal::RuntimeConfig, map: &[SegmentHealth]) -> usize {
         ),
         pinned_bytes: sal::compact_threshold_bytes(cfg.compact_pinned_unused_threshold_mb as u32),
         cannot_grow_bytes: 0,
+        min_sealed_ms: 0,
     };
     map.iter()
         .enumerate()
-        .filter(|(seg, s)| sal::qualifies(*seg as u32, s.freed, s.flags, 0, &thresholds))
+        .filter(|(seg, s)| sal::qualifies(*seg as u32, s.freed, s.flags, 0, 0, &thresholds))
         .count()
 }
 fn states(h: &StoreHealth) -> u32 {
@@ -442,6 +443,7 @@ fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
         ),
         pinned_bytes: sal::compact_threshold_bytes(cfg.compact_pinned_unused_threshold_mb as u32),
         cannot_grow_bytes: 0,
+        min_sealed_ms: 0,
     };
     assert_eq!(
         cpp_of("compact_unpinned_threshold_bytes"),
@@ -456,7 +458,7 @@ fn compare_health(gen: &Path, db: &Path, log: &Path, what: &str) {
     let cpp_rule = cpp_map
         .iter()
         .enumerate()
-        .filter(|(seg, s)| sal::qualifies(*seg as u32, s.freed, s.flags, 0, &cpp_thresholds))
+        .filter(|(seg, s)| sal::qualifies(*seg as u32, s.freed, s.flags, 0, 0, &cpp_thresholds))
         .count();
     assert_eq!(cpp_of("segments_compactable") as usize, cpp_rule, "{what}");
     assert!(rust.segment_count > 0, "{what}");

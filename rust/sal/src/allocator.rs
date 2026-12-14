@@ -559,6 +559,13 @@ pub(crate) fn mlock_limit_bytes() -> u64 {
 pub(crate) fn now_msec() -> u64 {
     now_usec() / 1000
 }
+/// C++ `sal::get_current_time_msec`: the store's clock, milliseconds since
+/// the machine started. What a segment's virtual age and its sealing time
+/// ([`Allocator::segment_sealed_ms`]) are measured on, and the `now_ms` of
+/// [`crate::compactor::qualifies`].
+pub fn current_time_msec() -> u64 {
+    now_msec()
+}
 
 impl Allocator {
     /// Opens the store in `dir` for reading. Fails, without having read anything
@@ -599,6 +606,7 @@ impl Allocator {
         let ptrs_source = ptrs.health_source();
         let health = Arc::new(HealthShared::new(
             header.region(),
+            segs.region(),
             MemRegion::EMPTY,
             ptrs_source,
             segs.len() as u64,
@@ -729,6 +737,7 @@ impl Allocator {
         let ptrs_source = ptrs.health_source();
         let health = Arc::new(HealthShared::new(
             h,
+            segs.region(),
             session_ops.region(),
             ptrs_source,
             segs.file_size() as u64,
@@ -1439,6 +1448,55 @@ impl Allocator {
     /// [`crate::compactor::qualifies`] takes them.
     pub fn compact_thresholds_now(&self) -> crate::compactor::CompactThresholds {
         self.health.thresholds_now()
+    }
+    /// gofractally/psitri#63: the compactor's threshold passes take a segment
+    /// only when it has been sealed for `ms` milliseconds at least, beside
+    /// having freed the share its threshold asks for
+    /// ([`Allocator::set_compact_thresholds`]). 0, the default: no wait, and
+    /// nothing is different from before this setting.
+    ///
+    /// Why wait: what is short-lived in a segment dies in the first seconds
+    /// after its writer finished it. A segment that is half freed the moment it
+    /// is sealed is moved at once without the wait, and of what is copied a
+    /// part is dead a moment later; after the wait less is live in it.
+    ///
+    /// "Sealed" is the close time in the segment's footer (its writer finished
+    /// it; [`Allocator::segment_sealed_ms`]), which both ports have always
+    /// written: nothing is added to the store's files. With a wait set, a pass
+    /// of the compactor and a health sample read that time, of each segment
+    /// that is over its threshold and of no other; with none they read no
+    /// segment, as before. A store that cannot grow does not wait.
+    ///
+    /// A setting of this open, kept in the process: not stored in the mapped
+    /// configuration, not seen by another process that has the store open,
+    /// gone when the store is closed. Any thread, at any time after open, while
+    /// the compactor runs: in force from its next pass and in the health
+    /// figures at once. Refused on a store opened read-only (it has no
+    /// compactor).
+    pub fn set_compact_min_sealed_ms(&self, ms: u64) -> Result<()> {
+        if self.read_only() {
+            return Err(Error::InvalidArgument(
+                "the store is open read-only: it has no compactor to set a wait for".into(),
+            ));
+        }
+        self.health.set_min_sealed_ms(ms);
+        Ok(())
+    }
+    /// The wait since sealing in force ([`Allocator::set_compact_min_sealed_ms`]),
+    /// milliseconds.
+    pub fn compact_min_sealed_ms(&self) -> u64 {
+        self.health.thresholds_now().min_sealed_ms
+    }
+    /// When the writer of segment `seg` finished it, on the store's clock
+    /// (milliseconds since the machine started): the close time in the
+    /// segment's footer. 0 for a segment that is being written or is free, and
+    /// for a number past the file's end.
+    pub fn segment_sealed_ms(&self, seg: u32) -> u64 {
+        if (seg as u64) < self.segment_count() {
+            self.segment(seg).close_time()
+        } else {
+            0
+        }
     }
     /// Bytes the compactor has copied since the store was opened (compaction
     /// and promotion to the read cache).
@@ -2169,6 +2227,14 @@ impl Allocator {
             }
         }
         if (keep as u64) < self.segment_count() {
+            // The tail's pages are unmapped here. A health sample may be
+            // reading the close time in a segment's footer
+            // (`compactor::sealed_ms_for`, with a wait since sealing set), of a
+            // segment it saw read-only a moment ago: no sample is under way,
+            // and none starts, from here on. (The allocator is at its end
+            // either way: `close` consumes it and `Drop` is where this runs
+            // otherwise.)
+            self.health.retire();
             self.rw_mut().segs.truncate(keep)?;
             let len = self.rw().segs.file_size();
             self.segs_len.store(len, Release);

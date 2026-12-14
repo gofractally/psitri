@@ -27,6 +27,12 @@ figures for the committed code are taken from it. The result, in short:
   `Tree::get_range_with` is inlined into the caller's loop, for one) moves
   this figure by more than the count does: the baseline itself differs by 5
   to 6 % between the two builds.
+- Marking `psitri::big`'s read wrappers `#[inline]` does not settle that: it
+  makes this read 2 to 4 % *slower*, and the read inside a transaction 1 to
+  5 %, in the baseline, in the committed code and with the count compiled
+  out alike (a fourth run). The call moves one layer down and is paid by
+  every caller.
+  Not done; what a change that does it properly has to cover is below.
 - Telling hot from cold at every read (a word of the pinned map and two adds
   for each object read) instead of estimating it from the sampled reads
   costs 2 to 5 % of point reads and 4 to 6 % of inserts and updates
@@ -54,6 +60,12 @@ Not release evidence.
   --example ...`, and the same for `sal_art_ref`): the feature
   `user-read-bytes` off, so that `AllocatorSession::count_user_read` is
   empty. Everything else of the counters stays.
+- `AI`, `RI`, `NI` (fourth run): `A`, `R` and `N` with `#[inline]` on the 18
+  methods `get_range_with`, `get_with` and `get_point_with` of
+  `psitri::big`'s handles and on its `read_range` and `read_point`
+  (`inline-wrappers.patch` in this directory, which applies to the commit
+  that adds it; for `AI` the same attributes on the baseline). That change is
+  on no branch: it is here because it was measured.
 
 ## The programs
 
@@ -82,6 +94,7 @@ directory). `tables.py` makes every table here from the raw output:
 
     python3 tables.py rounds A B raw/first-version.txt
     python3 tables.py rounds A R raw/final-3.txt
+    python3 tables.py rounds A AI raw/final-4.txt
     python3 tables.py undisturbed A R 5 raw/final-1.txt raw/final-2.txt
 
 `rounds` (for the undisturbed runs) gives, for each figure, the median and
@@ -189,10 +202,61 @@ faster on this figure as one codegen unit than in the release profile
 
 So the count alone has no figure that this method can give: it is below what
 the placement of the code does to this loop, 3 to 5 % either way. What the
-committed code costs this read as a whole is the 1 to 3 % above. An
-`#[inline]` on these read wrappers of `psitri::big` (a few lines each around
-the engine's read) would take the chance out of it; that is a change of its
-own, to be measured for itself.
+committed code costs this read as a whole is the 1 to 3 % above.
+
+The two programs that use `sal_art_ref` directly (`bench_get_cache`,
+`bench_write`) are the same code in `R` and in `N`: nothing in them calls
+`count_user_read`. Their `R` against `N` is one source built twice.
+
+### `#[inline]` on the wrappers alone
+
+The obvious remedy, tried and measured (the fourth run, `raw/final-4.txt`,
+17:49 to 18:18, nine rounds of `A AI R RI N NI`, the machine held awake as
+for the third):
+`#[inline]` on the methods a caller names (`inline-wrappers.patch`). How
+much slower the marked build is than the same source unmarked, median over
+the rounds of round N against round N:
+
+| | AI vs A | RI vs R | NI vs N |
+|---|---|---|---|
+| readers `shared`, 1 thread | +2.5 % | +2.7 % | +3.6 % |
+| readers `shared`, 2 threads | +3.0 % | +3.0 % | +3.3 % |
+| readers `shared`, 4 threads | +3.6 % | +2.3 % | +3.4 % |
+| readers `shared`, 8 threads | +4.0 % | +3.2 % | +2.7 % |
+| writers `get`, 1 thread | +4.0 % | +2.1 % | +1.0 % |
+| writers `get`, 2 threads | +3.8 % | +2.5 % | +1.3 % |
+| writers `get`, 4 threads | +2.9 % | +2.9 % | +2.6 % |
+| writers `get`, 8 threads | +3.0 % | +4.9 % | +3.1 % |
+| best against best, the eight figures | +2.0 to +5.1 % | +1.4 to +3.5 % | +1.0 to +4.1 % |
+| every figure of the five programs, median | +0.4 % | +0.8 % | +0.5 % |
+
+(The unmarked builds' own spread over the nine rounds is 1.3 to 4.6 % on
+these figures, and 7.3, 8.9 and 9.8 % on three of the twenty-four.
+`tables/final-4-*.md` have
+every figure. The same run has `R` 0.8 to 1.3 % slower than `A` on readers
+`shared` and `N` between 1.5 % faster and 0.1 % slower, as the third run
+had.)
+
+Slower, in all three sources, on both point reads. The attribute does what
+it says and no more: the wrappers are inlined, and the generic function
+under them, which was inlined into the wrapper before, now stands alone and
+is called. `nm -C` on `bench_readers`: in `A` and `N` nothing of the read
+stands alone above `OwnedSession::with`; in `R`, `Tree::get_range_with`
+(twice, one for each closure); in `AI`, `SessionCore::read` (twice); in `RI`
+and `NI`, `SessionCore::read_counted` (twice). In `bench_writers` the
+unmarked builds have one `Transaction::get_range_with` standing alone; the
+marked ones have, in its place, `OwnedSession::with` over the closure of
+`edit_read_range`.
+
+A change that takes the chance out of this read has to mark the whole
+generic path from the handle's method to the engine's read
+(`SessionCore::read_counted` and `read`, `Gate::with`, `OwnedSession::with`,
+the transaction's `edit_read_range` and `edit_read_point`, and the trait
+methods of `adb` that forward to them), and move what is rare on that path
+out of line (a session's start, the branch for a second session of the
+thread, the construction of errors), so that what is inlined is small. That
+is a change of its own, with its own measurement; one codegen unit shows
+what there is to gain, 5 to 6 % of this read on the baseline.
 
 ## The first two runs of the code as committed
 
@@ -356,6 +420,11 @@ changes no setting. The power log has its last maintenance sleep at 17:08
 and none during the run, and no program of any variant was slowed as in the
 two runs before. That the sleeps (or what the machine does between them)
 were what slowed those runs is what this suggests; it was not shown.
+
+The fourth run (17:49 to 18:18) was started the same way. The power log has
+no maintenance sleep during it; at 18:03:50, in its fifth round, a
+notification lit the display for four seconds, which the log calls a wake
+and a return to sleep of the display's state, not of the machine.
 
 ## Raw output
 

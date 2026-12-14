@@ -235,26 +235,6 @@ namespace sal
    }
 
    ///@}
-   /// A segment in the list of a threshold pass (compact_pinned_segment,
-   /// compact_unpinned_segment): its number and its freed space as the scan read it.
-   struct qualifying_segment
-   {
-      segment_number seg;
-      uint32_t       freed = 0;
-   };
-   /// The freed space of the segments in the list as the scan left it: the segments the
-   /// pass moves. A segment a younger one pushed out of the list is not moved, and its
-   /// freed space does not count (gofractally/psitri#66). 64 bits: no number of
-   /// segments makes this sum wrap.
-   template <size_t N>
-   uint64_t freed_space_of(const std::array<std::pair<qualifying_segment, int64_t>, N>& list,
-                           size_t                                                      size)
-   {
-      uint64_t sum = 0;
-      for (size_t i = 0; i < size; ++i)
-         sum += list[i].first.freed;
-      return sum;
-   }
    /** 
     * Insert a new element into a sorted array of pairs, maintaining sort order.
     * Uses binary search to find insertion point and rotation for efficient insertion.
@@ -264,7 +244,8 @@ namespace sal
     * @param arr The array to insert into
     * @param current_size Current number of elements in the array
     * @param new_value Pair to be inserted
-    * @return true if the value was inserted, false if the array is full
+    * @return true if the value was inserted, false if it is not among the N largest
+    *         (of two with one value the one given first is kept)
     */
    template <size_t N, typename T>
    bool insert_sorted_pair(std::array<std::pair<T, int64_t>, N>& arr,
@@ -303,6 +284,80 @@ namespace sal
       }
       return false;
    }
+
+   namespace
+   {
+      /// A segment in a list of a threshold pass: its number and its freed space as the
+      /// scan read it.
+      struct qualifying_segment
+      {
+         segment_number seg;
+         uint32_t       freed = 0;
+      };
+
+      /// The two lists of a threshold pass (compact_pinned_segment, N = 16;
+      /// compact_unpinned_segment, N = 8) over the segments of one kind that qualify, and
+      /// which of the two is moved (gofractally/psitri#66):
+      ///
+      ///  - the N youngest (by virtual age), when those give back at least one whole
+      ///    segment between them. A segment that a younger one pushed out of the list
+      ///    during the scan is not moved, and its freed space does not count;
+      ///  - when they do not, the N deadest (by freed space), if those do. With N or
+      ///    fewer qualifying the two lists are the same segments. With more, the
+      ///    youngest are the ones that have only just crossed the threshold: at a
+      ///    threshold under a segment / N (4 MiB not pinned, 2 MiB pinned) they need
+      ///    not hold a segment between them, and whatever is older would wait behind
+      ///    them, however dead, while the store grows;
+      ///  - none, when no N of them give a segment back.
+      ///
+      /// Of two segments of one age, or equally dead, the one scanned first is kept.
+      /// The sums are 64 bits: no number of segments makes them wrap.
+      template <size_t N>
+      class threshold_lists
+      {
+        public:
+         using list = std::array<std::pair<qualifying_segment, int64_t>, N>;
+         struct choice
+         {
+            const list* segments = nullptr;  ///< null: nothing is moved
+            size_t      count    = 0;
+            uint64_t    holds    = 0;  ///< the freed space of the list looked at last
+         };
+
+         void add(segment_number seg, uint32_t freed, int64_t vage)
+         {
+            insert_sorted_pair(_youngest, _youngest_count, {{seg, freed}, vage});
+            insert_sorted_pair(_deadest, _deadest_count, {{seg, freed}, int64_t(freed)});
+         }
+         /// (the deadest N hold at least what the youngest N hold: nothing is moved
+         /// exactly when no N qualifying segments give a segment back)
+         choice moved() const
+         {
+            const uint64_t young = held(_youngest, _youngest_count);
+            if (young >= segment_size)
+               return {&_youngest, _youngest_count, young};
+            const uint64_t dead = held(_deadest, _deadest_count);
+            if (dead >= segment_size)
+               return {&_deadest, _deadest_count, dead};
+            return {nullptr, 0, dead};
+         }
+         /// How many are in the list of the youngest: N when at least N qualify.
+         size_t listed() const { return _youngest_count; }
+
+        private:
+         static uint64_t held(const list& l, size_t count)
+         {
+            uint64_t sum = 0;
+            for (size_t i = 0; i < count; ++i)
+               sum += l[i].first.freed;
+            return sum;
+         }
+         list   _youngest;
+         list   _deadest;
+         size_t _youngest_count = 0;
+         size_t _deadest_count  = 0;
+      };
+   }  // namespace
 
    namespace mapped_memory
    {
@@ -2366,10 +2421,9 @@ namespace sal
    {
       auto total_segs = _block_alloc.num_blocks();
 
-      size_t total_qualifying = 0;
-      // Define N as the maximum number of top segments to track
-      constexpr int                                         N = 16;  // Number of top segments to track
-      std::array<std::pair<qualifying_segment, int64_t>, N> qualifying_segments;
+      // The most segments a pass moves; which ones: threshold_lists
+      constexpr int      N = 16;
+      threshold_lists<N> lists;
 
       const auto& seg_data = _mapped_state->_segment_data;
       // The thresholds as they are now: loaded at each pass, never kept between passes
@@ -2386,36 +2440,32 @@ namespace sal
             continue;
 
          int64_t vage = seg_data.get_vage(i);
-
-         // Check if this segment should be included (if array isn't full yet or if the vage is
-         // higher than the lowest one we have)
-         insert_sorted_pair(qualifying_segments, total_qualifying, {{i, freed_space}, vage});
+         lists.add(i, freed_space, vage);
       }
       // (the gate: the segments that are moved give back a whole segment between them)
-      const uint64_t potential_free_space = freed_space_of(qualifying_segments, total_qualifying);
-      if (potential_free_space < segment_size)
+      const auto moved = lists.moved();
+      if (not moved.segments)
       {
          usleep(1000);
          return false;
       }
 
-      for (uint32_t i = 0; i < total_qualifying; ++i)
+      for (size_t i = 0; i < moved.count; ++i)
       {
          if (thread && thread->get_stop_flag().load(std::memory_order_relaxed))
             return false;
-         compact_segment(ses, qualifying_segments[i].first.seg, thread);
+         compact_segment(ses, (*moved.segments)[i].first.seg, thread);
       }
-      return total_qualifying != N;
+      return lists.listed() != N;
    }
 
    bool allocator::compact_unpinned_segment(allocator_session& ses, const segment_thread* thread)
    {
-      auto   total_segs       = _block_alloc.num_blocks();
-      size_t total_qualifying = 0;
+      auto total_segs = _block_alloc.num_blocks();
 
-      // Define N as the maximum number of top segments to track
-      constexpr int                                         N = 8;  // Number of top segments to track
-      std::array<std::pair<qualifying_segment, int64_t>, N> qualifying_segments;
+      // The most segments a pass moves; which ones: threshold_lists
+      constexpr int      N = 8;
+      threshold_lists<N> lists;
 
       const auto& seg_data = _mapped_state->_segment_data;
 
@@ -2454,14 +2504,11 @@ namespace sal
          }
 
          int64_t vage = seg_data.get_vage(i);
-
-         // Check if this segment should be included (if array isn't full yet or if the vage is
-         // higher than the lowest one we have)
-         insert_sorted_pair(qualifying_segments, total_qualifying, {{i, freed_space}, vage});
+         lists.add(i, freed_space, vage);
       }
       // (the gate: the segments that are moved give back a whole segment between them)
-      const uint64_t potential_free_space = freed_space_of(qualifying_segments, total_qualifying);
-      if (potential_free_space < segment_size)
+      const auto moved = lists.moved();
+      if (not moved.segments)
       {
          if constexpr (debug_compactor)
          {
@@ -2472,7 +2519,7 @@ namespace sal
                SAL_WARN(
                    "compact_unpinned: no work — segs={} nc={} (active={} pending={} free={} queued={} zero={}) pinned={} below_thresh={} qualifying={} potential_free={}KB",
                    total_segs, not_compactable, nc_active, nc_pending, nc_free, nc_queued, nc_zero,
-                   pinned_count, below_threshold, total_qualifying, potential_free_space / 1024);
+                   pinned_count, below_threshold, lists.listed(), moved.holds / 1024);
                last_log = now;
             }
          }
@@ -2481,14 +2528,14 @@ namespace sal
       }
 
       // configure the session to not allocate from the pinned segments
-      for (uint32_t i = 0; i < total_qualifying; ++i)
+      for (size_t i = 0; i < moved.count; ++i)
       {
          if (thread && thread->get_stop_flag().load(std::memory_order_relaxed))
             return false;
-         compact_segment(ses, qualifying_segments[i].first.seg, thread);
+         compact_segment(ses, (*moved.segments)[i].first.seg, thread);
       }
 
-      return total_qualifying != N;
+      return lists.listed() != N;
    }
 
    void allocator::compact_segment(allocator_session& ses,

@@ -1040,6 +1040,12 @@ namespace sal
        * them at the start of each pass over the segments (it keeps no copy between
        * passes), as health() does at each call. The two bytes are independent: a pass
        * may see the new value of one and the old of the other.
+       *
+       * To qualify is not yet to be moved (gofractally/psitri#66): of the segments of a
+       * kind that qualify, a pass moves the 8 youngest (16 of the pinned) when those
+       * hold a whole segment of freed space between them, else the 8 (16) deadest if
+       * those do, else none. So a low threshold copies nothing for less than a segment
+       * back, and does not keep what is dead waiting behind what is young.
        */
       void set_compact_thresholds(uint32_t unpinned_mb, uint32_t pinned_mb);
       /// The thresholds in force, as configured (MiB).

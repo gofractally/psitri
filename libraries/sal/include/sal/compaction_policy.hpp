@@ -76,9 +76,10 @@ namespace sal
     * threshold of its kind, or, while the store cannot grow, at or over
     * thresholds.cannot_grow_bytes.
     *
-    * (What a pass then does with the segments that qualify is the pass's: the
-    * threshold passes move them when together they free a segment, the pass of a
-    * store that cannot grow moves the deadest of them on the same condition.)
+    * (What a pass then does with the segments that qualify is the pass's. A threshold
+    * pass moves the n youngest of them when those give back a segment between them,
+    * and when they do not, the n deadest if those do (gofractally/psitri#66); the pass
+    * of a store that cannot grow moves the deadest of them on the same condition.)
     */
    constexpr bool qualifies(segment_number            seg,
                             uint32_t                  freed,

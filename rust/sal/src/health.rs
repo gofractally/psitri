@@ -212,10 +212,12 @@ pub struct StoreHealth {
     /// Flag `pinned`: segments the provider marked for new and hot objects
     /// (at most the pinned cache's budget of them).
     pub segments_pinned: u32,
-    /// Segments the compactor would take now: read-only and in no other state
-    /// (`may_compact`), with freed space at or over the threshold the
+    /// Segments that qualify for compaction now: read-only and in no other
+    /// state (`may_compact`), with freed space at or over the threshold the
     /// compactor thread of this port goes by: [`crate::compactor::qualifies`]
-    /// with [`crate::Allocator::compact_thresholds_now`], as its pass does.
+    /// with [`crate::Allocator::compact_thresholds_now`], as its pass does. A
+    /// pass moves segments only when those it would move give back a whole
+    /// segment between them: this can stay above 0 while nothing is moved.
     pub segments_compactable: u32,
     /// Sum of freed space over segments that are not free.
     pub reclaimable_bytes: u64,

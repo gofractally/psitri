@@ -332,11 +332,47 @@ pub const fn qualifies(
             || (thresholds.cannot_grow_bytes != 0 && freed as u64 >= thresholds.cannot_grow_bytes))
 }
 
-/// `compact_pinned_segment` (`pinned`, the 16 youngest that qualify) or
-/// `compact_unpinned_segment` (the 8 youngest of the others): of the segments
-/// of one kind whose dead space is at or over that kind's threshold, the
-/// youngest 16 or 8 are compacted when those, between them, give back at
-/// least one whole segment. True when a segment was compacted.
+/// One segment in a list of a threshold pass: what the list is ordered by
+/// (its virtual age, or its freed space), its number, and its freed space as
+/// the scan read it.
+#[derive(Clone, Copy)]
+struct Listed {
+    key: u64,
+    seg: u32,
+    freed: u64,
+}
+/// C++ `insert_sorted_pair`: `list` stays the (at most) `n` entries with the
+/// largest keys, the largest first; of two with one key, the one given first.
+fn keep_largest(list: &mut Vec<Listed>, n: usize, entry: Listed) {
+    if list.len() < n || entry.key > list[list.len() - 1].key {
+        let at = list.partition_point(|l| l.key >= entry.key);
+        list.insert(at, entry);
+        list.truncate(n);
+    }
+}
+/// The freed space the segments of a list hold between them: what moving
+/// them gives back.
+fn held(list: &[Listed]) -> u64 {
+    list.iter().map(|l| l.freed).sum()
+}
+
+/// `compact_pinned_segment` (`pinned`, n = 16) or `compact_unpinned_segment`
+/// (the others, n = 8): which segments of one kind are compacted in a pass,
+/// of those whose dead space is at or over that kind's threshold
+/// (gofractally/psitri#66):
+///
+/// * the n youngest of them, when those n give back at least one whole
+///   segment between them (a segment that a younger one pushed out of the
+///   list during the scan is not moved, and its freed space does not count);
+/// * when they do not, the n deadest of them, if those do. With n or fewer
+///   qualifying the two lists are the same segments. With more, the youngest
+///   are the ones that have only just crossed the threshold: at a threshold
+///   under a segment / n (4 MiB not pinned, 2 MiB pinned) they need not hold a
+///   segment between them, and whatever is older would wait behind them,
+///   however dead, while the store grows;
+/// * none, when no n of them give a segment back.
+///
+/// True when a segment was compacted.
 fn compact_threshold_pass(
     alloc: &Allocator,
     ses: &mut AllocatorSession<'_>,
@@ -350,9 +386,10 @@ fn compact_threshold_pass(
     let thresholds = alloc.compact_thresholds_now().for_threshold_pass();
     let now_ms = crate::allocator::now_msec();
     let total = alloc.segment_count() as u32;
-    // the n youngest (by virtual age) of the segments that qualify, each with
-    // its freed space: (segment, age, freed)
-    let mut qualifying: Vec<(u32, u64, u64)> = Vec::with_capacity(n + 1);
+    // of the segments that qualify: the n youngest (by virtual age) and the n
+    // deadest (by freed space)
+    let mut youngest: Vec<Listed> = Vec::with_capacity(n + 1);
+    let mut deadest: Vec<Listed> = Vec::with_capacity(n + 1);
     for seg in 0..total {
         // (acquire: the state word hands the segment over; see `may_compact`)
         let flags = alloc
@@ -365,26 +402,27 @@ fn compact_threshold_pass(
         if !qualifies(seg, freed, flags, now_ms, &thresholds) {
             continue;
         }
-        // insert_sorted_pair: descending by age, at most n
-        let vage = alloc.meta_vage(seg).load(Relaxed);
-        if qualifying.len() < n || vage > qualifying[qualifying.len() - 1].1 {
-            let at = qualifying.partition_point(|&(_, v, _)| v >= vage);
-            qualifying.insert(at, (seg, vage, freed as u64));
-            qualifying.truncate(n);
-        }
+        let freed = freed as u64;
+        let key = alloc.meta_vage(seg).load(Relaxed);
+        keep_largest(&mut youngest, n, Listed { key, seg, freed });
+        let key = freed;
+        keep_largest(&mut deadest, n, Listed { key, seg, freed });
     }
-    // The gate is over the segments that are moved, the list as the scan left
-    // it: a segment a younger one pushed out of the list is not moved, and its
-    // freed space does not count (gofractally/psitri#66).
-    let potential_free_space: u64 = qualifying.iter().map(|&(_, _, freed)| freed).sum();
+    // (the deadest n hold at least what the youngest n hold: the gate is shut
+    // exactly when no n qualifying segments give a segment back)
+    let moved = if held(&youngest) >= SEGMENT_SIZE {
+        &youngest
+    } else if held(&deadest) >= SEGMENT_SIZE {
+        &deadest
+    } else {
+        return Ok(false);
+    };
     let before = stats.segments;
-    if potential_free_space >= SEGMENT_SIZE {
-        for &(seg, _, _) in &qualifying {
-            if thread.stopping() {
-                return Ok(false);
-            }
-            compact_segment(alloc, ses, seg, Some(thread), stats)?;
+    for listed in moved {
+        if thread.stopping() {
+            return Ok(false);
         }
+        compact_segment(alloc, ses, listed.seg, Some(thread), stats)?;
     }
     Ok(stats.segments != before)
 }

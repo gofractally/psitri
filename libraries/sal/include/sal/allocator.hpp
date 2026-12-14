@@ -1045,7 +1045,9 @@ namespace sal
        * kind that qualify, a pass moves the 8 youngest (16 of the pinned) when those
        * hold a whole segment of freed space between them, else the 8 (16) deadest if
        * those do, else none. So a low threshold copies nothing for less than a segment
-       * back, and does not keep what is dead waiting behind what is young.
+       * back, and where the youngest do not hold a segment what is deader does not wait
+       * behind them. (Where they do hold one they go first, at any threshold, and of
+       * the deadest the whole list is moved, not as many as make up a segment.)
        */
       void set_compact_thresholds(uint32_t unpinned_mb, uint32_t pinned_mb);
       /// The thresholds in force, as configured (MiB).

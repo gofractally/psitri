@@ -1363,7 +1363,10 @@ impl Allocator {
 
     /// C++ `allocator::health()`: the store's health figures, read passively
     /// (see [`crate::health`]): atomics of the mapped header, of
-    /// `session_ops.bin` and of the control-block header. No segment is read,
+    /// `session_ops.bin` and of the control-block header. No segment is read
+    /// (but, with a wait since sealing set, the close time in the footer of
+    /// each segment that is over its threshold:
+    /// [`Allocator::set_compact_min_sealed_ms`]),
     /// no lock taken (not the provider's), nothing allocated, the filesystem
     /// not asked. Any thread. ([`Allocator::storage`] is not passive: it takes
     /// the provider's lock, recycles segments under it and stats every file.)
@@ -1484,9 +1487,11 @@ impl Allocator {
     /// compactor).
     ///
     /// It cannot be given at open: an engine that starts the compactor in its
-    /// open runs it without a wait until this is called. What that reaches is
+    /// open runs it without a wait until this is called. What that reaches:
     /// a segment sealed less than `ms` before the store was last closed, on a
-    /// store reopened within that time and already over its threshold.
+    /// store reopened within that time, and a segment the open itself sealed
+    /// (recovery finishes what a writer that died left open), where it is
+    /// over its threshold then.
     pub fn set_compact_min_sealed_ms(&self, ms: u64) -> Result<()> {
         if self.read_only() {
             return Err(Error::InvalidArgument(

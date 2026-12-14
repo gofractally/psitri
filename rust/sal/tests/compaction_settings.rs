@@ -4,7 +4,8 @@
 //! health figures added with them (segment size, thresholds, address space
 //! asked and granted, bytes the compactor copied, syncs and their padding).
 //!
-//! The C++ has the same cases: `libraries/sal/test/compaction_settings_tests.cpp`.
+//! The C++ has the same cases, but those of the wait since sealing, which
+//! is this port's so far: `libraries/sal/test/compaction_settings_tests.cpp`.
 use sal::{
     compact_threshold_bytes, qualifies, Allocator, AllocatorSession, CompactThresholds,
     DestroyContext, HeaderType, Object, ObjectTypeOps, OpenMode, PtrAddress, RecoveryContext,
@@ -524,6 +525,10 @@ fn thresholds_set_at_run_time_decide_what_the_compactor_takes() {
         .iter()
         .all(|&s| all_moved(&a, &ses, &f, s))));
     assert!(none_moved(&a, &ses, &f, f.active));
+    // (the compactor counts an object's bytes a moment after it has moved it)
+    assert!(eventually(
+        || a.health().compactor_bytes_copied >= live_in_over + live_in(&f, under)
+    ));
     assert_eq!(
         through_reader(&a).compactor_bytes_copied,
         live_in_over + live_in(&f, under)
@@ -595,6 +600,7 @@ fn the_largest_threshold_takes_only_a_segment_that_is_wholly_freed() {
 /// pass makes them: scanned by number, of the segments that qualify the 8
 /// youngest (by virtual age; of two of one age the one scanned first) and the
 /// 8 deadest (by freed space; of two equally dead the one scanned first).
+/// For a store with no wait since sealing set: the scan asks for none.
 struct Scan {
     /// The freed space of every segment that was in the list of the youngest
     /// at some point of the scan (what the gate summed before psitri#66).
@@ -921,6 +927,8 @@ fn a_segment_over_its_threshold_waits_until_it_has_been_sealed_for_the_time_set(
     assert!(eventually(|| whole
         .iter()
         .all(|&s| all_moved(&a, &ses, &f, s))));
+    // (the compactor counts an object's bytes a moment after it has moved it)
+    assert!(eventually(|| a.health().compactor_bytes_copied >= live));
     assert_eq!(a.health().compactor_bytes_copied, live);
     // (how many samples fell into the wait depends on how the machine ran
     // this test: printed, not asserted)
@@ -974,6 +982,11 @@ fn compact_now_does_not_wait_since_sealing() {
 /// samples back for its moment; it does not end them: after
 /// `close_in_place` a reader goes on answering, with the segments that are
 /// left, and it answers `None` only once the store is dropped.
+///
+/// (What this shows is that much. That no sample is under way during the cut
+/// is the gate's doing, tested on the gate in `sal/src/health.rs`: here the
+/// segments that are cut are free, and a sample reads no free segment's
+/// footer but in the instant between two of its loads.)
 #[test]
 fn a_reader_answers_through_a_close_that_cuts_the_file_and_until_the_drop() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -1013,7 +1026,16 @@ fn a_reader_answers_through_a_close_that_cuts_the_file_and_until_the_drop() {
     let stop = AtomicBool::new(false);
     let samples = AtomicU64::new(0);
     let mut a = Arc::try_unwrap(a).ok().expect("the only owner");
+    // (the sampler is told to stop however this scope is left: a failure
+    // below is a failure, not a test that never ends)
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
     std::thread::scope(|scope| {
+        let _stop = Stop(&stop);
         let sampler = scope.spawn(|| {
             // every sample answers, before, during and after the cut
             while !stop.load(Relaxed) {

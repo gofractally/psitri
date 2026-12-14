@@ -21,7 +21,8 @@
 //! the sample waits for it to be read from the file.
 //!
 //! The reader is a handle of its own: it shares with the allocator only the
-//! regions of those files and a gate. The allocator closes the gate before it
+//! regions of those files (and of the segment file, for those footers) and a
+//! gate. The allocator closes the gate before it
 //! unmaps anything (waiting for a sample that is under way, which takes
 //! microseconds, or with a wait since sealing set as long as its footer reads
 //! take); a reader that outlives its store answers `None`. While a close
@@ -372,10 +373,83 @@ pub struct SegmentHealth {
 }
 const _: () = assert!(core::mem::size_of::<SegmentHealth>() == 16);
 
-/// The gate word: the samples under way, and above them two bits.
+/// The gate between the samples and the allocator's unmapping of what they
+/// read: a count of the samples under way, and above it two bits. Every
+/// operation is sequentially consistent; nothing on a writer's path touches
+/// it.
+pub(crate) struct Gate(AtomicU32);
+/// The regions are going away: no sample starts any more.
 const GATE_CLOSED: u32 = 1 << 31;
-/// Samples are held back for a moment ([`HealthShared::hold_samples`]).
+/// Samples are held back for a moment ([`Gate::hold`]).
 const GATE_HELD: u32 = 1 << 30;
+impl Gate {
+    pub(crate) const fn new() -> Gate {
+        Gate(AtomicU32::new(0))
+    }
+    /// Runs `sample` counted as a sample under way, for as long as it runs
+    /// (also when it panics: a count left raised would hang every hold and
+    /// the close). `None`, and `sample` is not run, once the gate is closed.
+    pub(crate) fn inside<R>(&self, sample: impl FnOnce() -> R) -> Option<R> {
+        let _inside = self.enter()?;
+        Some(sample())
+    }
+    /// A sample starts: counted until the value returned is dropped. `None`
+    /// once the gate is closed; while it is held, waited for (and then
+    /// `None` if the gate was closed meanwhile). The count goes up only
+    /// from a word that has neither bit, so once either is set no sample
+    /// starts.
+    fn enter(&self) -> Option<Inside<'_>> {
+        let mut gate = self.0.load(SeqCst);
+        loop {
+            if gate & GATE_CLOSED != 0 {
+                return None;
+            }
+            if gate & GATE_HELD != 0 {
+                std::thread::yield_now();
+                gate = self.0.load(SeqCst);
+                continue;
+            }
+            match self.0.compare_exchange_weak(gate, gate + 1, SeqCst, SeqCst) {
+                Ok(_) => return Some(Inside(self)),
+                Err(now) => gate = now,
+            }
+        }
+    }
+    /// No sample starts from here on, and the ones under way are waited for.
+    pub(crate) fn close(&self) {
+        self.0.fetch_or(GATE_CLOSED, SeqCst);
+        self.wait_for_samples();
+    }
+    /// No sample is under way when this returns, and one that comes while
+    /// the value returned is alive waits until it is dropped. One hold at a
+    /// time (the first to end would let samples start under the other): the
+    /// one caller is the store's owner, in its close.
+    pub(crate) fn hold(&self) -> SamplesHeld<'_> {
+        self.0.fetch_or(GATE_HELD, SeqCst);
+        self.wait_for_samples();
+        SamplesHeld(self)
+    }
+    fn wait_for_samples(&self) {
+        while self.0.load(SeqCst) & !(GATE_CLOSED | GATE_HELD) != 0 {
+            std::thread::yield_now();
+        }
+    }
+}
+/// [`Gate::enter`]: a sample under way.
+struct Inside<'a>(&'a Gate);
+impl Drop for Inside<'_> {
+    fn drop(&mut self) {
+        self.0 .0.fetch_sub(1, SeqCst);
+    }
+}
+/// [`Gate::hold`]: samples start again when this is dropped.
+pub(crate) struct SamplesHeld<'a>(&'a Gate);
+impl Drop for SamplesHeld<'_> {
+    fn drop(&mut self) {
+        self.0 .0.fetch_and(!GATE_HELD, SeqCst);
+    }
+}
+
 const PRIOR_UNKNOWN: u8 = 255;
 
 /// What a [`HealthReader`] and its allocator share.
@@ -398,10 +472,10 @@ pub(crate) struct HealthShared {
     /// `allocated_zones` lies; or no region and the number itself (a store
     /// opened read-only).
     ptrs: (MemRegion, usize, u32),
-    /// Samples under way (low bits) and "the regions are going away" (the high
-    /// bit). Written by samplers and by the allocator's drop only: nothing on
-    /// a writer's path touches it.
-    gate: AtomicU32,
+    /// Samples under way, "the regions are going away" and "wait a moment".
+    /// Written by samplers, by the allocator's drop and by a close that cuts
+    /// the segment file's free tail: nothing on a writer's path touches it.
+    gate: Gate,
     /// Bytes of the segment file that are mapped (the allocator's `segs_len`).
     pub(crate) segs_len: AtomicU64,
     limit_bytes: AtomicU64,
@@ -418,8 +492,8 @@ pub(crate) struct HealthShared {
     /// The deferred releases' shared state and counters ([`crate::release`]).
     pub(crate) release: crate::release::ReleaseState,
 }
-// SAFETY: the regions are used only between `enter` and `leave` (or by the
-// allocator itself, which keeps them mapped), and only through atomics.
+// SAFETY: the regions are used only inside the gate ([`Gate::inside`]) or by
+// the allocator itself, which keeps them mapped, and only through atomics.
 unsafe impl Send for HealthShared {}
 unsafe impl Sync for HealthShared {}
 
@@ -438,7 +512,7 @@ impl HealthShared {
             io: Default::default(),
             session_ops,
             ptrs,
-            gate: AtomicU32::new(0),
+            gate: Gate::new(),
             segs_len: AtomicU64::new(segs_len),
             limit_bytes: AtomicU64::new(0),
             limit_kind: AtomicU8::new(HealthLimitKind::None as u8),
@@ -494,8 +568,7 @@ impl HealthShared {
     /// The allocator is about to unmap its files: no sample starts from here
     /// on, and the one that is under way (if any) is waited for.
     pub(crate) fn retire(&self) {
-        self.gate.fetch_or(GATE_CLOSED, SeqCst);
-        self.wait_for_samples();
+        self.gate.close();
     }
     /// The allocator is about to cut segments off the end of its file
     /// (`close`: the free tail) and stays usable for reads after it: no
@@ -504,40 +577,7 @@ impl HealthShared {
     /// reading a footer (with a wait since sealing set) of a segment it saw
     /// read-only a moment ago; the cut unmaps that page.
     pub(crate) fn hold_samples(&self) -> SamplesHeld<'_> {
-        self.gate.fetch_or(GATE_HELD, SeqCst);
-        self.wait_for_samples();
-        SamplesHeld(self)
-    }
-    fn wait_for_samples(&self) {
-        while self.gate.load(SeqCst) & !(GATE_CLOSED | GATE_HELD) != 0 {
-            std::thread::yield_now();
-        }
-    }
-    /// A sample starts: counted in the gate, unless the gate is closed
-    /// (false) or held (waited for). The count goes up only from a gate
-    /// word that has neither bit, so once either is set no sample starts.
-    fn enter(&self) -> bool {
-        let mut gate = self.gate.load(SeqCst);
-        loop {
-            if gate & GATE_CLOSED != 0 {
-                return false;
-            }
-            if gate & GATE_HELD != 0 {
-                std::thread::yield_now();
-                gate = self.gate.load(SeqCst);
-                continue;
-            }
-            match self
-                .gate
-                .compare_exchange_weak(gate, gate + 1, SeqCst, SeqCst)
-            {
-                Ok(_) => return true,
-                Err(now) => gate = now,
-            }
-        }
-    }
-    fn leave(&self) {
-        self.gate.fetch_sub(1, SeqCst);
+        self.gate.hold()
     }
 
     fn segment_count(&self) -> u32 {
@@ -566,7 +606,7 @@ impl HealthShared {
             ..StoreHealth::default()
         };
         out.segment_count = self.segment_count();
-        // The compactor's thresholds and its decision (`compact_pass`): the same
+        // The compactor's thresholds and its decision (`compact_threshold_pass`): the same
         // loads of the mapped configuration, the same function.
         let thresholds = self.thresholds_now();
         let now_ms = crate::allocator::now_msec();
@@ -723,18 +763,12 @@ impl HealthShared {
     }
 }
 
-/// [`HealthShared::hold_samples`]: samples start again when this is dropped.
-pub(crate) struct SamplesHeld<'a>(&'a HealthShared);
-impl Drop for SamplesHeld<'_> {
-    fn drop(&mut self) {
-        self.0.gate.fetch_and(!GATE_HELD, SeqCst);
-    }
-}
-
 /// A handle through which a store's health figures are sampled, for a thread
 /// that is not a session (a node's sampler). Cheap to clone and to keep: it
-/// holds the mapped header's region and a gate, not the store. See the module
-/// documentation for what a sample does and does not touch.
+/// holds the regions of the files a sample reads (the mapped header,
+/// `session_ops.bin`, the control-block header, and the segment file for the
+/// footers a wait since sealing makes it read) and a gate, not the store. See
+/// the module documentation for what a sample does and does not touch.
 #[derive(Clone)]
 pub struct HealthReader {
     shared: Arc<HealthShared>,
@@ -746,23 +780,13 @@ impl HealthReader {
     /// The figures now. `None` once the store has been dropped (its files are
     /// unmapped).
     pub fn sample(&self) -> Option<StoreHealth> {
-        if !self.shared.enter() {
-            return None;
-        }
-        let out = self.shared.sample();
-        self.shared.leave();
-        Some(out)
+        self.shared.gate.inside(|| self.shared.sample())
     }
     /// The meta of the first `out.len()` segments, for a map of the segments.
     /// Returns how many were written: min(`out.len()`, segments in the file).
     /// `None` once the store has been dropped.
     pub fn segments(&self, out: &mut [SegmentHealth]) -> Option<usize> {
-        if !self.shared.enter() {
-            return None;
-        }
-        let n = self.shared.segments(out);
-        self.shared.leave();
-        Some(n)
+        self.shared.gate.inside(|| self.shared.segments(out))
     }
     /// One row per session number (the first 64 of `out`): what the number is
     /// in use for and its I/O counters ([`crate::session_io`]). Returns how
@@ -777,5 +801,165 @@ impl HealthReader {
     /// the reads of each segment in between.
     pub fn segment_reads(&self, out: &mut [f64]) {
         self.shared.io.segment_reads(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// What `flag` is a little later: for a thread that must NOT have got
+    /// somewhere. (A thread that is slow to start makes this pass where the
+    /// gate is wrong, never fail where it is right.)
+    fn a_little_later(flag: &AtomicBool) -> bool {
+        std::thread::sleep(Duration::from_millis(50));
+        flag.load(SeqCst)
+    }
+
+    #[test]
+    fn a_hold_waits_for_the_sample_under_way_and_so_does_the_close() {
+        for close in [false, true] {
+            let gate = Gate::new();
+            let inside = gate.enter().expect("open");
+            let done = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    if close {
+                        gate.close();
+                    } else {
+                        drop(gate.hold());
+                    }
+                    done.store(true, SeqCst);
+                });
+                assert!(!a_little_later(&done), "close {close}");
+                drop(inside);
+            });
+            assert!(done.load(SeqCst));
+            // closed: no sample starts again; held and let go: one does
+            assert_eq!(gate.enter().is_some(), !close);
+        }
+    }
+
+    #[test]
+    fn while_samples_are_held_one_that_comes_waits_and_then_starts() {
+        let gate = Gate::new();
+        let held = gate.hold();
+        let entered = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let sample = scope.spawn(|| {
+                let inside = gate.enter();
+                entered.store(true, SeqCst);
+                inside.is_some()
+            });
+            assert!(!a_little_later(&entered));
+            drop(held);
+            assert!(sample.join().unwrap());
+        });
+        assert_eq!(gate.0.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn the_gate_counts_samples_and_keeps_its_two_bits_apart() {
+        let gate = Gate::new();
+        let (a, b) = (gate.enter().unwrap(), gate.enter().unwrap());
+        assert_eq!(gate.0.load(SeqCst), 2);
+        drop(a);
+        drop(b);
+        assert_eq!(gate.0.load(SeqCst), 0);
+        // a hold with nothing under way returns at once, and is over when
+        // its value is dropped
+        let held = gate.hold();
+        assert_eq!(gate.0.load(SeqCst), GATE_HELD);
+        drop(held);
+        assert_eq!(gate.0.load(SeqCst), 0);
+        // The close after a hold (a close in place, then the drop of the
+        // store) does not wait, and no sample starts. A hold after the
+        // close is nothing the allocator does; the gate takes it.
+        gate.close();
+        assert!(gate.enter().is_none());
+        drop(gate.hold());
+        assert_eq!(gate.0.load(SeqCst), GATE_CLOSED);
+        assert!(gate.enter().is_none());
+        // A sample that waits through a hold and finds the gate closed when
+        // the hold ends: None. (The allocator never closes while it holds;
+        // this is the gate's own word. A thread slow to start makes it an
+        // enter after the close, which must be None as well.)
+        let gate = Gate::new();
+        let held = gate.hold();
+        std::thread::scope(|scope| {
+            let sample = scope.spawn(|| gate.enter().is_some());
+            std::thread::sleep(Duration::from_millis(20));
+            gate.0.fetch_or(GATE_CLOSED, SeqCst);
+            drop(held);
+            assert!(!sample.join().unwrap());
+        });
+    }
+
+    /// What a reader's sample goes through: the sample runs counted, and
+    /// not at all once the gate is closed.
+    #[test]
+    fn a_sample_runs_inside_the_gate_or_not_at_all() {
+        let gate = Gate::new();
+        assert_eq!(gate.inside(|| gate.0.load(SeqCst)), Some(1));
+        assert_eq!(gate.0.load(SeqCst), 0);
+        gate.close();
+        let mut ran = false;
+        assert_eq!(gate.inside(|| ran = true), None);
+        assert!(!ran);
+    }
+
+    /// The property everything rests on: once the close has returned, or
+    /// while a hold is alive, no sample is inside, whatever the samplers
+    /// were doing at that instant. Samplers run flat out against a closer;
+    /// `shut` is true exactly while none may be inside. (A gate that
+    /// checked its bits and then counted, in two steps, fails this in most
+    /// runs, not in every one: it is a race.)
+    #[test]
+    fn no_sample_is_inside_once_the_close_or_a_hold_has_returned() {
+        for round in 0..200 {
+            let gate = Gate::new();
+            let shut = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    scope.spawn(|| {
+                        while gate
+                            .inside(|| {
+                                assert!(!shut.load(SeqCst), "started, round {round}");
+                                std::hint::spin_loop();
+                                assert!(!shut.load(SeqCst), "inside, round {round}");
+                            })
+                            .is_some()
+                        {}
+                    });
+                }
+                for _ in 0..20 {
+                    let held = gate.hold();
+                    shut.store(true, SeqCst);
+                    std::hint::spin_loop();
+                    shut.store(false, SeqCst);
+                    drop(held);
+                    std::thread::yield_now();
+                }
+                gate.close();
+                shut.store(true, SeqCst);
+            });
+            assert_eq!(gate.0.load(SeqCst), GATE_CLOSED);
+        }
+    }
+
+    /// A sample that panics leaves the gate: its count left raised would make
+    /// the next hold, and the close, wait for ever.
+    #[test]
+    fn a_sample_that_panics_is_not_counted_for_ever() {
+        let gate = Gate::new();
+        // (unwinding without the panic hook: nothing is printed)
+        let panicked = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            gate.inside(|| std::panic::resume_unwind(Box::new("in a sample")))
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(gate.0.load(SeqCst), 0);
+        drop(gate.hold());
+        gate.close();
     }
 }

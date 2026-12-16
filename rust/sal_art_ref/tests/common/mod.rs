@@ -306,6 +306,14 @@ pub fn seeds() -> Vec<u64> {
 /// (Measured in isolation: of 580,000 open, lock, close cycles beside a thread
 /// spawning `/usr/bin/true`, 2,700 found the file locked.) A lock that is
 /// really held stays held, and fails as before.
+///
+/// Both engines have since been made to give their locks up themselves when
+/// they give a file up (`sal::mapping::unlock`, with `LOCK_UN`, which a copy
+/// of the descriptor does not outlast), so a store that either engine has
+/// closed is not held in this way any more; `rust/psitri/tests/unlock_at_close.rs`
+/// tests that without trying twice. The second try is left here for a lock
+/// the engine did not give up: a generator that was killed with the store
+/// open, or a descriptor of a test's own.
 pub fn run_generator(gen: &Path, args: &[&str], log_dir: &Path, what: &str) -> String {
     let mut tries = 0;
     loop {

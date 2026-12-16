@@ -854,9 +854,16 @@ interface as the node uses it.
   isolation (a C program: one thread spawning `/usr/bin/true`, another opening,
   locking and closing a file): 2,700 of 580,000 locks refused. It failed the engine's
   stress test once (two tests of one binary each run the generator when their ten
-  seconds are over). Nothing in the engine was changed; the tests' runner tries the
-  generator again on that failure. A node that spawns processes and hands its store
-  to another process, or reopens it, could meet it.
+  seconds are over). At first nothing in the engine was changed (the tests' runner
+  tries the generator again on that failure), and a node that spawns processes and
+  hands its store to another process, or reopens it, could meet it. It came back on
+  Linux as a reopen refused in `rust/psitri/tests/health.rs`, in 3 of 91 runs,
+  beside the test of that file that starts a process. Both engines now give
+  the lock up themselves, with `LOCK_UN`, when they give a file up: that releases it
+  whatever copies of the descriptor exist (`rust/psitri/tests/unlock_at_close.rs`,
+  `[lock]` in the sal tests). The price: a forked child that destroys a store it
+  inherited open, instead of leaving by `exec` or `_exit`, now unlocks it for its
+  parent as well.
 - **At a configured size limit the C++ refuses earlier than the Rust, and its file is
   larger at that moment.** The same workload on both (`--fill`: values of 4 MiB into a
   store limited to 256 MiB, eight segments): the C++ refused the 20th value with a

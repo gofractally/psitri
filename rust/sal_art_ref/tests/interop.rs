@@ -1053,6 +1053,11 @@ fn refuses_stores_it_must_not_read() {
             matches!(open(), Err(Error::Locked { .. })),
             "a writer's lock must refuse the reader"
         );
+        // Given up here and not left to the close: a child process that another
+        // test of this binary is starting has a copy of the descriptor until
+        // its exec, and the lock would last as long.
+        // SAFETY: flock on a descriptor this test owns.
+        unsafe { libc::flock(segs.as_raw_fd(), libc::LOCK_UN) };
     }
     // two readers at once
     let first = Database::open_read_only(&db).unwrap();

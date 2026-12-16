@@ -1,5 +1,5 @@
-//! A store that has been closed can be opened, whatever copies of its
-//! descriptors another process still has.
+//! A store whose files the engine has given up can be opened at once,
+//! whatever copies of their descriptors a child process still has.
 //!
 //! The engine locks every file of a store with `flock`, and such a lock
 //! belongs to the open file, not to the descriptor: a close releases it only

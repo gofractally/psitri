@@ -301,13 +301,18 @@ impl MemRegion {
 ///
 /// A lock taken with `flock` belongs to the open file, not to the descriptor,
 /// and closing the descriptor releases it only when no copy of the descriptor
-/// is left. A child process has a copy of every descriptor of its parent from
-/// its fork until its exec, close-on-exec or not: a store closed while any
-/// thread of the process is starting a child would stay locked until that
-/// exec, and an open of it made in that time would be refused
-/// ([`Error::Locked`]) although the close has returned. `LOCK_UN` releases
-/// the lock whatever copies exist. (C++: `sal::mapping::~mapping`,
-/// `sal::block_allocator::~block_allocator`.)
+/// is left (on Linux: and no mapping made through it). A child process has a
+/// copy of every descriptor of its parent from its fork until its exec,
+/// close-on-exec or not: a store closed while any thread of the process is
+/// starting a child would stay locked until that exec, and an open of it made
+/// in that time would be refused ([`Error::Locked`]) although the close has
+/// returned. `LOCK_UN` releases the lock whatever copies exist. (C++:
+/// `sal::mapping::~mapping`, `sal::block_allocator::~block_allocator`.)
+///
+/// What follows from "whatever copies exist": a forked child that does not
+/// leave by exec or `_exit` but drops a store it inherited open now unlocks
+/// that store for its parent too, where before it only closed its own copy of
+/// the descriptors. A child must not run this code on what it inherited.
 pub(crate) fn unlock(file: &File) {
     // SAFETY: flock on a descriptor the caller owns.
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };

@@ -2,6 +2,7 @@
 #include <sal/debug.hpp>
 #include <sal/mapping.hpp>
 
+#include <cerrno>
 #include <filesystem>
 #include <memory>
 #include <fstream>
@@ -133,15 +134,18 @@ namespace
       {
          REQUIRE(::pipe(go) == 0);
          pid = ::fork();
-         REQUIRE(pid >= 0);
          if (pid == 0)
-         {
+         {  // (nothing of the test framework runs in the child)
             ::close(go[1]);
-            char byte;
-            (void)::read(go[0], &byte, 1);  // until the parent closes its end
+            char    byte;
+            ssize_t n;
+            while ((n = ::read(go[0], &byte, 1)) < 0 && errno == EINTR)
+            {
+            }  // until the parent closes its end
             ::_exit(0);
          }
          ::close(go[0]);
+         REQUIRE(pid > 0);
       }
       ~child_with_our_descriptors()
       {

@@ -1153,11 +1153,33 @@ impl<'a> AllocatorSession<'a> {
                 self.count_sync(pos_before, s.alloc_pos());
                 self.sega.add_bytes_written(self.session_num, written);
                 // the sync header's padding is reclaimable
-                self.sega.add_freed_space(seg, s.alloc_pos() - pos_before);
+                self.count_unused(seg, s.alloc_pos() - pos_before);
             }
         }
         self.drain_dirty_segments(st, user_data)?;
         self.sega.sync_roots_and_data(st)
+    }
+
+    /// Counts `bytes` of segment `seg` as freed that hold no object: a sync
+    /// header of this session with its padding, or the end of a segment this
+    /// session has done with. In the compactor's session, while it runs, they
+    /// are what its copying left unused, and are recorded as that: the header
+    /// that ends a pass, and the end of a segment the next copy did not fit
+    /// in. A copy of the segment would leave the like again
+    /// (`Allocator::segment_freed_to_gain`). Not recorded, and so freed space
+    /// like any other:
+    ///
+    /// * a writer's: its segment holds a sync header for every commit, and a
+    ///   copy of it holds one;
+    /// * the end of the segment a session was filling when it ended
+    ///   (`finish`): nothing was refused there, a copy of what the segment
+    ///   holds into a segment that is being filled gives the rest back.
+    fn count_unused(&self, seg: u32, bytes: u32) {
+        if self.background && !self.ended {
+            self.sega.add_space_left_by_a_copy(seg, bytes);
+        } else {
+            self.sega.add_freed_space(seg, bytes);
+        }
     }
 
     /// `drain_dirty_segments`.
@@ -1179,7 +1201,7 @@ impl<'a> AllocatorSession<'a> {
                 // the sync header this pass wrote
                 let last = s.last_aheader_pos() as usize;
                 let header = self.sega.segs_region().read::<AllocHeader>(s.base() + last);
-                self.sega.add_freed_space(seg, header.size());
+                self.count_unused(seg, header.size());
                 // a small terminal header (the partial-segment case): the unused
                 // tail behind it is reclaimable too, counted once
                 let wrote_fall_through_terminal = was_partial_finalized
@@ -1189,8 +1211,7 @@ impl<'a> AllocatorSession<'a> {
                 if wrote_fall_through_terminal {
                     let tail_start = pos_before + GRAIN;
                     if (tail_start as u64 + SEGMENT_FOOTER_SIZE) < SEGMENT_SIZE {
-                        self.sega
-                            .add_freed_space(seg, SEG - SEGMENT_FOOTER_SIZE as u32 - tail_start);
+                        self.count_unused(seg, SEG - SEGMENT_FOOTER_SIZE as u32 - tail_start);
                     }
                 }
             }

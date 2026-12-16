@@ -260,6 +260,10 @@ pub struct StoreHealth {
     /// over its threshold counts once it has been sealed that long). A pass
     /// moves segments only when those it would move give back a whole
     /// segment between them: this can stay above 0 while nothing is moved.
+    /// The freed space is taken as the compactor takes it: without what its
+    /// own copies left unused in a segment it filled (a record of the process
+    /// that compacts; a sample taken through another open of the store
+    /// counts those bytes too).
     pub segments_compactable: u32,
     /// Sum of freed space over segments that are not free.
     pub reclaimable_bytes: u64,
@@ -517,6 +521,13 @@ pub(crate) struct HealthShared {
     max_database_size: AtomicU64,
     /// The deferred releases' shared state and counters ([`crate::release`]).
     pub(crate) release: crate::release::ReleaseState,
+    /// Per segment, the bytes that the compactor's own copying left unused in
+    /// it and that are counted in its freed space: the sync headers of its
+    /// passes with their padding, and the end no object fitted in. Process
+    /// memory, not the store's: one count for every segment the file can
+    /// have under this open, none for a store opened read-only (it has no
+    /// compactor). See [`HealthShared::freed_to_gain`].
+    left_by_copies: Box<[AtomicU32]>,
 }
 // SAFETY: the regions are used only inside the gate ([`Gate::inside`]) or by
 // the allocator itself, which keeps them mapped, and only through atomics.
@@ -530,8 +541,10 @@ impl HealthShared {
         session_ops: MemRegion,
         ptrs: (MemRegion, usize, u32),
         segs_len: u64,
+        most_segments: u32,
     ) -> HealthShared {
         HealthShared {
+            left_by_copies: (0..most_segments).map(|_| AtomicU32::new(0)).collect(),
             header,
             segs,
             min_sealed_ms: AtomicU64::new(0),
@@ -606,6 +619,53 @@ impl HealthShared {
         self.gate.hold()
     }
 
+    /// The compactor's session counted `bytes` of segment `seg` as freed
+    /// that hold no object and never held one: a sync header of its own with
+    /// its padding, or the end of the segment that the next copy did not fit
+    /// in.
+    pub(crate) fn note_left_by_a_copy(&self, seg: u32, bytes: u32) {
+        if let Some(left) = self.left_by_copies.get(seg as usize) {
+            left.fetch_add(bytes, Relaxed);
+        }
+    }
+    /// A session takes segment `seg` to fill it (the one way a segment comes
+    /// to be written again): what a copy left in it described its last use.
+    /// Stored only where it changes something.
+    pub(crate) fn segment_taken_anew(&self, seg: u32) {
+        if let Some(left) = self.left_by_copies.get(seg as usize) {
+            if left.load(Relaxed) != 0 {
+                left.store(0, Relaxed);
+            }
+        }
+    }
+    /// What moving segment `seg` can give back, of the `freed` bytes its
+    /// count holds: what the compactor chooses by, and what health counts
+    /// compactable segments by.
+    ///
+    /// The freed space of a segment the compactor filled is, when nothing in
+    /// it has died, what its own copying left unused: its sync headers and
+    /// the end no object fitted in. A copy of that segment leaves the same
+    /// again in the segment it fills, so it gives nothing back, and a pass
+    /// that took such segments for their count found as much to take when it
+    /// was done: on a store that cannot grow, where a segment's worth between
+    /// 64 segments is enough, it never ended. So those bytes are not counted
+    /// here. They stay in the segment's freed space, which says what of the
+    /// file holds nothing, and they count again the moment nothing in the
+    /// segment is live: it then comes back whole, with nothing to copy.
+    ///
+    /// The record is this process's. After a reopen it is empty, and the
+    /// segments an earlier compactor filled count in full once more: each is
+    /// moved at most once for it.
+    pub(crate) fn freed_to_gain(&self, seg: u32, freed: u32) -> u32 {
+        if freed as u64 >= crate::compactor::WHOLLY_FREED_BYTES {
+            return freed;
+        }
+        match self.left_by_copies.get(seg as usize) {
+            Some(left) => freed.saturating_sub(left.load(Relaxed)),
+            None => freed,
+        }
+    }
+
     fn segment_count(&self) -> u32 {
         (self.segs_len.load(Relaxed) / SEGMENT_SIZE).min(MAX_SEGMENT_COUNT) as u32
     }
@@ -666,18 +726,26 @@ impl HealthShared {
             if flags & m::FREE == 0 {
                 out.reclaimable_bytes += freed as u64;
             }
+            // (as the compactor counts it: not what its own copies left unused)
+            let to_gain = self.freed_to_gain(seg as u32, freed);
             // (a footer is read only with a wait since sealing set, and then
             // only of a segment that is over its threshold)
             let sealed_ms = crate::compactor::sealed_ms_for(
                 self.segs,
                 seg as u32,
-                freed,
+                to_gain,
                 flags,
                 now_ms,
                 &thresholds,
             );
-            if crate::compactor::qualifies(seg as u32, freed, flags, sealed_ms, now_ms, &thresholds)
-            {
+            if crate::compactor::qualifies(
+                seg as u32,
+                to_gain,
+                flags,
+                sealed_ms,
+                now_ms,
+                &thresholds,
+            ) {
                 out.segments_compactable += 1;
             }
         }

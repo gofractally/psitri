@@ -620,6 +620,7 @@ impl Allocator {
             MemRegion::EMPTY,
             ptrs_source,
             segs.len() as u64,
+            0,
         ));
         let this = Allocator {
             dir: dir.to_path_buf(),
@@ -751,6 +752,7 @@ impl Allocator {
             session_ops.region(),
             ptrs_source,
             segs.file_size() as u64,
+            segs.max_blocks(),
         ));
         let mut this = Allocator {
             dir: dir.to_path_buf(),
@@ -1832,6 +1834,7 @@ impl Allocator {
         self.meta_enter(seg, state::segment_meta::QUEUED);
         self.meta_enter(seg, state::segment_meta::ACTIVE);
         self.meta_freed(seg).store(0, Relaxed);
+        self.health.segment_taken_anew(seg);
         Ok(Some(seg))
     }
 
@@ -1846,9 +1849,25 @@ impl Allocator {
         self.meta_vage(seg).store(vage, Relaxed);
         self.meta_enter(seg, state::segment_meta::READ_ONLY);
     }
+    /// [`Allocator::add_freed_space`] for bytes of segment `seg` that the
+    /// compactor's own copying left unused (a sync header of its session, the
+    /// end no object fitted in): freed space as any other, and kept apart
+    /// for [`Allocator::segment_freed_to_gain`].
+    pub(crate) fn add_space_left_by_a_copy(&self, seg: u32, size: u32) {
+        self.add_freed_space(seg, size);
+        self.health.note_left_by_a_copy(seg, size);
+    }
     /// Bytes of segment `seg` counted as freed.
     pub fn segment_freed_space(&self, seg: u32) -> u32 {
         self.meta_freed(seg).load(Relaxed)
+    }
+    /// What moving segment `seg` can give back: its freed space without what
+    /// the compactor's own copying left unused in it, and all of its freed
+    /// space once nothing in it is live. What the compactor's passes choose
+    /// by (`HealthShared::freed_to_gain` has the reason).
+    pub fn segment_freed_to_gain(&self, seg: u32) -> u32 {
+        self.health
+            .freed_to_gain(seg, self.segment_freed_space(seg))
     }
     /// The state word of segment `seg` (`segment_meta::flags`).
     pub fn segment_flags(&self, seg: u32) -> u32 {

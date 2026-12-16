@@ -634,9 +634,18 @@ namespace sal
        *
        *  - a writer's: its segment holds a sync header for every commit, and a copy
        *    of it holds one;
-       *  - the end of the segment a session was filling when it ended: nothing was
-       *    refused there, a copy of what the segment holds into a segment that is
-       *    being filled gives the rest back.
+       *  - what a session leaves whose destructor has begun: the end of the segment
+       *    it was filling, where nothing was refused, and of any other it had not
+       *    synced yet. A copy of what such a segment holds into a segment that is
+       *    being filled gives the rest back;
+       *  - an end of half a segment or more. An object of more than half a segment
+       *    was refused there, and what lies before the end is less than the end:
+       *    copied into the room another segment has, it gives the end back (13 MiB
+       *    of small objects, closed by one of 20 MiB, kept 19 MiB for as long as one
+       *    of them lived). The passes end all the same: it takes an object of more
+       *    than half a segment to leave such an end, and that object is then in a
+       *    segment whose own end is under half and recorded, so nothing brings it
+       *    past a second time.
        */
       void count_unused(segment_number seg, uint32_t bytes) noexcept;
       // allocator::active_write_sessions: whether this session is counted there while

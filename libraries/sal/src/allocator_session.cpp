@@ -226,7 +226,7 @@ namespace sal
 
    void allocator_session::count_unused(segment_number seg, uint32_t bytes) noexcept
    {
-      if (_background && !_ending)
+      if (_background && !_ending && bytes < segment_size / 2)
          _sega.note_left_by_a_copy(seg, bytes);
    }
 

@@ -421,10 +421,11 @@ dead space between them (what one segment holds: 32 MiB less its 64-byte footer,
 segment with nothing live in it is enough by itself); a segment with nothing live in it
 comes back without needing any room. Dead space, here and for the thresholds, is a
 segment's freed space without what the compactor's own copies left unused in a segment
-it filled (the headers that end its passes, the end no object fitted in): a copy of such
-a segment leaves the same again, and counted as dead it kept the pass running for as
-long as the store was open (gofractally/psitri#68). The compactor keeps that record in
-memory: after a reopen each such segment may be moved once more.
+it filled (the headers that end its passes, and the end no object fitted in when that
+end is under half a segment): a copy of such a segment leaves the like again, and
+counted as dead it kept the pass running for as long as the store was open
+(gofractally/psitri#68). The compactor keeps that record in memory: after a reopen each
+such segment may be moved once more.
 
 **What is guaranteed on a store that cannot grow**
 

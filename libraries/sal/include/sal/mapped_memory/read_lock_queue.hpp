@@ -1,4 +1,5 @@
 #pragma once
+#include <sal/config.hpp>
 #include <sal/crash_point.hpp>
 #include <sal/numbers.hpp>
 #include <ucc/circular_buffer.hpp>

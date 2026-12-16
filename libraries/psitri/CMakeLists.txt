@@ -82,3 +82,40 @@ if(PSITRI_BUILD_TESTS)
         add_test(NAME psitri-tests COMMAND psitri-tests)
     endif()
 endif()
+
+# A project that includes these headers in a release build with
+# -Werror=unused-parameter has to compile (psitri#51; libraries/sal/CMakeLists.txt
+# has the reasons and the same target for the sal headers). So every header under
+# include/psitri is compiled here with NDEBUG and that error, whatever the build
+# type; a header added later is picked up by itself. Built with the test suites
+# and not with PSITRI_BUILD_TESTS: the headers are included by projects that
+# build none of this engine's own tests.
+#
+# psitri/node_ptr.hpp is left out by name: it includes sal/shared_ptr.hpp, which
+# does not exist, and nothing includes it.
+if(BUILD_TESTS)
+    file(GLOB_RECURSE PSITRI_PUBLIC_HEADERS CONFIGURE_DEPENDS
+        RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/psitri/*.hpp"
+    )
+    list(REMOVE_ITEM PSITRI_PUBLIC_HEADERS "psitri/node_ptr.hpp")
+    set(PSITRI_HEADERS_CHECK "${CMAKE_CURRENT_BINARY_DIR}/headers_release_check.cpp")
+    set(PSITRI_HEADERS_CHECK_TEXT "// Written by libraries/psitri/CMakeLists.txt.\n")
+    foreach(PSITRI_HEADER IN LISTS PSITRI_PUBLIC_HEADERS)
+        string(APPEND PSITRI_HEADERS_CHECK_TEXT "#include <${PSITRI_HEADER}>\n")
+    endforeach()
+    # Through a copy, so that the file changes only when the list does.
+    file(WRITE "${PSITRI_HEADERS_CHECK}.in" "${PSITRI_HEADERS_CHECK_TEXT}")
+    configure_file("${PSITRI_HEADERS_CHECK}.in" "${PSITRI_HEADERS_CHECK}" COPYONLY)
+
+    add_library(psitri-headers-release-check OBJECT "${PSITRI_HEADERS_CHECK}")
+    target_link_libraries(psitri-headers-release-check PRIVATE psitri)
+    target_compile_definitions(psitri-headers-release-check PRIVATE NDEBUG)
+    target_compile_options(psitri-headers-release-check
+        PRIVATE
+            -Wall
+            -Wextra
+            -Werror=unused-parameter
+            $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-vla-cxx-extension>
+    )
+endif()

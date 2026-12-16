@@ -18,7 +18,7 @@ namespace psitri
       static inline uint32_t alloc_size(key_view                      prefix,
                                         const branch_set&             branches,
                                         int                           numcline,
-                                        const std::array<uint8_t, 8>& cline_indices,
+                                        [[maybe_unused]] const std::array<uint8_t, 8>& cline_indices,
                                         uint64_t                      = 0) noexcept
       {
          return ucc::round_up_multiple<sal::cacheline_size>(sizeof(inner_prefix_node) + prefix.size() +
@@ -41,7 +41,7 @@ namespace psitri
                                            2 * new_branches - 1 +
                                            update.needed_clines * sizeof(cline_data));
       }
-      static inline uint32_t alloc_size(const any_inner_node_type auto* clone,
+      static inline uint32_t alloc_size([[maybe_unused]] const any_inner_node_type auto* clone,
                                         key_view                        prefix,
                                         subrange                        range,
                                         const cline_freq_table&         ftab,
@@ -342,7 +342,7 @@ namespace psitri
 
    inline uint32_t inner_node::alloc_size(const branch_set&             branches,
                                           int                           numcline,
-                                          const std::array<uint8_t, 8>& cline_indices,
+                                          [[maybe_unused]] const std::array<uint8_t, 8>& cline_indices,
                                           uint64_t) noexcept
    {
       auto divider_capacity = ucc::round_up_multiple<1>(branches.count() - 1);
@@ -394,7 +394,7 @@ namespace psitri
     * @param clone - the node to copy branches from.
     * @param ftab the result of create_cline_freq_table( begin, end )
     */
-   inline uint32_t inner_node::alloc_size(const any_inner_node_type auto* clone,
+   inline uint32_t inner_node::alloc_size([[maybe_unused]] const any_inner_node_type auto* clone,
                                           subrange                        range,
                                           const cline_freq_table&         ftab,
                                           uint64_t) noexcept

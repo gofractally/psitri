@@ -117,7 +117,7 @@ namespace psitri
       }
 
       /// Alloc size for appending a version to an existing value_node (MVCC).
-      static uint32_t alloc_size(const value_node* src, uint64_t version, value_view new_val)
+      static uint32_t alloc_size(const value_node* src, [[maybe_unused]] uint64_t version, value_view new_val)
       {
          uint32_t existing = sizeof(value_node) + src->_num_next * sizeof(value_next_ptr) +
                              src->_num_versions * 8 + src->_alloc_pos;
@@ -126,8 +126,8 @@ namespace psitri
       }
 
       /// Alloc size for promoting inline value to 2-entry value_node (MVCC).
-      static uint32_t alloc_size(uint64_t old_ver, value_view old_val,
-                                 uint64_t new_ver, value_view new_val)
+      static uint32_t alloc_size([[maybe_unused]] uint64_t old_ver, value_view old_val,
+                                 [[maybe_unused]] uint64_t new_ver, value_view new_val)
       {
          uint32_t data = sizeof(value_node) + 2 * 8 +  // 2 entries
                          2 * sizeof(uint16_t) + old_val.size() + new_val.size();
@@ -135,7 +135,7 @@ namespace psitri
       }
 
       /// Alloc size for appending a tombstone to an existing value_node (MVCC).
-      static uint32_t alloc_size(const value_node* src, uint64_t version, std::nullptr_t)
+      static uint32_t alloc_size(const value_node* src, [[maybe_unused]] uint64_t version, std::nullptr_t)
       {
          uint32_t existing = sizeof(value_node) + src->_num_next * sizeof(value_next_ptr) +
                              src->_num_versions * 8 + src->_alloc_pos;

@@ -1279,8 +1279,8 @@ namespace psitri
    template <upsert_mode mode, any_inner_node_type InnerNodeType>
    std::pair<ptr_address, ptr_address> tree_context::split(const sal::alloc_hint&    parent_hint,
                                                            smart_ref<InnerNodeType>& in,
-                                                           branch_number             br,
-                                                           const branch_set&         subresult)
+                                                           [[maybe_unused]] branch_number             br,
+                                                           [[maybe_unused]] const branch_set&         subresult)
    {
       const branch_number nb(in->num_branches());
       const branch_number nb2 = branch_number(*nb / 2);
@@ -2580,7 +2580,7 @@ namespace psitri
    branch_set tree_context::split_insert(const sal::alloc_hint& parent_hint,
                                          smart_ref<leaf_node>&  leaf,
                                          key_view               key,
-                                         branch_number          lb)
+                                         [[maybe_unused]] branch_number          lb)
    {
       branch_set result;
       auto       rewrite_plan   = make_leaf_rewrite_plan(*leaf.obj());

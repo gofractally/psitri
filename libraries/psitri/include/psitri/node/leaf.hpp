@@ -107,31 +107,31 @@ namespace psitri
       inline static uint32_t     alloc_size(key_view key, const value_type& value) noexcept;
       /// clone and optimize
       inline static uint32_t alloc_size(const leaf_node* clone) noexcept;
-      inline static uint32_t alloc_size(const leaf_node* clone,
+      inline static uint32_t alloc_size([[maybe_unused]] const leaf_node* clone,
                                         const op::leaf_value_rewrite*) noexcept
       {
          return max_leaf_size;
       }
-      inline static uint32_t alloc_size(const leaf_node* clone,
-                                        key_view         cprefix,
-                                        branch_number    start,
-                                        branch_number    end,
+      inline static uint32_t alloc_size([[maybe_unused]] const leaf_node* clone,
+                                        [[maybe_unused]] key_view         cprefix,
+                                        [[maybe_unused]] branch_number    start,
+                                        [[maybe_unused]] branch_number    end,
                                         const op::leaf_value_rewrite* = nullptr)
       {
          assert(cprefix.size() <= 1024);
          return max_leaf_size;
       }
-      inline static uint32_t alloc_size(const leaf_node* clone,
-                                        branch_number    start,
-                                        branch_number    end)
+      inline static uint32_t alloc_size([[maybe_unused]] const leaf_node* clone,
+                                        [[maybe_unused]] branch_number    start,
+                                        [[maybe_unused]] branch_number    end)
       {
          return max_leaf_size;
       }
-      inline static uint32_t alloc_size(const leaf_node* src, const op::leaf_insert& ins)
+      inline static uint32_t alloc_size([[maybe_unused]] const leaf_node* src, [[maybe_unused]] const op::leaf_insert& ins)
       {
          return max_leaf_size;
       }
-      inline static uint32_t alloc_size(const op::leaf_update& upd) { return max_leaf_size; }
+      inline static uint32_t alloc_size([[maybe_unused]] const op::leaf_update& upd) { return max_leaf_size; }
       inline static uint32_t alloc_size(const op::leaf_remove& rm)
       {
          // Maintenance rewrites can move external values to new clines while
@@ -895,7 +895,7 @@ namespace psitri
       {
          _dead_space += sizeof(value_data) + get_value_ptr(off)->get().size();
       }
-      PSITRI_NO_SANITIZE_ALIGNMENT void free_tree_id(value_offset off) noexcept
+      PSITRI_NO_SANITIZE_ALIGNMENT void free_tree_id([[maybe_unused]] value_offset off) noexcept
       {
          _dead_space += sizeof(tree_id);
       }
@@ -905,7 +905,7 @@ namespace psitri
    } __attribute__((packed));
    static_assert(sizeof(leaf_node) == 24);  // 16-B node base + 8 B leaf_node fields
 
-   inline uint32_t leaf_node::alloc_size(key_view key, const value_type& value) noexcept
+   inline uint32_t leaf_node::alloc_size([[maybe_unused]] key_view key, [[maybe_unused]] const value_type& value) noexcept
    {
       return max_leaf_size;  //ucc::round_up_multiple<64>(sizeof(leaf_node) + key.size() + value.size());
    }

@@ -747,7 +747,7 @@ namespace psitri::dwal
    template <class LockPolicy, class Engine>
    basic_owned_merge_cursor<Engine> basic_dwal_database<LockPolicy, Engine>::create_cursor(uint32_t  root_index,
                                                                      read_mode mode,
-                                                                     bool      skip_rw_lock)
+                                                                     [[maybe_unused]] bool      skip_rw_lock)
    {
       assert(root_index < max_roots);
 

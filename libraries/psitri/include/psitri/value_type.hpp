@@ -129,7 +129,7 @@ namespace psitri
          return std::visit(std::forward<Visitor>(visitor), data);
       }
 
-      void place_into(uint8_t* buffer, uint16_t size) const noexcept
+      void place_into(uint8_t* buffer, [[maybe_unused]] uint16_t size) const noexcept
       {
          if (const value_view* vv = std::get_if<value_view>(&data))
          {

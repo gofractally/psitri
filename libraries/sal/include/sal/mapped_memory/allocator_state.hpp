@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstddef>
+#include <sal/alloc_header.hpp>
 #include <sal/config.hpp>
 #include <sal/control_block.hpp>
 #include <sal/mapped_memory/cache_difficulty_state.hpp>

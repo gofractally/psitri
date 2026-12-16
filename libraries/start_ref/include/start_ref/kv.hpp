@@ -1677,7 +1677,7 @@ namespace start_ref::kv
          _types.store(types, std::memory_order_release);
       }
       template <class T>
-      static void vh_retain_t_(void* db, const char* p, size_t n)
+      static void vh_retain_t_(void* db, const char* p, [[maybe_unused]] size_t n)
       {
          typename T::t_pod pod;
          assert(n == sizeof(pod));
@@ -1685,7 +1685,7 @@ namespace start_ref::kv
          T::t_pod::retain(db, pod);
       }
       template <class T>
-      static void vh_release_t_(void* db, const char* p, size_t n)
+      static void vh_release_t_(void* db, const char* p, [[maybe_unused]] size_t n)
       {
          typename T::t_pod pod;
          assert(n == sizeof(pod));

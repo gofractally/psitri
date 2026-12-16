@@ -1046,7 +1046,7 @@ namespace psitri
       }
    }
 
-   inline value_view cursor::value(sal::read_lock& rl) const noexcept
+   inline value_view cursor::value([[maybe_unused]] sal::read_lock& rl) const noexcept
    {
       if (is_end() || is_rend())
          return value_view();

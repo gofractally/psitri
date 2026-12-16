@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 #include <cstdint>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>

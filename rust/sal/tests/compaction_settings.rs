@@ -1905,3 +1905,311 @@ fn a_stop_right_after_an_open_costs_no_free_segment() {
     assert!(bg.stop());
     close(a);
 }
+
+// ── gofractally/psitri#68: what the compactor's own copies leave unused ─────
+
+/// Large objects, three to a segment: 5 MiB at the end of each segment hold
+/// nothing, because a fourth does not fit.
+const LARGE_BYTES: usize = 9 << 20;
+struct Large {
+    /// The objects of the segments that are full, by segment.
+    whole: BTreeMap<u32, Vec<PtrAddress>>,
+    /// The writer's own segment, with one object in it.
+    active: u32,
+    /// What one object takes in a segment.
+    one: u64,
+}
+/// Fills `whole` segments with objects of 9 MiB and starts one more.
+fn fill_large(a: &Allocator, ses: &mut AllocatorSession<'_>, whole: usize) -> Large {
+    let mut by_segment: BTreeMap<u32, Vec<PtrAddress>> = BTreeMap::new();
+    let active = loop {
+        let address = ses.alloc(TYPE, LARGE_BYTES, &[], |_, _| {}).unwrap();
+        let seg = segment_of(a, ses, address);
+        by_segment.entry(seg).or_default().push(address);
+        if by_segment.len() == whole + 1 {
+            break seg;
+        }
+    };
+    let first = by_segment.values().next().unwrap();
+    let one = (end_in_segment(a, ses, first[1]) - end_in_segment(a, ses, first[0])) as u64;
+    ses.sync(SyncType::None, &[]).unwrap();
+    ses.release_read_lock();
+    by_segment.remove(&active);
+    assert!(by_segment.values().all(|objects| objects.len() == 3));
+    Large {
+        whole: by_segment,
+        active,
+        one,
+    }
+}
+/// The compactor has copied `bytes` in all, and half a second later it has
+/// not copied one more.
+fn copied_and_no_more(a: &Allocator, bytes: u64) {
+    assert!(
+        eventually(|| a.health().compactor_bytes_copied >= bytes),
+        "copied {} of {bytes}",
+        a.health().compactor_bytes_copied
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        a.health().compactor_bytes_copied,
+        bytes,
+        "the compactor went on copying"
+    );
+}
+
+/// A segment the compactor has filled holds freed space of the compactor's
+/// own making: the header that ends each pass, and the end no object fitted
+/// in. Moving the segment leaves the same in the next one. Counted as dead
+/// space it sent the pass round again for as long as the store was open:
+/// eight segments of three 9 MiB objects, with a threshold of 4 MiB, were
+/// copied over and over, 12 GiB a second.
+#[test]
+fn what_its_own_copies_left_unused_does_not_send_the_compactor_round_again() {
+    let dir = Scratch::new("left-by-copies");
+    let a = open(&dir, config(4, 4), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    let f = fill_large(&a, &mut ses, 8);
+    let one = f.one;
+    let tail = (WHOLLY_FREED_BYTES - 3 * one) as u32;
+    assert!(tail as u64 >= 4 * MIB && (tail as u64) < 6 * MIB);
+    // What the writer left at the end of its segments counts, as it did: all
+    // eight qualify, and they hold more than a segment between them.
+    for &seg in f.whole.keys() {
+        assert_eq!(a.segment_freed_space(seg), tail);
+        assert_eq!(a.segment_freed_to_gain(seg), tail);
+    }
+    assert_eq!(through_reader(&a).segments_compactable, 8);
+    let objects: Vec<PtrAddress> = f.whole.values().flatten().copied().collect();
+
+    // The compactor moves them, once: 24 objects.
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    copied_and_no_more(&a, 24 * one);
+    let moved = where_now(&a, &mut ses, &objects);
+    // The segments it filled and closed (some of them the very segments it
+    // had emptied a moment before): their freed space is what it was when
+    // the writer had filled them, to the byte, and none of it is to be
+    // gained.
+    let s = segments(&a);
+    let closed: Vec<u32> = moved
+        .keys()
+        .copied()
+        .filter(|&seg| s[seg as usize].flags & !PINNED == READ_ONLY)
+        .collect();
+    assert!(closed.len() >= 7, "{moved:?}");
+    for &seg in &closed {
+        assert_eq!(moved[&seg].len(), 3);
+        assert_eq!(a.segment_freed_space(seg), tail, "segment {seg}");
+        assert_eq!(a.segment_freed_to_gain(seg), 0, "segment {seg}");
+    }
+    let h = through_reader(&a);
+    assert_eq!(h.segments_compactable, 0, "{h:?}");
+    assert!(h.reclaimable_bytes >= closed.len() as u64 * tail as u64);
+
+    // What dies in such a segment counts as it always did. One object of
+    // each of four of them: 9 MiB each, a segment and more between them.
+    let mut moved = moved;
+    let free_before = a.health().segments_free;
+    for &seg in &closed[..4] {
+        ses.release(moved.get_mut(&seg).unwrap().pop().unwrap())
+            .unwrap();
+        assert_eq!(a.segment_freed_to_gain(seg) as u64, one);
+    }
+    ses.release_read_lock();
+    // The four are moved: the eight objects left in them, and no more.
+    copied_and_no_more(&a, (24 + 8) * one);
+    // (four segments emptied and three taken for the eight objects that were
+    // in them, the one the compactor was filling being full: one more is
+    // free. Not "the four are free": the compactor takes a segment it has
+    // just emptied for its next copies.)
+    assert!(
+        eventually(|| a.health().segments_free == free_before + 1),
+        "{:?} {:?}",
+        segments(&a),
+        a.health()
+    );
+
+    // And a segment of the compactor's in which everything has died comes
+    // back whole, by itself, with nothing copied: its freed space is the
+    // whole segment again, the end no object fitted in with it.
+    let whole = closed[4];
+    for o in moved.remove(&whole).unwrap() {
+        ses.release(o).unwrap();
+    }
+    ses.release_read_lock();
+    assert_eq!(a.segment_freed_space(whole) as u64, WHOLLY_FREED_BYTES);
+    assert_eq!(a.segment_freed_to_gain(whole) as u64, WHOLLY_FREED_BYTES);
+    assert!(
+        eventually(|| segments(&a)[whole as usize].flags & FREE != 0),
+        "{:?}",
+        segments(&a)[whole as usize]
+    );
+    assert!(bg.stop());
+    assert_eq!(a.health().compactor_bytes_copied, (24 + 8) * one);
+
+    // A segment that comes back is nobody's: the next to fill it starts a new
+    // count. The writer fills one the compactor had filled; what it leaves at
+    // the end is the writer's, and counts.
+    let was_the_compactors: Vec<u32> = closed[..5].to_vec();
+    let mut again = None;
+    let mut mine: BTreeMap<u32, u32> = BTreeMap::new();
+    for _ in 0..80 {
+        let o = ses.alloc(TYPE, LARGE_BYTES, &[], |_, _| {}).unwrap();
+        let seg = segment_of(&a, &ses, o);
+        *mine.entry(seg).or_default() += 1;
+        // (closed by the object that did not fit in it)
+        if let Some(&full) = was_the_compactors
+            .iter()
+            .find(|&&c| c != seg && mine.get(&c) == Some(&3))
+        {
+            again = Some(full);
+            break;
+        }
+    }
+    let again = again.expect("the writer was given none of the segments that came back");
+    ses.sync(SyncType::None, &[]).unwrap();
+    ses.release_read_lock();
+    assert_eq!(segments(&a)[again as usize].flags & !PINNED, READ_ONLY);
+    assert_eq!(a.segment_freed_space(again), tail);
+    assert_eq!(a.segment_freed_to_gain(again), tail);
+    let _ = f.active;
+    ses.finish().unwrap();
+    close(a);
+}
+
+/// The same on a store that cannot grow, where the thresholds do not apply
+/// and a segment's worth of freed space between the 64 deadest segments is
+/// enough: every segment the compactor had filled was among them at the next
+/// pass, and the pass never ended (some 12 GiB a second on a store of 4 GiB).
+#[test]
+fn on_a_store_that_cannot_grow_the_pass_over_the_deadest_ends() {
+    let dir = Scratch::new("left-by-copies-full");
+    let size;
+    let one;
+    let objects: Vec<PtrAddress>;
+    {
+        // Ten whole segments and the writer's; two emptied and given back,
+        // free segments inside the file for the compactor to copy into.
+        let a = open(&dir, config(32, 32), OpenMode::CreateNew);
+        let mut ses = AllocatorSession::new(&a).unwrap();
+        let mut f = fill_large(&a, &mut ses, 10);
+        one = f.one;
+        let emptied: Vec<u32> = f.whole.keys().copied().take(2).collect();
+        for seg in emptied {
+            for o in f.whole.remove(&seg).unwrap() {
+                ses.release(o).unwrap();
+            }
+        }
+        ses.sync(SyncType::None, &[]).unwrap();
+        ses.release_read_lock();
+        let stats = a.compact_now(WHOLLY_FREED_BYTES as u32).unwrap();
+        assert_eq!((stats.segments, stats.bytes_moved), (2, 0));
+        assert_eq!(a.health().segments_free, 2);
+        objects = f.whole.values().flatten().copied().collect();
+        size = a.health().store_bytes;
+        ses.finish().unwrap();
+        close(a);
+    }
+    // Opened again with the size it has as its limit: it cannot grow. No
+    // segment qualifies by the thresholds (32 MiB); eight hold the 5 MiB at
+    // their end and the writer's last, closed with one object in it, the
+    // rest of itself: nine among the deadest, with more than a segment
+    // between them.
+    let cfg = RuntimeConfig {
+        max_database_size: size as i64,
+        ..config(32, 32)
+    };
+    let a = open(&dir, cfg, OpenMode::OpenExisting);
+    assert_eq!(a.storage().room_segments, 0);
+    assert_eq!(objects.len(), 24);
+    let tail = (WHOLLY_FREED_BYTES - 3 * one) as u32;
+    assert_eq!(through_reader(&a).segments_compactable, 9);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+
+    // The compactor moves the nine, once: 25 objects. Nothing is gained but
+    // the room of the one that was closed early, and it stops.
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    copied_and_no_more(&a, 25 * one);
+    let h = through_reader(&a);
+    assert_eq!(h.segments_compactable, 0, "{h:?}");
+    assert_eq!(h.store_bytes, size);
+    let mut moved = where_now(&a, &mut ses, &objects);
+    let s = segments(&a);
+    let closed: Vec<u32> = moved
+        .keys()
+        .copied()
+        .filter(|&seg| s[seg as usize].flags & !PINNED == READ_ONLY && moved[&seg].len() == 3)
+        .collect();
+    assert!(closed.len() >= 4, "{moved:?}");
+    for &seg in &closed {
+        assert_eq!(a.segment_freed_space(seg), tail, "segment {seg}");
+        assert_eq!(a.segment_freed_to_gain(seg), 0, "segment {seg}");
+    }
+
+    // A writer that frees something is served as before: one object of each
+    // of four segments, a segment and more between them. The eight objects
+    // left in those four are moved, and the four come back.
+    let free_before = a.health().segments_free;
+    for &seg in &closed[..4] {
+        ses.release(moved.get_mut(&seg).unwrap().pop().unwrap())
+            .unwrap();
+    }
+    ses.release_read_lock();
+    copied_and_no_more(&a, (25 + 8) * one);
+    assert!(
+        eventually(|| a.health().segments_free >= free_before + 2),
+        "{:?}",
+        a.health()
+    );
+    assert!(bg.stop());
+    assert_eq!(a.health().store_bytes, size);
+    ses.finish().unwrap();
+    close(a);
+}
+
+/// What is recorded as left by a copy is what a copy would leave again: the
+/// end of a segment the next object did not fit in. The end of the segment a
+/// compacting session was filling when it ended is not that: nothing was
+/// refused there, and moving the little it holds gives the rest back.
+#[test]
+fn the_end_of_the_segment_a_compacting_session_ended_in_is_to_be_gained() {
+    let dir = Scratch::new("left-by-copies-ended");
+    let a = open(&dir, config(32, 32), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    let mut f = fill_large(&a, &mut ses, 2);
+    let one = f.one;
+    // two objects of the second segment die: four are left in the two
+    let second = *f.whole.keys().nth(1).unwrap();
+    for o in f.whole.get_mut(&second).unwrap().split_off(1) {
+        ses.release(o).unwrap();
+    }
+    ses.sync(SyncType::None, &[]).unwrap();
+    ses.release_read_lock();
+    let objects: Vec<PtrAddress> = f.whole.values().flatten().copied().collect();
+    // a session that compacts both and ends: three objects fill a segment,
+    // the fourth is alone in the one the session ends in
+    let stats = a.compact_now(MIB as u32).unwrap();
+    assert_eq!((stats.segments, stats.bytes_moved), (2, 4 * one));
+    let moved = where_now(&a, &mut ses, &objects);
+    let filled = *moved.iter().find(|(_, o)| o.len() == 3).unwrap().0;
+    let ended_in = *moved.iter().find(|(_, o)| o.len() == 1).unwrap().0;
+    let s = segments(&a);
+    assert_eq!(s[filled as usize].flags & !PINNED, READ_ONLY);
+    assert_eq!(s[ended_in as usize].flags & !PINNED, READ_ONLY);
+    assert_eq!(
+        a.segment_freed_space(filled) as u64,
+        WHOLLY_FREED_BYTES - 3 * one
+    );
+    assert_eq!(a.segment_freed_to_gain(filled), 0);
+    // (but for the header that ended the session's pass: a grain, or with
+    // page protection the rest of its page)
+    let freed = a.segment_freed_space(ended_in);
+    assert_eq!(freed as u64, WHOLLY_FREED_BYTES - one);
+    let to_gain = a.segment_freed_to_gain(ended_in);
+    assert!(
+        to_gain < freed && freed - to_gain <= 64 * 1024,
+        "{to_gain} of {freed}"
+    );
+    ses.finish().unwrap();
+    close(a);
+}

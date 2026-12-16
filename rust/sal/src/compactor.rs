@@ -522,7 +522,8 @@ fn compact_threshold_pass(
         if (flags & state::segment_meta::PINNED != 0) != pinned {
             continue;
         }
-        let freed = alloc.segment_freed_space(seg);
+        // (not what the compactor's own copies left unused in it)
+        let freed = alloc.segment_freed_to_gain(seg);
         let sealed_ms = sealed_ms_for(alloc.segs_region(), seg, freed, flags, now_ms, &thresholds);
         if !qualifies(seg, freed, flags, sealed_ms, now_ms, &thresholds) {
             continue;
@@ -568,8 +569,12 @@ fn compact_deadest_segments(
     // (`qualifies` decides here too: the clause for a store that cannot grow)
     let thresholds = CompactThresholds::for_deadest_pass();
     let now_ms = crate::allocator::now_msec();
+    // (the deadest by what moving them gives back: a segment this compactor
+    // filled is not dead by what its copying left unused in it, or the 64
+    // deadest of a store of large objects would be 64 such segments at every
+    // pass, for ever)
     let mut dead: Vec<(u32, u32)> = (0..alloc.segment_count() as u32)
-        .map(|seg| (alloc.segment_freed_space(seg), seg))
+        .map(|seg| (alloc.segment_freed_to_gain(seg), seg))
         .filter(|&(freed, seg)| {
             let flags = alloc
                 .meta_flags(seg)

@@ -2125,9 +2125,12 @@ namespace sal
       // (sal::qualifies decides here too: the clause for a store that cannot grow)
       const compact_thresholds thresholds = compact_thresholds::for_deadest_pass();
       const uint64_t           now_ms     = *get_current_time_msec();
+      // (the deadest by what moving them gives back: a segment this compactor filled
+      // is not dead by what its copying left unused in it, or the 64 deadest of a
+      // store of large objects would be 64 such segments at every pass, for ever)
       for (segment_number i{0}; i < total_segs; ++i)
       {
-         const auto freed = seg_data.get_freed_space(i);
+         const auto freed = freed_to_gain(i, seg_data.get_freed_space(i));
          if (qualifies(i, freed, seg_data.get_flags_acquire(i), now_ms, thresholds))
             dead.emplace_back(uint32_t(freed), i);
       }
@@ -2437,7 +2440,8 @@ namespace sal
          const uint32_t flags = seg_data.get_flags_acquire(i);  // (acquire: see may_compact)
          if (not(flags & mapped_memory::segment_meta::pinned))
             continue;
-         const auto freed_space = seg_data.get_freed_space(i);
+         // (not what the compactor's own copies left unused in it)
+         const auto freed_space = freed_to_gain(i, seg_data.get_freed_space(i));
          if (not qualifies(i, freed_space, flags, now_ms, thresholds))
             continue;
 
@@ -2481,7 +2485,8 @@ namespace sal
       const uint64_t           now_ms     = *get_current_time_msec();
       for (segment_number i{0}; i < total_segs; ++i)
       {
-         const auto     freed_space = seg_data.get_freed_space(i);
+         // (not what the compactor's own copies left unused in it)
+         const auto     freed_space = freed_to_gain(i, seg_data.get_freed_space(i));
          const uint32_t f           = seg_data.get_flags_acquire(i);  // (see may_compact)
          const bool     is_pinned   = f & mapped_memory::segment_meta::pinned;
          if (is_pinned or not qualifies(i, freed_space, f, now_ms, thresholds))
@@ -3175,7 +3180,10 @@ namespace sal
          h.segments_pinned    += (flags & meta::pinned) != 0;
          if (!(flags & meta::free))
             h.reclaimable_bytes += freed;
-         if (qualifies(segment_number(uint32_t(i)), freed, flags, now_ms, thresholds))
+         // (as the compactor counts it: not what its own copies left unused)
+         if (qualifies(segment_number(uint32_t(i)),
+                       freed_to_gain(segment_number(uint32_t(i)), freed), flags, now_ms,
+                       thresholds))
             ++h.segments_compactable;
       }
 

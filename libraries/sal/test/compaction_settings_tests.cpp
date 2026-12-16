@@ -1908,3 +1908,283 @@ TEST_CASE("a stop is not held up by a segment whose chain of objects is broken",
    ses->release(in_second);
    ses->release(in_third);
 }
+
+// ── gofractally/psitri#68: what the compactor's own copies leave unused ─────────────
+namespace
+{
+   // Large objects, three to a segment: 5 MiB at the end of each segment hold
+   // nothing, because a fourth does not fit.
+   constexpr uint32_t large_bytes = 9u << 20;
+   using by_segment_t = std::map<uint32_t, std::vector<sal::ptr_address>>;
+   struct large
+   {
+      by_segment_t whole;         // the objects of the segments that are full
+      uint32_t     active = ~0u;  // the writer's own segment, with one object in it
+      sal::ptr_address in_active{};
+      uint64_t     one = 0;       // what one object takes in a segment
+   };
+   // Fills `whole` segments with objects of 9 MiB and starts one more.
+   large fill_large(sal::allocator& a, sal::allocator_session& ses, uint32_t whole)
+   {
+      large out;
+      for (;;)
+      {
+         const sal::ptr_address adr = ses.alloc<cs_node>(large_bytes, sal::alloc_hint{});
+         const uint32_t         seg = segment_of(a, ses, adr);
+         out.whole[seg].push_back(adr);
+         if (out.whole.size() == whole + 1)
+         {
+            out.active    = seg;
+            out.in_active = adr;
+            break;
+         }
+      }
+      out.one = end_of(a, ses, out.whole.begin()->second.front()).second;
+      ses.sync(sal::sync_type::none);
+      out.whole.erase(out.active);
+      for (auto& [seg, objs] : out.whole)
+         REQUIRE(objs.size() == 3);
+      return out;
+   }
+   // The compactor has copied `bytes` in all, and half a second later it has not
+   // copied one more.
+   bool copied_and_no_more(const sal::allocator& a, uint64_t bytes)
+   {
+      if (!eventually([&] { return a.health().compactor_bytes_copied >= bytes; }))
+         return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      return a.health().compactor_bytes_copied == bytes;
+   }
+   bool compactors_to_take(const sal::allocator& a, uint32_t seg)
+   {
+      return (segments(a)[seg].flags & ~uint32_t(meta::pinned)) == meta::read_only;
+   }
+}  // namespace
+
+// A segment the compactor has filled holds freed space of the compactor's own making:
+// the header that ends each pass, and the end no object fitted in. Moving the segment
+// leaves the same in the next one. Counted as dead space it sent the pass round again
+// for as long as the store was open: eight segments of three 9 MiB objects, with a
+// threshold of 4 MiB, were copied over and over, 12 GiB a second in the Rust engine.
+TEST_CASE("what its own copies left unused does not send the compactor round again",
+          "[sal][compaction][settings][left]")
+{
+   temp_store     dir("left_by_copies");
+   sal::allocator a(dir.path, config(4, 4), false);
+   a.register_type_ops<cs_node>();
+   a.start_background_threads();
+   a.stop_compactor_thread();
+   auto ses = a.create_session();
+   auto f   = fill_large(a, *ses, 8);
+
+   const uint64_t one  = f.one;
+   const uint32_t tail = uint32_t(sal::wholly_freed_bytes - 3 * one);
+   REQUIRE(tail >= 4 * MiB);
+   REQUIRE(tail < 6 * MiB);
+   // What the writer left at the end of its segments counts, as it did: all eight
+   // qualify, and they hold more than a segment between them.
+   std::vector<sal::ptr_address> objects;
+   for (auto& [seg, objs] : f.whole)
+   {
+      REQUIRE(eventually([&] { return compactors_to_take(a, seg); }));
+      CHECK(segments(a)[seg].freed == tail);
+      CHECK(a.segment_freed_to_gain(sal::segment_number(seg)) == tail);
+      objects.insert(objects.end(), objs.begin(), objs.end());
+   }
+   CHECK(a.health().segments_compactable == 8);
+
+   // The compactor moves them, once: 24 objects.
+   a.start_background_threads();
+   REQUIRE(copied_and_no_more(a, 24 * one));
+   auto moved = where_now(a, *ses, objects);
+   // The segments it filled and closed (some of them the very segments it had
+   // emptied a moment before): their freed space is what it was when the writer had
+   // filled them, to the byte, and none of it is to be gained.
+   std::vector<uint32_t> closed;
+   for (auto& [seg, objs] : moved)
+      if (compactors_to_take(a, seg))
+         closed.push_back(seg);
+   REQUIRE(closed.size() >= 7);
+   for (auto seg : closed)
+   {
+      INFO("segment " << seg);
+      CHECK(moved[seg].size() == 3);
+      CHECK(segments(a)[seg].freed == tail);
+      CHECK(a.segment_freed_to_gain(sal::segment_number(seg)) == 0);
+   }
+   CHECK(a.health().segments_compactable == 0);
+   CHECK(a.health().reclaimable_bytes >= closed.size() * uint64_t(tail));
+
+   // What dies in such a segment counts as it always did. One object of each of
+   // four of them: 9 MiB each, a segment and more between them. The four are moved:
+   // the eight objects left in them, and no more.
+   for (uint32_t i = 0; i < 4; ++i)
+   {
+      ses->release(moved[closed[i]].back());
+      moved[closed[i]].pop_back();
+   }
+   REQUIRE(copied_and_no_more(a, (24 + 8) * one));
+
+   // And a segment of the compactor's in which everything has died comes back
+   // whole, by itself, with nothing copied: its freed space is the whole segment
+   // again, the end no object fitted in with it.
+   const uint32_t whole = closed[4];
+   for (auto adr : moved[whole])
+      ses->release(adr);
+   moved.erase(whole);
+   REQUIRE(eventually([&] { return !compactors_to_take(a, whole); }));
+   a.stop_compactor_thread();
+   CHECK(a.health().compactor_bytes_copied == (24 + 8) * one);
+
+   // The end of the segment the compactor's session was filling when it ended is
+   // not what a copy leaves again: nothing was refused there, and moving the little
+   // the segment holds gives the rest back. It is to be gained (but for the headers
+   // that ended the session's passes: a grain each, or with page protection the
+   // rest of their page). Two of the eight objects are in it.
+   std::vector<sal::ptr_address> left;
+   for (auto& [seg, objs] : moved)
+      left.insert(left.end(), objs.begin(), objs.end());
+   uint32_t ended_in = ~0u;
+   for (auto& [seg, objs] : where_now(a, *ses, left))
+      if (objs.size() == 2)
+         ended_in = seg;
+   REQUIRE(ended_in != ~0u);
+   REQUIRE(eventually([&] { return compactors_to_take(a, ended_in); }));
+   {
+      const uint32_t freed   = segments(a)[ended_in].freed;
+      const uint32_t to_gain = a.segment_freed_to_gain(sal::segment_number(ended_in));
+      INFO(to_gain << " of " << freed);
+      CHECK(freed == sal::wholly_freed_bytes - 2 * one);
+      CHECK(to_gain < freed);
+      CHECK(freed - to_gain <= 64 * 1024);
+   }
+
+   // A segment that comes back is nobody's: the next to fill it starts a new count.
+   // The writer fills one the compactor had filled; what it leaves at the end is the
+   // writer's, and counts.
+   const std::vector<uint32_t>   was_the_compactors(closed.begin(), closed.begin() + 5);
+   std::map<uint32_t, uint32_t>  mine;
+   std::vector<sal::ptr_address> more;
+   uint32_t                      again = ~0u;
+   for (int i = 0; i < 80 && again == ~0u; ++i)
+   {
+      more.push_back(ses->alloc<cs_node>(large_bytes, sal::alloc_hint{}));
+      const uint32_t seg = segment_of(a, *ses, more.back());
+      ++mine[seg];
+      // (closed by the object that did not fit in it)
+      for (auto c : was_the_compactors)
+         if (c != seg && mine.count(c) && mine[c] == 3)
+            again = c;
+   }
+   REQUIRE(again != ~0u);
+   ses->sync(sal::sync_type::none);
+   REQUIRE(eventually([&] { return compactors_to_take(a, again); }));
+   CHECK(segments(a)[again].freed == tail);
+   CHECK(a.segment_freed_to_gain(sal::segment_number(again)) == tail);
+
+   for (auto adr : more)
+      ses->release(adr);
+   for (auto adr : left)
+      ses->release(adr);
+   ses->release(f.in_active);
+}
+
+// The same on a store that cannot grow, where the thresholds do not apply and a
+// segment's worth of freed space between the 64 deadest segments is enough: every
+// segment the compactor had filled was among them at the next pass, and the pass never
+// ended (up to 15 GiB a second on a store of 4 GiB).
+TEST_CASE("on a store that cannot grow the pass over the deadest ends",
+          "[sal][compaction][settings][full][left]")
+{
+   temp_store     dir("left_by_copies_full");
+   sal::allocator a(dir.path, config(32, 32), false);
+   a.register_type_ops<cs_node>();
+   a.start_background_threads();
+   a.stop_compactor_thread();
+   auto ses = a.create_session();
+   auto f   = fill_large(a, *ses, 8);
+   REQUIRE(settles_at([&] { return a.storage().available_segments; }, a.spare_segment_level()));
+
+   a.testing_set_free_disk_space(0);  // the disk is full, from now on
+
+   // The writer goes on until it needs a segment that would come out of the reserve.
+   std::vector<sal::ptr_address> objects;
+   for (auto& [seg, objs] : f.whole)
+      objects.insert(objects.end(), objs.begin(), objs.end());
+   objects.push_back(f.in_active);
+   bool refused = false;
+   try
+   {
+      for (int i = 0; i < 64; ++i)
+         objects.push_back(ses->alloc<cs_node>(large_bytes, sal::alloc_hint{}));
+   }
+   catch (const sal::storage_full&)
+   {
+      refused = true;
+   }
+   REQUIRE(refused);
+   ses->sync(sal::sync_type::none);
+   REQUIRE(eventually([&] { return a.health().cannot_grow; }));
+   const uint64_t one  = f.one;
+   const uint32_t tail = uint32_t(sal::wholly_freed_bytes - 3 * one);
+
+   // No segment qualifies by the thresholds (32 MiB). Every segment the writer has
+   // filled holds the 5 MiB at its end: they are among the deadest, with more than a
+   // segment between them.
+   uint64_t in_closed = 0;
+   uint32_t closed_before = 0;
+   {
+      const auto at = where_now(a, *ses, objects);
+      REQUIRE(eventually([&] {
+         uint32_t n = 0;
+         for (auto& [seg, objs] : at)
+            n += compactors_to_take(a, seg);
+         return n + 1 == at.size();  // all but the one the writer is in
+      }));
+      for (auto& [seg, objs] : at)
+         if (compactors_to_take(a, seg))
+         {
+            CHECK(segments(a)[seg].freed == tail);
+            in_closed += objs.size();
+            ++closed_before;
+         }
+   }
+   REQUIRE(closed_before >= 8);
+   CHECK(a.health().segments_compactable == closed_before);
+   const uint64_t size = a.health().store_bytes;
+
+   // The compactor moves them, once. Nothing is gained, and it stops.
+   a.start_background_threads();
+   REQUIRE(copied_and_no_more(a, in_closed * one));
+   CHECK(a.health().segments_compactable == 0);
+   CHECK(a.health().store_bytes == size);
+   auto                  moved = where_now(a, *ses, objects);
+   std::vector<uint32_t> closed;
+   for (auto& [seg, objs] : moved)
+      if (compactors_to_take(a, seg) && objs.size() == 3)
+         closed.push_back(seg);
+   REQUIRE(closed.size() >= 4);
+   for (auto seg : closed)
+   {
+      INFO("segment " << seg);
+      CHECK(segments(a)[seg].freed == tail);
+      CHECK(a.segment_freed_to_gain(sal::segment_number(seg)) == 0);
+   }
+
+   // A writer that frees something is served as before: one object of each of four
+   // segments, a segment and more between them. The eight objects left in those four
+   // are moved, and no more.
+   std::vector<sal::ptr_address> released;
+   for (uint32_t i = 0; i < 4; ++i)
+   {
+      released.push_back(moved[closed[i]].back());
+      ses->release(released.back());
+   }
+   REQUIRE(copied_and_no_more(a, (in_closed + 8) * one));
+   a.stop_compactor_thread();
+   CHECK(a.health().store_bytes == size);
+
+   for (auto adr : objects)
+      if (std::find(released.begin(), released.end(), adr) == released.end())
+         ses->release(adr);
+}

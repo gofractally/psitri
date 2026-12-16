@@ -74,7 +74,10 @@ namespace sal
       /// configured threshold for their kind (compact_pinned_unused_threshold_mb for
       /// pinned, compact_unpinned_unused_threshold_mb for the others). A pass moves
       /// segments only when those it would move give back a whole segment between
-      /// them: this can stay above 0 while nothing is moved.
+      /// them: this can stay above 0 while nothing is moved. The freed space is taken
+      /// as the compactor takes it: without what its own copies left unused in a
+      /// segment it filled (allocator::freed_to_gain; a record of the process that
+      /// compacts, so another process's sample of the store counts those bytes too).
       uint32_t segments_compactable = 0;
       /// Sum of freed space over segments that are not free.
       uint64_t reclaimable_bytes = 0;

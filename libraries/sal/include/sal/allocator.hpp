@@ -207,6 +207,17 @@ namespace sal
        */
       uint32_t health_segments(segment_health* out, uint32_t capacity) const noexcept;
 
+      /**
+       * What moving segment `seg` can give back: its freed space without what the
+       * compactor's own copying left unused in it, and all of its freed space once
+       * nothing in it is live. What the compactor's passes choose by, and what
+       * health() counts compactable segments by (freed_to_gain has the reason).
+       */
+      uint32_t segment_freed_to_gain(segment_number seg) const noexcept
+      {
+         return freed_to_gain(seg, _mapped_state->_segment_data.get_freed_space(seg));
+      }
+
       /// What health() reports as prior_shutdown: the engine says what it found in
       /// the `shutdown` record before it opened the store (the record says "open"
       /// from then on).
@@ -1197,6 +1208,57 @@ namespace sal
       // Ordinary growth was refused when last tried (cleared when it succeeds or the
       // limits allow it again). While set, ordinary writes leave the reserve alone.
       std::atomic<bool>     _grow_refused{false};
+      // Per segment, the bytes that the compactor's own copying left unused in it
+      // and that are counted in its freed space: the sync headers of its passes with
+      // their padding, and the end no object fitted in. Process memory, not the
+      // store's: one count for every segment the file can have under this open.
+      // See freed_to_gain.
+      std::unique_ptr<std::atomic<uint32_t>[]> _left_by_copies{
+          new std::atomic<uint32_t>[_block_alloc.max_blocks()]()};
+      /// The compactor's session counted `bytes` of segment `seg` as freed that hold
+      /// no object and never held one: a sync header of its own with its padding, or
+      /// the end of the segment that the next copy did not fit in.
+      void note_left_by_a_copy(segment_number seg, uint32_t bytes) noexcept
+      {
+         if (*seg < _block_alloc.max_blocks())
+            _left_by_copies[*seg].fetch_add(bytes, std::memory_order_relaxed);
+      }
+      /// A session takes segment `seg` to fill it (the one way a segment comes to be
+      /// written again): what a copy left in it described its last use. Stored only
+      /// where it changes something.
+      void segment_taken_anew(segment_number seg) noexcept
+      {
+         if (*seg < _block_alloc.max_blocks() &&
+             _left_by_copies[*seg].load(std::memory_order_relaxed) != 0)
+            _left_by_copies[*seg].store(0, std::memory_order_relaxed);
+      }
+      /**
+       * What moving segment `seg` can give back, of the `freed` bytes its count
+       * holds: what the compactor chooses by, and what health() counts compactable
+       * segments by.
+       *
+       * The freed space of a segment the compactor filled is, when nothing in it has
+       * died, what its own copying left unused: its sync headers and the end no
+       * object fitted in. A copy of that segment leaves the same again in the
+       * segment it fills, so it gives nothing back, and a pass that took such
+       * segments for their count found as much to take when it was done: on a store
+       * that cannot grow, where a segment's worth between 64 segments is enough, it
+       * never ended. So those bytes are not counted here. They stay in the segment's
+       * freed space, which says what of the file holds nothing, and they count again
+       * the moment nothing in the segment is live: it then comes back whole, with
+       * nothing to copy.
+       *
+       * The record is this process's. After a reopen it is empty, and the segments
+       * an earlier compactor filled count in full once more: each is moved at most
+       * once for it.
+       */
+      uint32_t freed_to_gain(segment_number seg, uint32_t freed) const noexcept
+      {
+         if (freed >= wholly_freed_bytes || *seg >= _block_alloc.max_blocks())
+            return freed;
+         const uint32_t left = _left_by_copies[*seg].load(std::memory_order_relaxed);
+         return freed > left ? freed - left : 0;
+      }
       std::atomic<int>      _last_reservation_error{0};
       // Growing failed for a reason that is not "full" (EIO, EROFS, no address space):
       // the errno, or -1. Writers that need the growth get a std::system_error.
@@ -1375,6 +1437,7 @@ namespace sal
              1, std::memory_order_relaxed);
          SAL_CRASH_POINT("segment:sequenced");
          _mapped_state->_segment_data.allocated_by_session(segnum);
+         segment_taken_anew(segnum);
          SAL_CRASH_POINT("segment:claimed");
          // Drop any tracker entries from the segment's prior life so a fresh
          // session starts with a clean accounting.

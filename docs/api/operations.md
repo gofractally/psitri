@@ -343,12 +343,29 @@ same exit code (`sal::FLUSH_FAILURE_EXIT_CODE`). Readers in that process may
 meanwhile see the root of the commit that failed, if its record had been stored
 before the flush that failed; that tree is kept.
 
+One close speaks for a store: the one that gave it up. A `close` through
+another handle of the same database that finds the first still at work does
+not wait for it while it ends the sessions: it returns `Error::FlushFailed` if
+a failure is known by then and `Ok(())` if none is, and the first close's own
+flush can still fail after that. Take the result of the close that did the
+closing as the store's, never the `Ok(())` of a second one;
+`Database::closed_cleanly` answers the same question afterwards.
+
 One flush is outside this in both engines: the `fsync` of the shutdown record,
 written when a writer opens the store and when it closes it (after everything
 else was flushed and closed). A failure at the open is an error of the open.
 At the close the store may stay marked open, and the next writer recovers it:
 the C++ close does not report it; the Rust close returns it as `Error::Io`, not
 as the store's failure.
+
+That is as it should be, and is not to become exit code 74 or
+`Error::FlushFailed`. When the record is written at a close, every file of the
+store has been flushed and closed: nothing the store holds is in doubt, and a
+record that did not reach the disk costs the next writer a recovery the store
+did not need, nothing else. A record that is cut short, unreadable, or half
+the old one and half the new reads as not clean: a store is taken for closed
+only where the line that says so is whole
+(`a_torn_record_does_not_read_as_clean` in `rust/sal/src/shutdown_record.rs`).
 
 After a failed, unacknowledged commit, do not assume that the previous root was
 restored. Reopen may find the complete old or complete new state; an actual
@@ -367,6 +384,10 @@ suite also exercises refcount reconstruction and explicit full recovery.
 Focused Large Engine tests inject ordinary flush errors and interruptions,
 verify no acknowledgement after terminal failure, and check consistent,
 unchanged read-only reopen without an additional power cut or corruption.
+The Rust engine's tests inject theirs through three hooks that `sal` exports
+(`testing_fail_flush`, `testing_before_flush`, `testing_flush_calls`). They
+are thread-locals of the production build too, consulted on every flush call;
+putting them behind a cargo feature is a tidy still to do.
 A store at its size limit and a disk without room are covered by
 `tests/api/large_engine_crash.cpp` (`[full]`); the disk is simulated there, see
 [a full store or a full disk](#a-full-store-or-a-full-disk).

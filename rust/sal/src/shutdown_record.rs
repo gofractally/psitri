@@ -195,4 +195,85 @@ mod tests {
         assert_eq!(field(&rec, "boot="), Some("abc"));
         assert_eq!(field(&rec, "nope="), None);
     }
+
+    /// A record cut short, and every record that is the beginning of one
+    /// write over the rest of the record before it: the store reads as
+    /// closed only where the line that says so is whole.
+    #[test]
+    fn a_torn_record_does_not_read_as_clean() {
+        use crate::config::SyncType;
+        let dir = std::env::temp_dir().join(format!("sal-shutdown-torn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILENAME);
+        mark_open(&dir, SyncType::None).unwrap();
+        let open = fs::read(&path).unwrap();
+        assert_eq!(read(&dir), ShutdownState::NotClean);
+        mark_clean(&dir, SyncType::None).unwrap();
+        let clean = fs::read(&path).unwrap();
+        assert_eq!(read(&dir), ShutdownState::Clean);
+        assert_eq!((open.len(), clean.len()), (RECORD_SIZE, RECORD_SIZE));
+        // what `read` and `read_state` make of a record, which must agree
+        let reads = |bytes: &[u8], what: &str| {
+            fs::write(&path, bytes).unwrap();
+            let state = read(&dir);
+            assert_eq!(
+                state == ShutdownState::Clean,
+                read_state(&dir) == PriorShutdown::Clean,
+                "{what}"
+            );
+            state
+        };
+
+        // Cut short: the file was made and the write did not finish.
+        for len in 0..RECORD_SIZE {
+            let what = format!("the first {len} bytes of a clean record");
+            assert_eq!(
+                reads(&clean[..len], &what),
+                ShutdownState::NotClean,
+                "{what}"
+            );
+        }
+        // Not a record at all.
+        assert_eq!(reads(&[0u8; RECORD_SIZE], "zeros"), ShutdownState::NotClean);
+        assert_eq!(
+            reads(&[0xffu8; RECORD_SIZE], "ones"),
+            ShutdownState::NotClean
+        );
+
+        // The close's write, stopped after `k` bytes, over the record of the
+        // open. The clean record is written when everything else has been
+        // flushed and closed, so one whose line is whole says what is true.
+        let line_end = MAGIC.len() + "state=clean\n".len();
+        for k in 0..=RECORD_SIZE {
+            let mut torn = clean[..k].to_vec();
+            torn.extend_from_slice(&open[k..]);
+            let what = format!("{k} bytes of the clean record over the open one");
+            let expected = if k >= line_end {
+                ShutdownState::Clean
+            } else {
+                ShutdownState::NotClean
+            };
+            assert_eq!(reads(&torn, &what), expected, "{what}");
+        }
+        // The open's write, stopped after `k` bytes, over the record of the
+        // last close. Until its first byte that differs is written the old
+        // record stands, and the writer that is opening has changed nothing
+        // yet; from that byte on the store is not clean.
+        let same = MAGIC.len() + "state=".len();
+        assert_eq!(open[..same], clean[..same]);
+        assert_ne!(open[same], clean[same]);
+        for k in 0..=RECORD_SIZE {
+            let mut torn = open[..k].to_vec();
+            torn.extend_from_slice(&clean[k..]);
+            let what = format!("{k} bytes of the open record over the clean one");
+            let expected = if k <= same {
+                ShutdownState::Clean
+            } else {
+                ShutdownState::NotClean
+            };
+            assert_eq!(reads(&torn, &what), expected, "{what}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

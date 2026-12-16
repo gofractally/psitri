@@ -160,32 +160,40 @@ pub(crate) fn thresholds_in_force(header: MemRegion) -> crate::compactor::Compac
 /// buffer, nothing else.
 ///
 /// A buffer's read position is loaded BEFORE its push position, as the
-/// buffer's own `usage()` loads them: the consumer never reads past what was
-/// pushed, and a push position loaded later is no older, so the difference is
-/// what waited at the first load plus what was pushed since. (Loaded the
-/// other way round, a push and a pop between the two loads left the read
-/// position ahead of the push position that had been loaded, and the buffer
-/// counted for nearly 2^64: gofractally/psitri#67.) The loads are acquire
-/// loads so that a processor which may run two loads out of order runs
-/// these two in this one. And a term saturates, as the sum does: a figure
-/// read beside running threads is never worth a panic.
+/// buffer's own `usage()` loads them. The difference is then what waited at
+/// the first load and what was pushed until the second: not less than what
+/// waited, which is the side to err on for whoever waits for nothing to be
+/// pending, and it may be more by whatever was pushed between the two loads
+/// (a sampler that is taken off its processor there may come back many
+/// thousands of pushes later). So a buffer counts for what it can hold at
+/// most ([`waiting`]), and the sum of the 64 cannot wrap.
+///
+/// (Loaded the other way round and not bounded, a push and a pop between the
+/// two loads left the read position ahead of the push position that had been
+/// loaded, and the buffer counted for nearly 2^64: gofractally/psitri#67.
+/// Nothing in the memory model promises that the order of the loads keeps
+/// that case away, since the consumer stores its position relaxed: where
+/// the read position is ahead all the same, the buffer counts for nothing.)
 pub(crate) fn queue_usage(header: MemRegion, first: usize, size: usize) -> u64 {
-    let (push, read) = state::session_data::positions(size - 2 * state::LINE);
+    let payload = size - 2 * state::LINE;
+    let (push, read) = state::session_data::positions(payload);
+    // (an entry is an address: 4 bytes)
+    let capacity = (payload / 4) as u64;
     (0..state::session_data::SESSION_CAP)
         .map(|i| {
             let at = first + i * size;
             let read = header.atomic_u64(at + read).load(Acquire);
             let push = header.atomic_u64(at + push).load(Acquire);
-            waiting(read, push)
+            waiting(read, push, capacity)
         })
-        .fold(0, u64::saturating_add)
+        .sum()
 }
-/// What a circular buffer holds, from its read position and a push position
-/// loaded after it. None where the read position is ahead (see
-/// [`queue_usage`]).
+/// What a circular buffer of `capacity` entries holds, from its read position
+/// and a push position loaded after it: never more than `capacity`, and none
+/// where the read position is ahead (see [`queue_usage`]).
 #[inline]
-fn waiting(read: u64, push: u64) -> u64 {
-    push.saturating_sub(read)
+fn waiting(read: u64, push: u64, capacity: u64) -> u64 {
+    push.saturating_sub(read).min(capacity)
 }
 
 /// C++ `sal::health_limit_kind`: which bound the store's limit is.
@@ -1010,9 +1018,11 @@ mod tests {
 
     /// One producer and one consumer on a queue, as a session and the release
     /// thread are, and a sampler beside them: no sample is more than a queue
-    /// holds. (Loaded push position first, a push and a pop between the two
-    /// loads made the queue count for nearly 2^64: gofractally/psitri#67. A
-    /// race: with that order this test fails in most runs, not in all.)
+    /// holds. (Loaded push position first and not bounded, a push and a pop
+    /// between the two loads made the queue count for nearly 2^64:
+    /// gofractally/psitri#67. A race: with that code this test fails in most
+    /// runs, not in all. With today's it cannot fail: what bounds a sample is
+    /// arithmetic, see the next test, not the order of two loads.)
     #[test]
     fn the_backlog_sampled_beside_a_producer_and_a_consumer_is_never_more_than_a_queue_holds() {
         use crate::mapped_memory::release_queue::{ReleaseQueue, CAPACITY};
@@ -1052,12 +1062,18 @@ mod tests {
         );
     }
 
-    /// The arithmetic of that, without the race: positions as a sampler that
+    /// The arithmetic of that, without the race. Positions as a sampler that
     /// loaded the push position first could see them (the read position two
-    /// pops further on) count for nothing, beside a queue with six waiting;
-    /// and the sum of the queues does not wrap.
+    /// pops further on) count for nothing, beside a queue with six waiting.
+    /// Positions as a sampler sees them that was taken off its processor
+    /// between its two loads, while five more than the queue holds were
+    /// pushed and popped, count for a full queue. And positions that are not
+    /// a queue's at all count for no more, so the sum of the queues cannot
+    /// wrap, nor what a caller adds to it.
     #[test]
-    fn a_read_position_ahead_of_the_push_position_counts_for_nothing_and_the_sum_does_not_wrap() {
+    fn a_queue_counts_for_nothing_where_the_read_position_is_ahead_and_never_for_more_than_it_holds(
+    ) {
+        use crate::mapped_memory::{rcache_queue, release_queue};
         use state::session_data as sd;
         let q = queues();
         let (push, read) = sd::positions(sd::RELEASE_QUEUE_SIZE - 2 * state::LINE);
@@ -1066,12 +1082,34 @@ mod tests {
             q.region.atomic_u64(at + push).store(pushed, SeqCst);
             q.region.atomic_u64(at + read).store(popped, SeqCst);
         };
+        let full = release_queue::CAPACITY;
         assert_eq!(release_backlog(&q), 0);
         set(0, 5, 7);
         set(1, 10, 4);
         assert_eq!(release_backlog(&q), 6);
-        set(2, u64::MAX, 0);
-        assert_eq!(release_backlog(&q), u64::MAX);
-        assert_eq!((waiting(7, 5), waiting(4, 10), waiting(3, 3)), (0, 6, 0));
+        set(2, 1000 + full + 5, 1000);
+        assert_eq!(release_backlog(&q), 6 + full);
+        for session in 0..sd::SESSION_CAP {
+            set(session, u64::MAX, 0);
+        }
+        assert_eq!(release_backlog(&q), sd::SESSION_CAP as u64 * full);
+        assert_eq!(
+            (
+                waiting(7, 5, 8),
+                waiting(4, 10, 8),
+                waiting(3, 3, 8),
+                waiting(1, 10, 8)
+            ),
+            (0, 6, 0, 8)
+        );
+        // the capacity a sample takes from a queue's size is the queue's own
+        assert_eq!(
+            ((sd::RELEASE_QUEUE_SIZE - 2 * state::LINE) / 4) as u64,
+            release_queue::CAPACITY
+        );
+        assert_eq!(
+            ((sd::RCACHE_QUEUE_SIZE - 2 * state::LINE) / 4) as u64,
+            rcache_queue::CAPACITY
+        );
     }
 }

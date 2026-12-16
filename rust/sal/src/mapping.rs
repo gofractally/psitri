@@ -36,10 +36,15 @@ pub fn store_lock_held(dir: &Path) -> bool {
         let Ok(file) = File::open(path) else {
             return false;
         };
-        // SAFETY: flock on a descriptor this function owns; given back when
-        // `file` is dropped.
+        // SAFETY: flock on a descriptor this function owns.
         let refused = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0;
-        refused && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+        if refused {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK);
+        }
+        // (the shared lock this took, given back now and not with the close:
+        // see `unlock`)
+        unlock(&file);
+        false
     }
     fn any_held(dir: &Path, deeper: bool) -> bool {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -175,6 +180,7 @@ impl Drop for Mapping {
             // of `bytes()` can outlive `self`.
             unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
         }
+        unlock(&self._file);
     }
 }
 
@@ -289,6 +295,24 @@ impl MemRegion {
     }
 }
 
+/// Gives the advisory lock held through `file` up now, ahead of the close
+/// that follows. Called when a locked file of a store is given up, after it
+/// has been unmapped.
+///
+/// A lock taken with `flock` belongs to the open file, not to the descriptor,
+/// and closing the descriptor releases it only when no copy of the descriptor
+/// is left. A child process has a copy of every descriptor of its parent from
+/// its fork until its exec, close-on-exec or not: a store closed while any
+/// thread of the process is starting a child would stay locked until that
+/// exec, and an open of it made in that time would be refused
+/// ([`Error::Locked`]) although the close has returned. `LOCK_UN` releases
+/// the lock whatever copies exist. (C++: `sal::mapping::~mapping`,
+/// `sal::block_allocator::~block_allocator`.)
+pub(crate) fn unlock(file: &File) {
+    // SAFETY: flock on a descriptor the caller owns.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
 pub(crate) fn flock_exclusive(file: &File, path: &Path) -> Result<()> {
     // SAFETY: flock on a descriptor the caller owns.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -380,6 +404,7 @@ impl Drop for MappingRw {
     fn drop(&mut self) {
         // SAFETY: unmaps exactly the mapping made in `open`.
         unsafe { libc::munmap(self.region.ptr() as *mut _, self.region.len()) };
+        unlock(&self.file);
     }
 }
 

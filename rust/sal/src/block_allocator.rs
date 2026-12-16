@@ -359,5 +359,6 @@ impl Drop for BlockAllocator {
     fn drop(&mut self) {
         // SAFETY: unmaps the whole reservation, which contains the file mapping.
         unsafe { libc::munmap(self.base as *mut _, self.reserved) };
+        crate::mapping::unlock(&self.file);
     }
 }

@@ -401,7 +401,11 @@ thread_local! {
     /// Calls of each kind this thread has made, a failed one included.
     static TESTING_FLUSH_CALLS: core::cell::Cell<[u64; 3]> =
         const { core::cell::Cell::new([0; 3]) };
+    /// What to run in front of a call, and how many of its kind go first.
+    static TESTING_FLUSH_PAUSE: core::cell::RefCell<Option<TestingPause>> =
+        const { core::cell::RefCell::new(None) };
 }
+type TestingPause = (FlushCall, u32, Box<dyn FnOnce()>);
 /// [testing] On the calling thread: once `skip` more calls of `call` have gone
 /// through, the next one fails with `errno`, once, without the system being
 /// asked. (The C++ tests put their own `msync` and `fsync` in front of the
@@ -410,6 +414,14 @@ thread_local! {
 pub fn testing_fail_flush(call: FlushCall, skip: u32, errno: i32) {
     TESTING_FLUSH_FAULT.with(|fault| fault.set(Some((call, skip, errno))));
 }
+/// [testing] On the calling thread: once `skip` more calls of `call` have gone
+/// through, `run` is called in front of the next one, once: with this thread
+/// inside a sync or a commit, at a point a test chooses (another thread's
+/// flush fails meanwhile).
+#[doc(hidden)]
+pub fn testing_before_flush(call: FlushCall, skip: u32, run: Box<dyn FnOnce()>) {
+    TESTING_FLUSH_PAUSE.with(|pause| *pause.borrow_mut() = Some((call, skip, run)));
+}
 /// [testing] How many calls of `call` the calling thread has made so far.
 #[doc(hidden)]
 pub fn testing_flush_calls(call: FlushCall) -> u64 {
@@ -417,6 +429,20 @@ pub fn testing_flush_calls(call: FlushCall) -> u64 {
 }
 /// Counts the call, and answers with the errno a test asked for it.
 fn testing_fault(call: FlushCall) -> Option<i32> {
+    let run = TESTING_FLUSH_PAUSE.with(|pause| {
+        let mut pause = pause.borrow_mut();
+        match pause.as_mut() {
+            Some((wanted, 0, _)) if *wanted == call => pause.take().map(|(_, _, run)| run),
+            Some((wanted, skip, _)) if *wanted == call => {
+                *skip -= 1;
+                None
+            }
+            _ => None,
+        }
+    });
+    if let Some(run) = run {
+        run();
+    }
     TESTING_FLUSH_CALLS.with(|calls| {
         let mut made = calls.get();
         made[call as usize] += 1;

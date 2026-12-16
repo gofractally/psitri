@@ -509,6 +509,10 @@ struct DbCore {
     /// Counts every end of a root's writer; waiters for a root sleep on it.
     root_writer_ended: Mutex<u64>,
     root_writer_ended_cv: Condvar,
+    /// Held for the length of the close; afterwards, the store's flush
+    /// failure if the close met it ([`Error::FlushFailed`]'s fields): what
+    /// every later close answers too.
+    close_failure: Mutex<Option<(&'static str, PathBuf, i32)>>,
 }
 
 impl DbCore {
@@ -685,8 +689,19 @@ impl DbCore {
         if self.aux.entered_by_caller() || sessions.iter().any(|s| s.gate.entered_by_caller()) {
             return Err(in_use());
         }
+        // (a second close waits here until the first has ended)
+        let mut close_failure = locked(&self.close_failure);
         if self.closed.swap(true, Release) {
-            return Ok(());
+            // Closed already. A close that met the store's flush failure did
+            // not close it cleanly, and no later one says it did.
+            return match &*close_failure {
+                Some((operation, path, os_error)) => Err(Error::FlushFailed {
+                    operation,
+                    path: path.clone(),
+                    os_error: *os_error,
+                }),
+                None => Ok(()),
+            };
         }
         let mut first = Ok(());
         let mut note = |result: Result<()>| {
@@ -740,6 +755,14 @@ impl DbCore {
             }
         }
         self.root_writer_ended();
+        if let Err(Error::FlushFailed {
+            operation,
+            path,
+            os_error,
+        }) = &first
+        {
+            *close_failure = Some((operation, path.clone(), *os_error));
+        }
         first
     }
 }
@@ -1049,6 +1072,7 @@ impl Database {
                 open_transactions: AtomicUsize::new(0),
                 root_writer_ended: Mutex::new(0),
                 root_writer_ended_cv: Condvar::new(),
+                close_failure: Mutex::new(None),
             }),
         })
     }

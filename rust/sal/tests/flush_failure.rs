@@ -12,9 +12,9 @@
 //! The failures are made on the calling thread (`sal::testing_fail_flush`):
 //! the system is not asked.
 use sal::{
-    testing_fail_flush, testing_flush_calls, Allocator, AllocatorSession, DestroyContext, Error,
-    FlushCall, HeaderType, Object, ObjectTypeOps, OpenMode, PtrAddress, RecoveryContext, Result,
-    RuntimeConfig, SyncType, FLUSH_FAILURE_EXIT_CODE,
+    testing_before_flush, testing_fail_flush, testing_flush_calls, Allocator, AllocatorSession,
+    DestroyContext, Error, FlushCall, HeaderType, Object, ObjectTypeOps, OpenMode, PtrAddress,
+    RecoveryContext, Result, RuntimeConfig, SyncType, FLUSH_FAILURE_EXIT_CODE,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -151,7 +151,7 @@ fn an_interrupted_msync_is_asked_again() {
     let dir = Scratch::new("eintr");
     let a = open(&dir);
     let mut ses = AllocatorSession::new(&a).unwrap();
-    let mut msyncs_of_a_sync = |ses: &mut AllocatorSession<'_>, interrupted: bool| {
+    let msyncs_of_a_sync = |ses: &mut AllocatorSession<'_>, interrupted: bool| {
         object(ses);
         let before = testing_flush_calls(FlushCall::Msync);
         if interrupted {
@@ -166,7 +166,7 @@ fn an_interrupted_msync_is_asked_again() {
     assert!(a.flush_failure().is_none());
 
     // and an interrupted fsync, at a commit
-    let mut fsyncs_of_a_commit = |ses: &mut AllocatorSession<'_>, interrupted: bool| {
+    let fsyncs_of_a_commit = |ses: &mut AllocatorSession<'_>, interrupted: bool| {
         let next = object(ses);
         let (was, writer) = ses.start_transaction(0).unwrap();
         let before = testing_flush_calls(FlushCall::Fsync);
@@ -268,4 +268,88 @@ fn a_commit_whose_flush_failed_behind_the_record_is_refused_though_the_root_show
     assert_eq!(a.commit_flushes(), flushes + 2);
     assert_eq!(root(&mut ses), second);
     assert!(a.flush_failure().is_some());
+}
+
+/// A commit of another thread that was under way when the flush failed: past
+/// every check a commit makes on its way in, in front of its last flush call.
+/// Its own calls all succeed. The store's failure is its answer all the same:
+/// it is not reported done by a store that has stopped.
+#[test]
+fn a_commit_under_way_when_another_threads_flush_failed_is_not_reported_done() {
+    let dir = Scratch::new("under-way");
+    let a = open(&dir);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    committed(&mut ses, SyncType::Fsync);
+    let (at_its_last_call, waiting) = std::sync::mpsc::channel::<()>();
+    let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+    let outcome = std::thread::scope(|scope| {
+        let a = &a;
+        let other = scope.spawn(move || {
+            let mut ses = AllocatorSession::new(a).unwrap();
+            // a first commit of root 1, which goes through: its fsync calls
+            let first = object(&mut ses);
+            let (_, writer) = ses.start_transaction(1).unwrap();
+            let before = testing_flush_calls(FlushCall::Fsync);
+            ses.transaction_commit(writer, first, SyncType::Fsync)
+                .unwrap();
+            let calls = (testing_flush_calls(FlushCall::Fsync) - before) as u32;
+            assert!(calls >= 2, "{calls} fsync calls in a commit that flushes");
+            // the second stops in front of its last one
+            let second = object(&mut ses);
+            let (_, writer) = ses.start_transaction(1).unwrap();
+            testing_before_flush(
+                FlushCall::Fsync,
+                calls - 1,
+                Box::new(move || {
+                    at_its_last_call.send(()).unwrap();
+                    may_go_on.recv().unwrap();
+                }),
+            );
+            let outcome = ses.transaction_commit(writer, second, SyncType::Fsync);
+            assert_eq!(
+                testing_flush_calls(FlushCall::Fsync) - before,
+                2 * calls as u64,
+                "the commit made its last call, and the system was asked"
+            );
+            let _ = ses.finish();
+            outcome
+        });
+        let go_on = go_on; // (dropped with this closure: nobody waits for ever)
+        waiting.recv().unwrap();
+        // meanwhile a sync of this thread fails
+        object(&mut ses);
+        testing_fail_flush(FlushCall::Msync, 0, EIO);
+        assert_failed(ses.sync(SyncType::MsyncSync, &[]), "msync of a sync", EIO);
+        go_on.send(()).unwrap();
+        other.join().unwrap()
+    });
+    assert_failed(outcome, "msync of a sync", EIO);
+    let _ = ses.finish();
+}
+
+/// The compactor's thread ends once a flush of the store has failed: nothing
+/// it moved could be made durable, and nothing it emptied given out again.
+#[test]
+fn the_compactor_ends_once_a_flush_has_failed() {
+    let dir = Scratch::new("compactor");
+    let a = open(&dir);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    committed(&mut ses, SyncType::MsyncSync);
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!bg.compactor_finished(), "it runs while the store is whole");
+
+    object(&mut ses);
+    testing_fail_flush(FlushCall::Msync, 0, EIO);
+    assert_failed(ses.sync(SyncType::MsyncSync, &[]), "msync of a sync", EIO);
+    let waited = std::time::Instant::now();
+    while !bg.compactor_finished() && waited.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        bg.compactor_finished(),
+        "the compactor went on after the flush failure"
+    );
+    assert!(bg.stop(), "it ended by itself, not by a panic");
+    let _ = ses.finish();
 }

@@ -118,6 +118,23 @@ impl std::fmt::Debug for RootWriter<'_> {
     }
 }
 
+/// A commit that failed ([`AllocatorSession::transaction_commit_checked`]):
+/// the error, and what the commit left of the root record.
+#[derive(Debug)]
+pub struct CommitFailed {
+    pub error: Error,
+    /// `None`: the record is as it was; the tree the commit gave is in no
+    /// record, and its reference is still the caller's.
+    ///
+    /// `Some`: the record was exchanged and a flush behind it failed (the
+    /// error is the store's [`Error::FlushFailed`]). The record names the
+    /// tree the commit gave, readers of this process may reach it, and its
+    /// reference is the record's now: it must not be given back. This is the
+    /// root the record held before, and the commit's number. That root is
+    /// left as it is too: what the device holds may still name it.
+    pub exchanged: Option<(PtrAddress, u64)>,
+}
+
 fn root_held_by_caller(ro: u32) -> Error {
     Error::InvalidArgument(format!(
         "root {ro} is being written by a transaction this thread started: a second writer \
@@ -1036,12 +1053,28 @@ impl<'a> AllocatorSession<'a> {
     /// record (version, check word, tree, in that order) under the root's lock,
     /// exclusive, and flushes it as `st` says. Returns the root it replaced, whose
     /// reference is now the caller's to release, and the commit's number.
+    ///
+    /// An error does not say whether the record was exchanged: a flush behind
+    /// the exchange can fail ([`Error::FlushFailed`]), and then the record
+    /// names `desired`. A caller that gives `desired`'s reference back on an
+    /// error needs [`AllocatorSession::transaction_commit_checked`].
     pub fn transaction_commit(
         &mut self,
         writer: RootWriter<'a>,
         desired: PtrAddress,
         st: SyncType,
     ) -> Result<(PtrAddress, u64)> {
+        self.transaction_commit_checked(writer, desired, st)
+            .map_err(|failed| failed.error)
+    }
+    /// [`AllocatorSession::transaction_commit`], whose error also says what
+    /// the commit left: see [`CommitFailed`].
+    pub fn transaction_commit_checked(
+        &mut self,
+        writer: RootWriter<'a>,
+        desired: PtrAddress,
+        st: SyncType,
+    ) -> core::result::Result<(PtrAddress, u64), CommitFailed> {
         let ro = writer.ro;
         let roots = self.sega.roots_region();
         let at = ro as usize * 24;
@@ -1059,7 +1092,11 @@ impl<'a> AllocatorSession<'a> {
         user[4..8].copy_from_slice(&info.root_address.to_le_bytes());
         user[8..12].copy_from_slice(&info.version_address.to_le_bytes());
         user[16..24].copy_from_slice(&info.root_version.to_le_bytes());
-        self.sync(st, &user)?;
+        // (the writer's lock is given up with `writer` on this return)
+        self.sync(st, &user).map_err(|error| CommitFailed {
+            error,
+            exchanged: None,
+        })?;
         let old = {
             let _exclusive = self
                 .sega
@@ -1077,8 +1114,14 @@ impl<'a> AllocatorSession<'a> {
         };
         let synced = self.sega.sync_roots_and_data(st);
         drop(writer); // _write_mutex[ro].unlock()
-        synced?;
-        Ok((TreeId::unpack(old).root, root_version))
+        let replaced = (TreeId::unpack(old).root, root_version);
+        match synced {
+            Ok(()) => Ok(replaced),
+            Err(error) => Err(CommitFailed {
+                error,
+                exchanged: Some(replaced),
+            }),
+        }
     }
 
     /// `sync(st, cfg, user_data)`: everything this session allocated or modified

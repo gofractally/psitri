@@ -373,14 +373,20 @@ impl<'db> WriteSession<'db> {
         // nothing is edited here
         self.release_root(current)?;
         self.retain_root(tree)?; // the root record's reference
-        match self.ses.transaction_commit(writer, tree, sync) {
+        match self.ses.transaction_commit_checked(writer, tree, sync) {
             Ok((old, version)) => {
                 self.release_root(old)?;
                 Ok(version)
             }
-            Err(e) => {
-                let _ = self.release_root(tree);
-                Err(e)
+            Err(failed) => {
+                // Before the exchange nothing names `tree`: the reference
+                // taken for the record is given back. Behind it (a flush of
+                // the commit failed) the record names `tree` and readers may
+                // reach it: that reference is the record's.
+                if failed.exchanged.is_none() {
+                    let _ = self.release_root(tree);
+                }
+                Err(failed.error)
             }
         }
     }

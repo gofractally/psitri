@@ -86,7 +86,7 @@ pub use allocator::{
     current_time_msec, Allocator, DestroyContext, Object, ObjectTypeOps, OpenMode,
     ReadCacheSettings, Reader, RecoveryContext, RootObjectRecord, StorageUsage,
 };
-pub use allocator_session::{AllocatorSession, RootWriter};
+pub use allocator_session::{AllocatorSession, CommitFailed, RootWriter};
 #[doc(hidden)]
 pub use block_allocator::testing_refuse_address_space_above;
 pub use compactor::{
@@ -105,7 +105,7 @@ pub use location::Location;
 pub use mapped_memory::cache_difficulty::CacheTotals;
 pub use mapping::{store_lock_held, wait_store_unlocked};
 #[doc(hidden)]
-pub use mapping::{testing_fail_flush, testing_flush_calls, FlushCall};
+pub use mapping::{testing_before_flush, testing_fail_flush, testing_flush_calls, FlushCall};
 pub use numbers::{PtrAddress, NULL_PTR_ADDRESS};
 pub use read_cache::PromoteStats;
 pub use recovery::{RecoveryHooks, RecoveryStats};

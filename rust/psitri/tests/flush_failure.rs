@@ -97,9 +97,12 @@ fn fails_at(call: FlushCall, skip: u32, name: &str) -> String {
         // readers of the process go on reading one whole generation
         generation(&db);
 
-        // the close is refused, and the store is not marked closed
+        // the close is refused, by whichever handle of the database asks
+        // and however often, and the store is not marked closed
         drop(ws);
+        let another = db.clone();
         assert!(db.close().unwrap_err().is_flush_failure(), "{name}");
+        assert!(another.close().unwrap_err().is_flush_failure(), "{name}");
         assert!(!big::Database::closed_cleanly(temp.path()), "{name}");
     }
     match big::Database::open(temp.path(), OpenMode::ReadOnly, &config()) {
@@ -124,17 +127,90 @@ fn fails_at(call: FlushCall, skip: u32, name: &str) -> String {
 }
 
 /// Each flush call of the commit in turn, as the C++ matrix does: wherever
-/// the commit stops, the store recovers whole.
+/// the commit stops, the store recovers whole. To the root as it was where
+/// the commit stopped at its first call of a kind, which is in front of the
+/// record; to the commit's where it stopped at its last, which is behind it;
+/// and never to the old root from a call later than one that gave the new.
 #[test]
 fn wherever_a_commit_stops_the_store_recovers_whole() {
     let mut seen = String::new();
     for (call, what) in [(FlushCall::Msync, "msync"), (FlushCall::Fsync, "fsync")] {
         let calls = calls_of_the_commit(call);
         assert!(calls >= 2, "{what}: {calls} calls in a commit that flushes");
+        let mut recovered_to = Vec::new();
         for skip in 0..calls as u32 {
             let recovered = fails_at(call, skip, &format!("{what}-{skip}"));
             seen += &format!("{what} {} of {calls}: {recovered}; ", skip + 1);
+            recovered_to.push(recovered);
         }
+        assert_eq!(recovered_to[0], "old", "{what}: {recovered_to:?}");
+        assert_eq!(
+            recovered_to[calls as usize - 1],
+            "new",
+            "{what}: {recovered_to:?}"
+        );
+        assert!(
+            recovered_to
+                .windows(2)
+                .all(|w| !(w[0] == "new" && w[1] == "old")),
+            "{what}: {recovered_to:?}"
+        );
     }
     println!("recovered to: {seen}");
+}
+
+/// A tree published as a root in one step (`set_root`), with the flush behind
+/// the record failing: the record names the tree, so the reference taken for
+/// the record is the record's, whatever the publisher was told. Nothing of the
+/// tree is destroyed when the publisher lets go of it, and a reader of the
+/// process reads it whole.
+#[test]
+fn a_tree_published_as_a_root_is_the_records_though_the_flush_behind_it_failed() {
+    let temp = Scratch::new("set-root");
+    let db = big::Database::open(temp.path(), OpenMode::CreateOnly, &config()).unwrap();
+    let ws = db.start_write_session().unwrap();
+    let tree_of = |fill: u8| {
+        let mut edit = ws.start_write_transaction(big::Tree::default()).unwrap();
+        edit.upsert(b"payload", &vec![fill; 65536]).unwrap();
+        for i in 0..100 {
+            edit.upsert(format!("key{i}").as_bytes(), &[fill; 128])
+                .unwrap();
+        }
+        edit.get_tree().unwrap()
+    };
+    // a publication that goes through: its fsync calls
+    let first = tree_of(b'o');
+    let before = testing_flush_calls(FlushCall::Fsync);
+    ws.set_root_synced(0, &first, SyncMode::Fsync).unwrap();
+    let calls = (testing_flush_calls(FlushCall::Fsync) - before) as u32;
+    assert!(
+        calls >= 2,
+        "{calls} fsync calls in a publication that flushes"
+    );
+    drop(first);
+
+    let second = tree_of(b'n');
+    let objects = settled_objects(&db);
+    // its last fsync is behind the record
+    testing_fail_flush(FlushCall::Fsync, calls - 1, EIO);
+    let failed = ws.set_root_synced(0, &second, SyncMode::Fsync).unwrap_err();
+    assert!(failed.is_flush_failure(), "{failed}");
+    drop(second);
+    // nothing was destroyed: not the tree the record names, and not the one
+    // it named before (what the device holds may still name that one)
+    assert_eq!(settled_objects(&db), objects);
+    {
+        let rs = db.start_read_session().unwrap();
+        let tree = rs.get_root(0).unwrap();
+        assert_eq!(tree.get(b"payload").unwrap().unwrap(), vec![b'n'; 65536]);
+        for i in 0..100 {
+            assert_eq!(
+                tree.get(format!("key{i}").as_bytes()).unwrap().unwrap(),
+                vec![b'n'; 128]
+            );
+        }
+    }
+    drop(ws);
+    assert!(db.close().unwrap_err().is_flush_failure());
+    assert!(!big::Database::closed_cleanly(temp.path()));
 }

@@ -333,12 +333,20 @@ asked again afterwards.
 The Rust engine (`rust/sal`, `rust/psitri`) does not end a process it is a
 library of. The same failures become the store's: the commit, sync or close
 returns `Error::FlushFailed`, and so does every later commit, sync and close of
-that store, without flushing anything. Nothing more is reported durable, the
+that store, without flushing anything, and a commit or sync of another thread
+that was under way when the flush failed. Nothing more is reported durable, no
+segment the store had given up is written again, the compactor stops, the
 store is not marked closed, a read-only open refuses it, and its next
 read-write open recovers it, as after the C++ exit. The process that owns the
 store should end, with the same exit code (`sal::FLUSH_FAILURE_EXIT_CODE`).
 Readers in that process may meanwhile see the root of the commit that failed,
-if its record had been stored before the flush that failed.
+if its record had been stored before the flush that failed; that tree is kept.
+
+One flush is outside this in both engines: the `fsync` of the shutdown record
+that marks a store closed, made after everything else was flushed and closed.
+If it fails the store may stay marked open, and the next writer recovers it.
+The C++ close does not report it; the Rust close returns it as `Error::Io`,
+not as the store's failure.
 
 After a failed, unacknowledged commit, do not assume that the previous root was
 restored. Reopen may find the complete old or complete new state; an actual

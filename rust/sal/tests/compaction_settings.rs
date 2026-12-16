@@ -7,10 +7,10 @@
 //! The C++ has the same cases, but those of the wait since sealing, which
 //! is this port's so far: `libraries/sal/test/compaction_settings_tests.cpp`.
 use sal::{
-    compact_threshold_bytes, qualifies, Allocator, AllocatorSession, CompactThresholds,
-    DestroyContext, HeaderType, Object, ObjectTypeOps, OpenMode, PtrAddress, RecoveryContext,
-    Result, RuntimeConfig, SegmentHealth, StoreHealth, SyncType, GIVES_A_SEGMENT_BACK,
-    MAX_COMPACT_THRESHOLD_MB, SEGMENT_SIZE, WHOLLY_FREED_BYTES,
+    compact_threshold_bytes, qualifies, testing_fail_flush, Allocator, AllocatorSession,
+    CompactThresholds, DestroyContext, FlushCall, HeaderType, Object, ObjectTypeOps, OpenMode,
+    PtrAddress, RecoveryContext, Result, RuntimeConfig, SegmentHealth, StoreHealth, SyncType,
+    GIVES_A_SEGMENT_BACK, MAX_COMPACT_THRESHOLD_MB, SEGMENT_SIZE, WHOLLY_FREED_BYTES,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -655,6 +655,72 @@ fn a_wholly_freed_segment_comes_back_though_no_other_segment_qualifies() {
 
     ses.finish().unwrap();
     close(a);
+}
+
+/// gofractally/psitri#64: once a flush of the store has failed, a segment the
+/// compactor emptied is not given out again. What the device holds is unknown
+/// from then on and may still name what is in it. (Without the failure it
+/// comes back as soon as no read lock of that time is held, and the next
+/// writer that needs a segment takes it: the case above.)
+#[test]
+fn a_segment_the_compactor_emptied_is_not_given_out_once_a_flush_has_failed() {
+    let dir = Scratch::new("whole-flush-failed");
+    let a = open(&dir, config(32, 32), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    let mut f = fill(&a, &mut ses, 2);
+    let emptied = *f.by_segment.keys().find(|&&s| s != f.active).unwrap();
+    for object in f.by_segment.get_mut(&emptied).unwrap().drain(..) {
+        ses.release(object).unwrap();
+    }
+    ses.sync(SyncType::None, &[]).unwrap();
+    assert_eq!(
+        segments(&a)[emptied as usize].freed as u64,
+        WHOLLY_FREED_BYTES
+    );
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    // The compactor takes it; it waits for the read lock this session holds.
+    assert!(
+        eventually(|| segments(&a)[emptied as usize].flags & !PINNED == READ_ONLY | PENDING),
+        "the wholly freed segment was not taken: {:?}",
+        segments(&a)[emptied as usize]
+    );
+
+    // a flush of the store fails
+    ses.alloc(TYPE, OBJECT_BYTES as usize, &[], |_, _| {})
+        .unwrap();
+    testing_fail_flush(FlushCall::Msync, 0, 5);
+    assert!(ses
+        .sync(SyncType::MsyncSync, &[])
+        .unwrap_err()
+        .is_flush_failure());
+
+    // No read lock of that time is held any more, and a writer needs a
+    // segment: the emptied one, the lowest free, is what it would be given.
+    ses.release_read_lock();
+    let mut writer = AllocatorSession::new(&a).unwrap();
+    let mut taken = Vec::new();
+    while taken.len() < 2 {
+        let address = writer
+            .alloc(TYPE, OBJECT_BYTES as usize, &[], |_, _| {})
+            .unwrap();
+        let seg = segment_of(&a, &writer, address);
+        if !taken.contains(&seg) {
+            taken.push(seg);
+        }
+    }
+    assert!(
+        !taken.contains(&emptied),
+        "a segment given up before the flush failure was written again: {taken:?}"
+    );
+    assert_eq!(
+        segments(&a)[emptied as usize].flags & !PINNED,
+        READ_ONLY | PENDING,
+        "{:?}",
+        segments(&a)[emptied as usize]
+    );
+    assert!(bg.stop());
+    let _ = writer.finish();
+    let _ = ses.finish();
 }
 
 /// The same on a store that cannot grow, for the pass that takes the deadest

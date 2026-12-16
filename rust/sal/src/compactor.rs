@@ -78,8 +78,8 @@ impl BackgroundThreads {
         let release = self.release.stop();
         self.compactor.stop() && decay && release
     }
-    /// Whether the compactor thread has ended (it ends only when stopped, or by
-    /// a panic).
+    /// Whether the compactor thread has ended (it ends when stopped, once a
+    /// flush of the store has failed, or by a panic).
     pub fn compactor_finished(&self) -> bool {
         self.compactor.finished()
     }

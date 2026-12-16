@@ -1023,7 +1023,13 @@ impl Allocator {
     /// filesystem (`punch_hole`) while the store can still grow; this port keeps
     /// them (what the C++ does on a store that cannot grow) and reuses the
     /// segment of the lowest number first.
+    ///
+    /// Once a flush of the store has failed, no segment comes back: what the
+    /// device holds may still name what is in one the store has given up.
     fn provider_process_recycled_segments(&self, p: &mut Provider) -> Result<()> {
+        if self.flush_failure().is_some() {
+            return Ok(());
+        }
         let q = self.read_lock_queue();
         let count = self.segment_count();
         let mut segs = [0u32; 256];
@@ -2155,10 +2161,13 @@ impl Allocator {
         }
     }
     /// The outcome of one call of a flush. A failure becomes the store's (the
-    /// first one stays) and is returned as [`Error::FlushFailed`].
+    /// first one stays) and is returned as [`Error::FlushFailed`]. A call
+    /// that succeeded is the store's failure too once another thread's has
+    /// failed: a sync or a commit that was under way when the flush of
+    /// another failed does not come back as done.
     pub(crate) fn flushed(&self, operation: &'static str, outcome: Result<()>) -> Result<()> {
         let (path, os_error) = match outcome {
-            Ok(()) => return Ok(()),
+            Ok(()) => return self.check_flushes(),
             Err(Error::Io { path, source }) => (path, source.raw_os_error().unwrap_or(0)),
             Err(other) => return Err(other),
         };

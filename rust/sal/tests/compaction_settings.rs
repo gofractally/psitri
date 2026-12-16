@@ -1765,3 +1765,143 @@ fn health_and_the_compactor_agree_on_a_store_that_cannot_grow() {
     assert!(bg.stop());
     close(a);
 }
+
+// ── gofractally/psitri#69: a stop that finds the compactor inside a segment ──
+
+/// Where `objects` lie now, by segment.
+fn where_now(
+    a: &Allocator,
+    ses: &mut AllocatorSession<'_>,
+    objects: &[PtrAddress],
+) -> BTreeMap<u32, Vec<PtrAddress>> {
+    let mut by_segment: BTreeMap<u32, Vec<PtrAddress>> = BTreeMap::new();
+    for &o in objects {
+        by_segment.entry(segment_of(a, ses, o)).or_default().push(o);
+    }
+    ses.release_read_lock();
+    by_segment
+}
+
+/// A stop is obeyed between two segments, not inside one. To copy a segment
+/// the compactor takes a free one, and it gives one back when the segment it
+/// copies is empty. Stopped in between it had taken one and given none back:
+/// the next open found a free segment fewer, and the copies made so far held
+/// the place until a later pass ran to its end. A store with one free segment
+/// and no room to grow had no later pass: nothing could be compacted there
+/// and nothing removed (gofractally/psitri#69). The sequence here: one free
+/// segment, open, close at once, six times over.
+#[test]
+fn a_stop_right_after_an_open_costs_no_free_segment() {
+    let dir = Scratch::new("stop-inside-a-segment");
+    let size;
+    let objects: Vec<PtrAddress>;
+    {
+        // Nine whole segments of 64 KiB objects and the writer's own, closed
+        // with 201 in it. The first is emptied and given back: the one free
+        // segment. In each of the other eight 300 objects die: nine segments
+        // qualify (4 MiB), any two of them with a segment's worth of freed
+        // space between them.
+        let a = open(&dir, config(4, 4), OpenMode::CreateNew);
+        let mut ses = AllocatorSession::new(&a).unwrap();
+        let mut f = fill(&a, &mut ses, 9);
+        for _ in 0..200 {
+            let o = ses
+                .alloc(TYPE, OBJECT_BYTES as usize, &[], |_, _| {})
+                .unwrap();
+            assert_eq!(segment_of(&a, &ses, o), f.active);
+            f.by_segment.get_mut(&f.active).unwrap().push(o);
+        }
+        let first = *f.by_segment.keys().find(|&&seg| seg != f.active).unwrap();
+        for o in f.by_segment.remove(&first).unwrap() {
+            ses.release(o).unwrap();
+        }
+        for (&seg, held) in f.by_segment.iter_mut() {
+            if seg != f.active {
+                assert!(held.len() > 500, "{}", held.len());
+                for o in held.split_off(held.len() - 300) {
+                    ses.release(o).unwrap();
+                }
+            }
+        }
+        ses.sync(SyncType::None, &[]).unwrap();
+        ses.release_read_lock();
+        let stats = a.compact_now(WHOLLY_FREED_BYTES as u32).unwrap();
+        assert_eq!((stats.segments, stats.bytes_moved), (1, 0));
+        assert_eq!(a.health().segments_free, 1);
+        objects = f.by_segment.values().flatten().copied().collect();
+        size = a.health().store_bytes;
+        ses.finish().unwrap();
+        close(a);
+    }
+    // Opened with the size it has as its limit: it cannot grow.
+    let cfg = || RuntimeConfig {
+        max_database_size: size as i64,
+        ..config(4, 4)
+    };
+    // What the compactor can still be given: the free segments, and what the
+    // store may grow by (a close cuts free segments off the end of the file).
+    let spare = |a: &Allocator| a.health().segments_free as u64 + a.storage().room_segments;
+    let mut had = 1;
+    for round in 0..6 {
+        let a = open(&dir, cfg(), OpenMode::OpenExisting);
+        if round == 0 {
+            assert_eq!(
+                (a.health().segments_free, a.storage().room_segments),
+                (1, 0)
+            );
+        }
+        assert!(
+            spare(&a) >= had,
+            "round {round}: of {had} free segments {} are left: {:?}",
+            spare(&a),
+            a.health()
+        );
+        had = spare(&a);
+        let mut ses = AllocatorSession::new(&a).unwrap();
+        let before = where_now(&a, &mut ses, &objects);
+
+        // In every other round the stop comes with the open; in the others
+        // as soon as the compactor has copied its first object. (In round 0
+        // it must: nine segments qualify. Later, had the stops come late
+        // enough for everything to be compacted already, there is nothing
+        // left to copy, and the round is one more of the other kind.)
+        let mut bg = Allocator::start_background_threads(&a).unwrap();
+        if round % 2 == 0 {
+            let wait = Duration::from_secs(if round == 0 { 60 } else { 2 });
+            let limit = Instant::now() + wait;
+            while a.health().compactor_bytes_copied == 0 && Instant::now() < limit {
+                std::hint::spin_loop();
+            }
+        }
+        assert!(bg.stop());
+        let copied = a.health().compactor_bytes_copied > 0;
+        assert!(copied || round != 0, "{:?}", a.health());
+
+        // What it had begun it has finished: a segment holds all it held at
+        // the open, or nothing of it.
+        let mut emptied = 0;
+        for (&seg, held) in &before {
+            let still = held
+                .iter()
+                .filter(|&&o| segment_of(&a, &ses, o) == seg)
+                .count();
+            assert!(
+                still == 0 || still == held.len(),
+                "round {round}: segment {seg} is left with {still} of its {} objects",
+                held.len()
+            );
+            emptied += (still == 0) as u32;
+        }
+        ses.release_read_lock();
+        assert_eq!(emptied > 0, copied, "round {round}");
+        ses.finish().unwrap();
+        close(a);
+    }
+    // And the compactor goes on from there: the store gains a segment.
+    let a = open(&dir, cfg(), OpenMode::OpenExisting);
+    assert!(spare(&a) >= had, "{:?}", a.health());
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    assert!(eventually(|| spare(&a) >= 2), "{:?}", a.health());
+    assert!(bg.stop());
+    close(a);
+}

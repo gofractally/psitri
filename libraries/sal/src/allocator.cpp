@@ -2702,12 +2702,39 @@ namespace sal
       };  /// end try_copy_node lambda
 
       msec_timestamp src_vage(s->age_accumulator.average());
+      // A stop is obeyed before a segment is begun, not inside it. Begun, the segment
+      // is walked to its end: the segment this session took for its copies is then
+      // paid for by the one that comes back. Left in the middle, the copies made so
+      // far held a segment and nothing had come back for it: one free segment fewer
+      // for every stop that came just then, until a later pass ran to its end, and on
+      // a store with one free segment and no room there was no later pass
+      // (gofractally/psitri#69). So a stop waits for what is left of one segment's
+      // copy, and for its sync. (Nothing has been taken for this segment here: at most
+      // the promise of one, which the end of the session gives back. An error in the
+      // middle still leaves the segment partly copied, as it did.)
+      if (thread && thread->get_stop_flag().load(std::memory_order_relaxed))
+         return;
       try
       {
          while (foo < send)
          {
-            if (thread && thread->get_stop_flag().load(std::memory_order_relaxed))
-               return;
+            if (foo->size() < sizeof(alloc_header)) [[unlikely]]
+            {
+               // Not a chain of objects (a damaged segment): nothing behind this point
+               // can be found. With a size of 0 the walk stood at this header for ever;
+               // a stop ended it while the flag was read in this loop, and a close
+               // would now wait without end. What lies behind stays where it is, and
+               // the segment is set aside until a recovery rebuilds the segment
+               // states: as for an object that could not be moved, and as the Rust
+               // engine does at such a header.
+               SAL_ERROR("compact_segment: segment {}: a header of size {} at offset {}; "
+                         "the walk ends there",
+                         seg_num, foo->size(),
+                         uint64_t(reinterpret_cast<const char*>(foo) -
+                                  reinterpret_cast<const char*>(shead)));
+               left_behind = true;
+               break;
+            }
             if (foo->type() == header_type::sync_head)
                src_vage = msec_timestamp(
                    *reinterpret_cast<const sync_header*>(foo)->timestamp() / 1000);

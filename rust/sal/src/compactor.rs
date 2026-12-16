@@ -70,7 +70,8 @@ pub struct BackgroundThreads {
 }
 impl BackgroundThreads {
     /// `stop_background_threads()`: returns when the threads have ended. False
-    /// when one of them had panicked.
+    /// when one of them had panicked. The compactor finishes the segment it
+    /// is copying first, and the sync that ends it: the stop waits that long.
     pub fn stop(&mut self) -> bool {
         let decay = self.decay.stop();
         // the release thread before the compactor, as in C++ (it finishes the
@@ -603,6 +604,11 @@ fn compact_deadest_segments(
 /// An error (no room for a copy: the store filled after the room was promised)
 /// leaves the segment as it is: what was moved is moved, the rest stays, and the
 /// segment is compactable in a later pass.
+///
+/// A stop of `thread` is seen before the first object is copied and not again
+/// while the segment is walked: a segment that is begun is walked to its end.
+/// (It is seen once more only where the emptied segment waits for room in a
+/// full recycle queue.)
 pub(crate) fn compact_segment(
     alloc: &Allocator,
     ses: &mut AllocatorSession<'_>,
@@ -662,11 +668,21 @@ fn compact_segment_locked(
     let mut left_behind = false;
     let mut src_vage = s.age_average();
     let mut pos = 0usize;
+    // A stop is obeyed before a segment is begun, not inside it. Begun, the
+    // segment is walked to its end: the segment this session took for its
+    // copies is then paid for by the one that comes back. Left in the middle,
+    // the copies made so far held a segment and nothing had come back for it:
+    // one free segment fewer for every stop that came just then, until a
+    // later pass ran to its end, and on a store with one free segment and no
+    // room there was no later pass (gofractally/psitri#69). So a stop waits
+    // for what is left of one segment's copy, and for its sync. (Nothing has
+    // been taken for this segment here: at most the promise of one, which the
+    // end of the session gives back. An error in the middle still leaves the
+    // segment partly copied, as it did.)
+    if thread.is_some_and(|t| t.stopping()) {
+        return Ok(());
+    }
     while pos + AllocHeader::SIZE <= end {
-        if thread.is_some_and(|t| t.stopping()) {
-            // not walked to its end: it stays compactable
-            return Ok(());
-        }
         let header = segs.read::<AllocHeader>(base + pos);
         let size = header.size() as usize;
         if size < AllocHeader::SIZE || pos + size > SEGMENT_END_POS as usize {

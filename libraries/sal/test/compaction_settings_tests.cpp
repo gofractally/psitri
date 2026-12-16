@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <thread>
@@ -1668,4 +1669,242 @@ TEST_CASE("a writer that rolls over repeatedly on a store that has just become u
       CHECK(given <= 1);  // the one segment beyond the reserve
       CHECK(least >= sal::allocator::reserve_segments);
    }
+}
+
+// ── gofractally/psitri#69: a stop that finds the compactor inside a segment ─────────
+namespace
+{
+   // Where `objects` lie now, by segment.
+   std::map<uint32_t, std::vector<sal::ptr_address>> where_now(
+       sal::allocator& a, sal::allocator_session& ses,
+       const std::vector<sal::ptr_address>& objects)
+   {
+      std::map<uint32_t, std::vector<sal::ptr_address>> out;
+      for (auto adr : objects)
+         out[segment_of(a, ses, adr)].push_back(adr);
+      return out;
+   }
+}  // namespace
+
+// A stop is obeyed between two segments, not inside one. To copy a segment the
+// compactor takes a free one, and it gives one back when the segment it copies is
+// empty. Stopped in between it had taken one and given none back: the next open found
+// a free segment fewer, and the copies made so far held the place until a later pass
+// ran to its end. A store with one free segment and no room to grow had no later
+// pass: nothing could be compacted there and nothing removed (gofractally/psitri#69).
+// The sequence here: one free segment, open, close at once, six times over.
+TEST_CASE("a stop right after an open costs no free segment",
+          "[sal][compaction][settings][stop]")
+{
+   temp_store                    dir("stop_inside_a_segment");
+   std::vector<sal::ptr_address> objects;
+   int64_t                       limit = 0;
+   {
+      // Nine whole segments of 64 KiB objects and the writer's own, closed with 201
+      // in it. The first is emptied and comes back: the one free segment. In each of
+      // the other eight 300 objects die. (Thresholds of 32 MiB in this open: only the
+      // segment that is wholly freed is taken.)
+      sal::allocator a(dir.path, config(32, 32), false);
+      a.register_type_ops<cs_node>();
+      a.start_background_threads();
+      auto ses = a.create_session();
+      auto f   = fill(a, *ses, 9);
+      for (int i = 0; i < 200; ++i)
+      {
+         const auto adr = ses->alloc<cs_node>(object_bytes, sal::alloc_hint{});
+         REQUIRE(segment_of(a, *ses, adr) == f.active);
+         f.by_segment[f.active].push_back(adr);
+      }
+      uint32_t first = ~0u;
+      for (auto& [seg, objs] : f.by_segment)
+         if (seg != f.active && first == ~0u)
+            first = seg;
+      for (auto adr : f.by_segment[first])
+         ses->release(adr);
+      f.by_segment.erase(first);
+      for (auto& [seg, objs] : f.by_segment)
+      {
+         if (seg == f.active)
+            continue;
+         REQUIRE(objs.size() > 500);
+         for (int i = 0; i < 300; ++i)
+         {
+            ses->release(objs.back());
+            objs.pop_back();
+         }
+      }
+      ses->sync(sal::sync_type::none);
+      REQUIRE(eventually([&] {
+         const auto s = segments(a);
+         for (auto& [seg, objs] : f.by_segment)
+            if (seg != f.active && s[seg].freed < 300 * object_bytes)
+               return false;
+         return (s[first].flags & (meta::read_only | meta::pending)) == 0;
+      }));
+      CHECK(a.health().compactor_bytes_copied == 0);
+      for (auto& [seg, objs] : f.by_segment)
+         objects.insert(objects.end(), objs.begin(), objs.end());
+      // (the close cuts the free segments behind the last one in use off the file)
+      limit = int64_t(f.by_segment.rbegin()->first + 1) * int64_t(sal::segment_size);
+   }
+   // Opened with the size it has as its limit: it cannot grow. Nine segments qualify
+   // (4 MiB), any two of them with a segment's worth of freed space between them.
+   auto cfg              = config(4, 4);
+   cfg.max_database_size = limit;
+   // What the compactor can still be given: the segments that are free or ready (by
+   // their state words: with or without storage behind them), the segments it has
+   // emptied that wait in the queue for the provider thread (they outlast a close as
+   // they are, and come back when that thread runs again), and what the store may
+   // grow by (a close cuts free segments off the end of the file).
+   auto spare = [](const sal::allocator& a) {
+      int64_t n = int64_t(a.storage().growable_segments);
+      for (const auto& e : segments(a))
+         n += (e.flags & (meta::free | meta::queued | meta::pending)) != 0;
+      return n;
+   };
+   int64_t had = 1;
+   for (int round = 0; round < 6; ++round)
+   {
+      INFO("round " << round);
+      sal::allocator a(dir.path, cfg, false);
+      a.register_type_ops<cs_node>();
+      if (round == 0)
+      {
+         REQUIRE(a.storage().available_segments == 1);
+         REQUIRE(a.storage().growable_segments == 0);
+      }
+      REQUIRE(spare(a) >= had);  // no free segment was lost
+      had            = spare(a);
+      auto       ses = a.create_session();
+      const auto before = where_now(a, *ses, objects);
+
+      // In every other round the stop comes with the open; in the others as soon as
+      // the compactor has copied its first object. (In round 0 it must: nine segments
+      // qualify. Later, had the stops come late enough for everything to be compacted
+      // already, there is nothing left to copy, and the round is one more of the other
+      // kind.) The stop is the one a close makes: all the threads, in its order.
+      a.start_background_threads();
+      if (round % 2 == 0)
+      {
+         const auto until = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(round == 0 ? 60 : 2);
+         while (a.health().compactor_bytes_copied == 0 &&
+                std::chrono::steady_clock::now() < until)
+         {
+         }
+      }
+      a.stop_background_threads();
+      const bool copied = a.health().compactor_bytes_copied > 0;
+      CHECK((copied || round != 0));
+
+      // What it had begun it has finished: a segment holds all it held at the open,
+      // or nothing of it.
+      uint32_t emptied = 0;
+      for (auto& [seg, held] : before)
+      {
+         size_t still = 0;
+         for (auto adr : held)
+            still += segment_of(a, *ses, adr) == seg;
+         INFO("segment " << seg << " is left with " << still << " of its " << held.size()
+                         << " objects");
+         CHECK((still == 0 || still == held.size()));
+         emptied += still == 0;
+      }
+      CHECK((emptied > 0) == copied);
+   }
+   // And the compactor goes on from there: the store gains a segment.
+   sal::allocator a(dir.path, cfg, false);
+   a.register_type_ops<cs_node>();
+   CHECK(spare(a) >= had);
+   a.start_background_threads();
+   CHECK(eventually([&] { return spare(a) >= 2; }));
+}
+
+// The compactor goes from header to header by their sizes. At a header whose size is 0
+// (a damaged segment) it stood for ever; a stop ended that while the stop flag was read
+// before every object, and without that a close would wait without end. The walk ends
+// there instead: what lies before the header has been moved, what lies behind stays,
+// and the segment is set aside (not walked again, and not handed out until a recovery
+// rebuilds the segment states), as the Rust engine does at such a header.
+TEST_CASE("a stop is not held up by a segment whose chain of objects is broken",
+          "[sal][compaction][settings][stop][corruption]")
+{
+   temp_store     dir("stop_broken_chain");
+   sal::allocator a(dir.path, config(1, 1), false);
+   a.register_type_ops<cs_node>();
+   a.start_background_threads();
+   a.stop_compactor_thread();
+   auto ses = a.create_session();
+
+   // Three objects, then the rest of their segment filled, and a second segment
+   // filled (one segment with dead space does not hold a segment's worth by itself);
+   // a third begun.
+   const auto     first  = ses->alloc<cs_node>(object_bytes, sal::alloc_hint{});
+   const auto     broken = ses->alloc<cs_node>(object_bytes, sal::alloc_hint{});
+   const auto     last   = ses->alloc<cs_node>(object_bytes, sal::alloc_hint{});
+   const uint32_t seg    = segment_of(a, *ses, first);
+   REQUIRE(segment_of(a, *ses, broken) == seg);
+   REQUIRE(segment_of(a, *ses, last) == seg);
+   std::vector<sal::ptr_address> fill;
+   sal::ptr_address              in_second{}, in_third{};
+   uint32_t                      second = ~0u;
+   for (;;)
+   {
+      const auto     adr = ses->alloc<cs_node>(object_bytes, sal::alloc_hint{});
+      const uint32_t at  = segment_of(a, *ses, adr);
+      if (at != seg && second == ~0u)
+      {
+         second    = at;
+         in_second = adr;  // stays
+      }
+      else if (at != seg && at != second)
+      {
+         in_third = adr;
+         break;
+      }
+      else
+         fill.push_back(adr);
+   }
+   REQUIRE(fill.size() > 900);
+   // The header of the second object is zeroed: its size reads 0.
+   {
+      auto lock = ses->lock();
+      std::memset(const_cast<sal::alloc_header*>(a.resolve(broken).first), 0,
+                  sizeof(sal::alloc_header));
+   }
+   ses->sync(sal::sync_type::none);
+   for (auto adr : fill)
+      ses->release(adr);
+   // (both closed and the compactor's to take, with the fill counted as freed)
+   REQUIRE(eventually([&] {
+      const auto s    = segments(a);
+      auto       mine = [&](uint32_t n) {
+         return (s[n].flags & ~uint32_t(meta::pinned)) == meta::read_only;
+      };
+      return mine(seg) && mine(second) &&
+             uint64_t(s[seg].freed) + s[second].freed >= fill.size() * uint64_t(object_bytes);
+   }));
+
+   // The compactor takes both (1 MiB is enough). Of the first it moves the first
+   // object and sets the segment aside at the second; the other it empties.
+   a.start_background_threads();
+   REQUIRE(eventually([&] {
+      return (segments(a)[seg].flags & meta::pending) != 0 &&
+             segment_of(a, *ses, in_second) != second &&
+             a.health().compactor_bytes_copied >= 2 * uint64_t(object_bytes);
+   }));
+   CHECK(segment_of(a, *ses, first) != seg);
+   CHECK(segment_of(a, *ses, last) == seg);
+   CHECK(a.health().compactor_bytes_copied == 2 * uint64_t(object_bytes));
+
+   // The stop a close makes returns. (It is the thread's join that waited for ever.)
+   a.stop_background_threads();
+   CHECK((segments(a)[seg].flags & ~uint32_t(meta::pinned)) ==
+         (meta::read_only | meta::pending));
+   CHECK(segment_of(a, *ses, last) == seg);
+
+   ses->release(first);
+   ses->release(last);
+   ses->release(in_second);
+   ses->release(in_third);
 }

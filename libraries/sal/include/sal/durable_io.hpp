@@ -50,6 +50,17 @@ namespace sal
       checked_durable_io("msync", [&] { return ::msync(address, size, flags); });
    }
 
+   // The protection a sync puts on what it closes. A sync has stored its
+   // positions before it protects (one that closes a segment protects the
+   // footer they are kept in): after a failure the segment says the range is
+   // closed and it is not protected, and a sync asked again would find nothing
+   // to do and report success (gofractally/psitri#64). So a failed protection
+   // ends the process as a failed flush does; it is not thrown.
+   inline void durable_mprotect(void* address, std::size_t size, int protection) noexcept
+   {
+      checked_durable_io("mprotect", [&] { return ::mprotect(address, size, protection); });
+   }
+
    inline void durable_fsync(int descriptor, bool full = false) noexcept
    {
 #ifdef __APPLE__

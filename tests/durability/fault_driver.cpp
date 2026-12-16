@@ -22,7 +22,8 @@ namespace
       none,
       msync,
       fsync,
-      full
+      full,
+      mprotect
    };
    std::atomic<bool>     armed{};
    std::atomic<unsigned> calls{};
@@ -55,9 +56,10 @@ namespace
    }
    void arm(const std::string& mode, const std::string& operation, unsigned number)
    {
-      selected       = operation == "msync"   ? Operation::msync
-                       : operation == "fsync" ? Operation::fsync
-                                              : Operation::full;
+      selected       = operation == "msync"      ? Operation::msync
+                       : operation == "fsync"    ? Operation::fsync
+                       : operation == "mprotect" ? Operation::mprotect
+                                                 : Operation::full;
       permanent      = mode.starts_with("error");
       failure        = mode == "eintr"          ? EINTR
                        : mode == "error-enospc" ? ENOSPC
@@ -80,10 +82,13 @@ namespace
          throw std::runtime_error(message);
    }
    using Engine = psitri::big_engine;
-   Engine::config config(bool full = false)
+   // protect: every sync write-protects what it commits, so a commit calls
+   // mprotect (the "engine-protect" kind).
+   Engine::config config(bool full = false, bool protect = false)
    {
       Engine::config result;
       result.sync_mode                = full ? psitri::sync_mode::full : psitri::sync_mode::fsync;
+      result.write_protect_on_commit  = protect;
       result.enable_read_cache        = false;
       result.max_pinned_cache_size_mb = 0;
       result.max_database_size        = 512LL * 1024 * 1024;
@@ -96,6 +101,15 @@ extern "C" int msync(void* address, std::size_t size, int flags)
    if (inject(Operation::msync))
       return -1;
    return real(address, size, flags);
+}
+// Only the protection a sync puts on what it closes (PROT_READ): a segment that
+// is handed out again is made writable on whatever thread asks for it.
+extern "C" int mprotect(void* address, std::size_t size, int protection)
+{
+   static auto real = resolve<int (*)(void*, std::size_t, int)>("mprotect");
+   if (protection == PROT_READ && inject(Operation::mprotect))
+      return -1;
+   return real(address, size, protection);
 }
 extern "C" int fsync(int fd)
 {
@@ -243,7 +257,8 @@ int main(int argc, char** argv)
       }
       auto engineWork = [&]
       {
-         auto db     = Engine::database::open(path, psitri::open_mode::create_only, config(full));
+         auto db     = Engine::database::open(path, psitri::open_mode::create_only,
+                                              config(full, kind == "engine-protect"));
          auto writer = db->start_write_session();
          {
             auto tx = writer->start_transaction(0);

@@ -324,6 +324,22 @@ recovery record may already have reached the kernel, so such a failure cannot
 be treated as a recoverable transaction rejection. Acknowledge a durable write
 only after its configured commit returns successfully.
 
+The write protection a sync puts on what it commits (`mprotect`, with
+`write_protect_on_commit` or at the level `mprotect`) is held to the same
+contract: `EINTR` is retried, and a failure is terminal. A sync has recorded
+the range as closed before it protects and flushes it, so neither can be
+asked again afterwards.
+
+The Rust engine (`rust/sal`, `rust/psitri`) does not end a process it is a
+library of. The same failures become the store's: the commit, sync or close
+returns `Error::FlushFailed`, and so does every later commit, sync and close of
+that store, without flushing anything. Nothing more is reported durable, the
+store is not marked closed, a read-only open refuses it, and its next
+read-write open recovers it, as after the C++ exit. The process that owns the
+store should end, with the same exit code (`sal::FLUSH_FAILURE_EXIT_CODE`).
+Readers in that process may meanwhile see the root of the commit that failed,
+if its record had been stored before the flush that failed.
+
 After a failed, unacknowledged commit, do not assume that the previous root was
 restored. Reopen may find the complete old or complete new state; an actual
 storage fault can also require recovery or operator repair. Validate the store

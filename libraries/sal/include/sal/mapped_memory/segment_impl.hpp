@@ -156,11 +156,8 @@ namespace sal
             SAL_CRASH_POINT("segsync:terminal_read_only");
             uint64_t protect_size = segment_size - old_fwp_pos;
 
-            if (protects && mprotect(data + old_fwp_pos, protect_size, PROT_READ))
-            {
-               SAL_ERROR("mprotect failed: {}", strerror(errno));
-               throw std::runtime_error("mprotect failed");
-            }
+            if (protects)
+               durable_mprotect(data + old_fwp_pos, protect_size, PROT_READ);
             if (flushes)
             {
                int mode = st == sync_type::msync_async ? MS_ASYNC : MS_SYNC;
@@ -248,12 +245,8 @@ namespace sal
                                            ucc::round_up_multiple<uint64_t>(
                                                next_page_pos, system_config::os_page_size())) -
                         old_first_writable_page_pos;
-         if (protects &&
-             mprotect(data + old_first_writable_page_pos, protect_size, PROT_READ))
-         {
-            SAL_ERROR("mprotect failed: {}", strerror(errno));
-            throw std::runtime_error("mprotect failed");
-         }
+         if (protects)
+            durable_mprotect(data + old_first_writable_page_pos, protect_size, PROT_READ);
          if (flushes)
          {
             int mode = st == sync_type::msync_async ? MS_ASYNC : MS_SYNC;

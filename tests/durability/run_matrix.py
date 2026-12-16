@@ -74,8 +74,11 @@ def run(label, kind, mode, operation, number, durability):
 
 try:
     for durability in ['fsync', 'full']:
+        # engine-protect: a store that write-protects what it commits. A failed
+        # mprotect of a sync is terminal like a failed flush (gofractally/psitri#64).
         for kind, operations in [('mapping', ['msync', 'fsync']), ('block', ['fsync']),
-                                 ('engine', ['msync', 'fsync']), ('engine-thread', ['fsync'])]:
+                                 ('engine', ['msync', 'fsync']), ('engine-thread', ['fsync']),
+                                 ('engine-protect', ['mprotect'])]:
             if durability == 'full' and platform.system() == 'Darwin':
                 operations = [operation for operation in operations if operation != 'fsync'] + ['full']
                 if kind.startswith('engine'):

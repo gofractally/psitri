@@ -8,7 +8,9 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <random>
+#include <string>
 #include <system_error>
 #include <vector>
 
@@ -580,4 +582,62 @@ TEST_CASE("Block allocator reserves the blocks of what it grows by", "[block_all
    // A file larger than the address space reserved for it is refused, not mapped over
    // whatever follows the reservation.
    REQUIRE_THROWS_AS(sal::block_allocator(file, BLOCK_SIZE, 2), std::runtime_error);
+}
+
+#include <sys/wait.h>
+
+namespace
+{
+   // A child process that only waits: from its fork on it has a copy of every
+   // descriptor this process had open, as any child has between its fork and its
+   // exec. It ends when this value is destroyed.
+   struct child_with_our_descriptors
+   {
+      int   go[2] = {-1, -1};
+      pid_t pid   = -1;
+      child_with_our_descriptors()
+      {
+         REQUIRE(::pipe(go) == 0);
+         pid = ::fork();
+         REQUIRE(pid >= 0);
+         if (pid == 0)
+         {
+            ::close(go[1]);
+            char byte;
+            (void)::read(go[0], &byte, 1);  // until the parent closes its end
+            ::_exit(0);
+         }
+         ::close(go[0]);
+      }
+      ~child_with_our_descriptors()
+      {
+         ::close(go[1]);
+         int status = 0;
+         ::waitpid(pid, &status, 0);
+      }
+   };
+}  // namespace
+
+// See "A mapping given up beside a child process leaves its file unlocked": the
+// segment file's lock is a flock too, and is given up when the file is.
+TEST_CASE("A block file given up beside a child process is left unlocked",
+          "[block_allocator][lock]")
+{
+   const fs::path path =
+       fs::temp_directory_path() / ("sal_test_blocks_unlock_" + std::to_string(::getpid()) + ".dat");
+   fs::remove(path);
+   {
+      sal::block_allocator made(path, BLOCK_SIZE, MAX_BLOCKS);
+      made.alloc();
+   }
+   for (auto mode : {sal::access_mode::read_write, sal::access_mode::read_only})
+   {
+      INFO("held " << (mode == sal::access_mode::read_write ? "exclusively" : "shared"));
+      auto held = std::make_unique<sal::block_allocator>(path, BLOCK_SIZE, MAX_BLOCKS, mode);
+      child_with_our_descriptors child;
+      held.reset();  // unmapped, unlocked, closed
+      // exclusively: what the next writer asks for
+      REQUIRE_NOTHROW(sal::block_allocator(path, BLOCK_SIZE, MAX_BLOCKS));
+   }
+   fs::remove(path);
 }

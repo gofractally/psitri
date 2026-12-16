@@ -3,6 +3,7 @@
 #include <sal/mapping.hpp>
 
 #include <filesystem>
+#include <memory>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -115,4 +116,63 @@ TEST_CASE("Memory mapping basic operations", "[mapping]")
 
    // Clean up
    fs::remove(temp_path);
+}
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace
+{
+   // A child process that only waits: from its fork on it has a copy of every
+   // descriptor this process had open, as any child has between its fork and its
+   // exec. It ends when this value is destroyed.
+   struct child_with_our_descriptors
+   {
+      int   go[2] = {-1, -1};
+      pid_t pid   = -1;
+      child_with_our_descriptors()
+      {
+         REQUIRE(::pipe(go) == 0);
+         pid = ::fork();
+         REQUIRE(pid >= 0);
+         if (pid == 0)
+         {
+            ::close(go[1]);
+            char byte;
+            (void)::read(go[0], &byte, 1);  // until the parent closes its end
+            ::_exit(0);
+         }
+         ::close(go[0]);
+      }
+      ~child_with_our_descriptors()
+      {
+         ::close(go[1]);
+         int status = 0;
+         ::waitpid(pid, &status, 0);
+      }
+   };
+}  // namespace
+
+// A flock belongs to the open file, not to the descriptor: closing the descriptor
+// releases it only when no copy is left, and a child process has a copy of every
+// descriptor from its fork until its exec. A mapping that is given up while a child
+// is being started must not leave its file locked until that exec.
+TEST_CASE("A mapping given up beside a child process leaves its file unlocked", "[mapping][lock]")
+{
+   const fs::path path =
+       fs::temp_directory_path() / ("sal_test_mapping_unlock_" + std::to_string(::getpid()) + ".dat");
+   fs::remove(path);
+   {
+      sal::mapping made(path, sal::access_mode::read_write);
+      made.resize(MB);
+   }
+   for (auto mode : {sal::access_mode::read_write, sal::access_mode::read_only})
+   {
+      INFO("held " << (mode == sal::access_mode::read_write ? "exclusively" : "shared"));
+      auto held = std::make_unique<sal::mapping>(path, mode);
+      child_with_our_descriptors child;
+      held.reset();  // unmapped, unlocked, closed
+      // exclusively: what the next writer asks for
+      REQUIRE_NOTHROW(sal::mapping(path, sal::access_mode::read_write));
+   }
+   fs::remove(path);
 }

@@ -349,8 +349,6 @@ namespace sal
             ::munmap(_mapped_base, _file_size.load());
          }
          _mapped_base = nullptr;
-
-         ::close(_fd);
       }
 
       // Release the reserved address space if we had one
@@ -359,6 +357,14 @@ namespace sal
          ::munmap(_reserved_base, _reservation_size);
          _reserved_base    = nullptr;
          _reservation_size = 0;
+      }
+
+      if (_fd >= 0)
+      {
+         // Unmapped first, then unlocked, then closed. The lock is given up
+         // here and not left to the close: see sal::mapping::~mapping.
+         ::flock(_fd, LOCK_UN);
+         ::close(_fd);
       }
    }
 

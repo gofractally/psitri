@@ -115,6 +115,13 @@ namespace sal
          }
          ::munmap(p, _size);
       }
+      // The lock is given up here and not left to the close. A flock belongs to
+      // the open file, not to the descriptor, and a child process has a copy of
+      // every descriptor of this one from its fork until its exec (close-on-exec
+      // or not): while any thread is starting a child, the close alone would
+      // leave the file locked until that exec, and a store just closed could
+      // not be opened. LOCK_UN releases the lock whatever copies exist.
+      ::flock(_fd, LOCK_UN);
       ::close(_fd);
    }
 

@@ -91,7 +91,7 @@ pub use allocator_session::{AllocatorSession, RootWriter};
 pub use block_allocator::testing_refuse_address_space_above;
 pub use compactor::{
     compact_threshold_bytes, qualifies, BackgroundThreads, CompactStats, CompactThresholds,
-    DEADEST_MIN_FREED_BYTES, SEALED_NOT_KNOWN, WHOLLY_FREED_BYTES,
+    DEADEST_MIN_FREED_BYTES, GIVES_A_SEGMENT_BACK, SEALED_NOT_KNOWN, WHOLLY_FREED_BYTES,
 };
 pub use config::{RuntimeConfig, SyncType};
 pub use config::{CACHELINE_SIZE, MAX_COMPACT_THRESHOLD_MB, SEGMENT_SIZE};

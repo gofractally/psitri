@@ -9,8 +9,8 @@
 use sal::{
     compact_threshold_bytes, qualifies, Allocator, AllocatorSession, CompactThresholds,
     DestroyContext, HeaderType, Object, ObjectTypeOps, OpenMode, PtrAddress, RecoveryContext,
-    Result, RuntimeConfig, SegmentHealth, StoreHealth, SyncType, MAX_COMPACT_THRESHOLD_MB,
-    SEGMENT_SIZE, WHOLLY_FREED_BYTES,
+    Result, RuntimeConfig, SegmentHealth, StoreHealth, SyncType, GIVES_A_SEGMENT_BACK,
+    MAX_COMPACT_THRESHOLD_MB, SEGMENT_SIZE, WHOLLY_FREED_BYTES,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -596,6 +596,139 @@ fn the_largest_threshold_takes_only_a_segment_that_is_wholly_freed() {
     close(a);
 }
 
+/// gofractally/psitri#67: one segment with nothing live in it passes the gate
+/// of a pass by itself. It holds what a segment gives back, which is the
+/// segment less its footer and not the segment size: compared with the
+/// segment size it waited until a second segment of its kind qualified.
+#[test]
+fn a_wholly_freed_segment_comes_back_though_no_other_segment_qualifies() {
+    assert_eq!(GIVES_A_SEGMENT_BACK, WHOLLY_FREED_BYTES);
+    assert_eq!(GIVES_A_SEGMENT_BACK, SEGMENT_SIZE - 64);
+    let dir = Scratch::new("whole-alone");
+    let a = open(&dir, config(32, 32), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    let mut f = fill(&a, &mut ses, 3);
+    let segs: Vec<u32> = f
+        .by_segment
+        .keys()
+        .copied()
+        .filter(|&s| s != f.active)
+        .collect();
+    assert_eq!(segs.len(), 3);
+    // one wholly freed, one with a single object left, one untouched
+    for (i, seg) in segs.iter().take(2).enumerate() {
+        let objects = f.by_segment.get_mut(seg).unwrap();
+        while objects.len() > i {
+            ses.release(objects.pop().unwrap()).unwrap();
+        }
+    }
+    ses.sync(SyncType::None, &[]).unwrap();
+    let s = segments(&a);
+    assert_eq!(s[segs[0] as usize].freed as u64, WHOLLY_FREED_BYTES);
+    assert_eq!(
+        s[segs[1] as usize].freed as u64,
+        WHOLLY_FREED_BYTES - OBJECT_BYTES as u64
+    );
+    assert_eq!(through_reader(&a).segments_compactable, 1);
+    assert_eq!(count_qualifying(&a), 1);
+
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    // it comes back (its state is no longer read-only alone)
+    assert!(
+        eventually(|| segments(&a)[segs[0] as usize].flags & !PINNED != READ_ONLY),
+        "the one wholly freed segment was left: {:?}",
+        segments(&a)[segs[0] as usize]
+    );
+    assert!(bg.stop());
+    assert!(none_moved(&a, &ses, &f, segs[1]));
+    assert!(none_moved(&a, &ses, &f, segs[2]));
+    assert_eq!(a.health().compactor_bytes_copied, 0); // nothing was live in it
+
+    ses.finish().unwrap();
+    close(a);
+}
+
+/// The same on a store that cannot grow, for the pass that takes the deadest
+/// segments whatever the thresholds are: its gate is the same one. The
+/// thresholds are above their range here (33 MiB, which a configuration given
+/// at open can hold): by them nothing qualifies, so the threshold passes,
+/// which would take the segment first, take nothing.
+#[test]
+fn on_a_store_that_cannot_grow_a_wholly_freed_segment_comes_back_by_itself() {
+    let dir = Scratch::new("whole-alone-full");
+    let size;
+    let emptied;
+    {
+        // Three whole segments and the writer's; the first emptied.
+        let a = open(&dir, config(32, 32), OpenMode::CreateNew);
+        let mut ses = AllocatorSession::new(&a).unwrap();
+        let mut f = fill(&a, &mut ses, 3);
+        emptied = *f.by_segment.keys().find(|&&s| s != f.active).unwrap();
+        // The writer's own segment is filled as the others are: left with
+        // one object in it, the rest of it would count as freed once the
+        // close has sealed it, and it would qualify beside the emptied one.
+        let full = f.by_segment[&emptied].len();
+        while f.by_segment[&f.active].len() < full {
+            let address = ses
+                .alloc(TYPE, OBJECT_BYTES as usize, &[], |_, _| {})
+                .unwrap();
+            assert_eq!(segment_of(&a, &ses, address), f.active);
+            f.by_segment.get_mut(&f.active).unwrap().push(address);
+        }
+        for o in std::mem::take(f.by_segment.get_mut(&emptied).unwrap()) {
+            ses.release(o).unwrap();
+        }
+        ses.sync(SyncType::None, &[]).unwrap();
+        assert_eq!(
+            segments(&a)[emptied as usize].freed as u64,
+            WHOLLY_FREED_BYTES
+        );
+        size = a.health().store_bytes;
+        ses.finish().unwrap();
+        close(a);
+    }
+    // Opened again with the size it has as its limit: it cannot grow.
+    let cfg = RuntimeConfig {
+        max_database_size: size as i64,
+        ..config(33, 33)
+    };
+    let a = open(&dir, cfg, OpenMode::OpenExisting);
+    assert_eq!(a.storage().room_segments, 0);
+    let s = segments(&a);
+    assert_eq!(s[emptied as usize].freed as u64, WHOLLY_FREED_BYTES);
+    assert_eq!(s[emptied as usize].flags & !PINNED, READ_ONLY);
+    // the emptied segment is the only one the compactor may take that
+    // qualifies (what the others have freed is the end no object fitted in:
+    // under the 64 KiB a full store asks for), and by the thresholds not
+    // even it does
+    let t = a.compact_thresholds_now();
+    assert_eq!(t.unpinned_bytes, 33 * MIB);
+    assert_eq!(count_qualifying(&a), 1, "{s:?}");
+    assert_eq!(through_reader(&a).segments_compactable, 1);
+    let by_threshold = t.for_threshold_pass();
+    assert!(!qualifies(
+        emptied,
+        s[emptied as usize].freed,
+        s[emptied as usize].flags,
+        0,
+        0,
+        &by_threshold
+    ));
+
+    let free_before = a.health().segments_free;
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+    assert!(
+        eventually(|| segments(&a)[emptied as usize].flags & !PINNED != READ_ONLY),
+        "the one wholly freed segment was left: {:?}",
+        segments(&a)[emptied as usize]
+    );
+    assert!(eventually(|| a.health().segments_free > free_before));
+    assert!(bg.stop());
+    assert_eq!(a.health().compactor_bytes_copied, 0);
+    assert_eq!(a.health().store_bytes, size);
+    close(a);
+}
+
 /// The unpinned threshold pass's lists over the segments as they are, as the
 /// pass makes them: scanned by number, of the segments that qualify the 8
 /// youngest (by virtual age; of two of one age the one scanned first) and the
@@ -705,9 +838,17 @@ fn the_threshold_pass_counts_the_freed_space_of_the_segments_it_moves() {
     assert_eq!(a.health().segments_compactable, 10);
     let scan = threshold_scan(&a);
     assert_eq!(scan.youngest, young);
-    assert!(scan.entered >= SEGMENT_SIZE, "{}", scan.entered);
-    assert!(scan.youngest_hold < SEGMENT_SIZE, "{}", scan.youngest_hold);
-    assert!(scan.deadest_hold < SEGMENT_SIZE, "{}", scan.deadest_hold);
+    assert!(scan.entered >= GIVES_A_SEGMENT_BACK, "{}", scan.entered);
+    assert!(
+        scan.youngest_hold < GIVES_A_SEGMENT_BACK,
+        "{}",
+        scan.youngest_hold
+    );
+    assert!(
+        scan.deadest_hold < GIVES_A_SEGMENT_BACK,
+        "{}",
+        scan.deadest_hold
+    );
 
     // Nothing is moved, pass after pass.
     let mut bg = Allocator::start_background_threads(&a).unwrap();
@@ -729,7 +870,11 @@ fn the_threshold_pass_counts_the_freed_space_of_the_segments_it_moves() {
     ses.sync(SyncType::None, &[]).unwrap();
     let scan = threshold_scan(&a);
     assert_eq!(scan.youngest, young);
-    assert!(scan.youngest_hold >= SEGMENT_SIZE, "{}", scan.youngest_hold);
+    assert!(
+        scan.youngest_hold >= GIVES_A_SEGMENT_BACK,
+        "{}",
+        scan.youngest_hold
+    );
     let live_in_young: u64 = young
         .iter()
         .map(|s| f.by_segment[s].len() as u64 * OBJECT_BYTES as u64)
@@ -786,8 +931,16 @@ fn when_the_youngest_do_not_hold_a_segment_the_deadest_that_do_are_moved() {
     assert_eq!(a.health().segments_compactable, 10);
     let scan = threshold_scan(&a);
     assert_eq!(scan.youngest, young);
-    assert!(scan.youngest_hold < SEGMENT_SIZE, "{}", scan.youngest_hold);
-    assert!(scan.deadest_hold >= SEGMENT_SIZE, "{}", scan.deadest_hold);
+    assert!(
+        scan.youngest_hold < GIVES_A_SEGMENT_BACK,
+        "{}",
+        scan.youngest_hold
+    );
+    assert!(
+        scan.deadest_hold >= GIVES_A_SEGMENT_BACK,
+        "{}",
+        scan.deadest_hold
+    );
     assert_eq!(scan.deadest.len(), 8);
     let mut first_two = scan.deadest[..2].to_vec();
     first_two.sort_unstable();

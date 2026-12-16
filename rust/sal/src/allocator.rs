@@ -1428,7 +1428,10 @@ impl Allocator {
     /// copies nothing for less than a segment back, and where the youngest do
     /// not hold a segment what is deader does not wait behind them. (Where
     /// they do hold one they go first, at any threshold, and of the deadest
-    /// the whole list is moved, not as many as make up a segment.)
+    /// the whole list is moved, not as many as make up a segment.) A whole
+    /// segment of freed space is what one segment holds, the segment less its
+    /// footer ([`crate::compactor::GIVES_A_SEGMENT_BACK`]): one segment with
+    /// nothing live in it is enough by itself.
     pub fn set_compact_thresholds(&self, unpinned_mb: u32, pinned_mb: u32) -> Result<()> {
         use crate::config::{RuntimeConfig as C, MAX_COMPACT_THRESHOLD_MB as MOST};
         if self.read_only() {

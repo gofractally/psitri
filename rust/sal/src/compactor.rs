@@ -462,6 +462,16 @@ fn keep_largest(list: &mut Vec<Listed>, n: usize, entry: Listed) {
 fn held(list: &[Listed]) -> u64 {
     list.iter().map(|l| l.freed).sum()
 }
+/// The gate of a pass (C++ `gives_a_segment_back`): the freed space the
+/// segments it moves must hold between them for the move to give one whole
+/// segment back. That is what one segment holds, the segment less its footer,
+/// and not the segment size: n segments that hold this much freed space
+/// have at most n - 1 segments of live data to be copied, and a segment
+/// with nothing live in it holds exactly this much and no more. (Compared
+/// with the segment size, one wholly freed segment never passed the gate
+/// alone: it waited, 32 MiB of the file, until a second segment of its kind
+/// qualified. gofractally/psitri#67)
+pub const GIVES_A_SEGMENT_BACK: u64 = WHOLLY_FREED_BYTES;
 
 /// `compact_pinned_segment` (`pinned`, n = 16) or `compact_unpinned_segment`
 /// (the others, n = 8): which segments of one kind are compacted in a pass,
@@ -518,9 +528,9 @@ fn compact_threshold_pass(
     }
     // (the deadest n hold at least what the youngest n hold: the gate is shut
     // exactly when no n qualifying segments give a segment back)
-    let moved = if held(&youngest) >= SEGMENT_SIZE {
+    let moved = if held(&youngest) >= GIVES_A_SEGMENT_BACK {
         &youngest
-    } else if held(&deadest) >= SEGMENT_SIZE {
+    } else if held(&deadest) >= GIVES_A_SEGMENT_BACK {
         &deadest
     } else {
         return Ok(false);
@@ -539,7 +549,8 @@ fn compact_threshold_pass(
 /// short, not write volume, and the thresholds do not apply. The deadest
 /// segments are taken, whatever they are, as long as moving them gives back at
 /// least one whole segment: the 64 deadest must hold a segment's worth of dead
-/// space between them.
+/// space between them ([`GIVES_A_SEGMENT_BACK`]: what one segment holds, so
+/// one with nothing live in it is enough).
 fn compact_deadest_segments(
     alloc: &Allocator,
     ses: &mut AllocatorSession<'_>,
@@ -562,7 +573,7 @@ fn compact_deadest_segments(
         .collect();
     dead.sort_unstable_by_key(|d| core::cmp::Reverse(d.0));
     dead.truncate(MOST);
-    if dead.iter().map(|&(freed, _)| freed as u64).sum::<u64>() < SEGMENT_SIZE {
+    if dead.iter().map(|&(freed, _)| freed as u64).sum::<u64>() < GIVES_A_SEGMENT_BACK {
         return Ok(());
     }
     // (asked last: it asks the filesystem how full it is; `_grow_refused` in C++)

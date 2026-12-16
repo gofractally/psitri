@@ -211,6 +211,12 @@ fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
     let mut stats = CompactStats::default();
     let mut promoted = crate::read_cache::PromoteStats::default();
     while thread.yield_for(Duration::ZERO) {
+        // A flush of the store has failed: nothing more of it is flushed, so
+        // nothing this thread moved could be given back. It stops; the owner
+        // ends the process ([`crate::Error::FlushFailed`]).
+        if alloc.flush_failure().is_some() {
+            break;
+        }
         // The read cache, when it is on: what the sessions queued is moved
         // before and after a compaction, as in the C++ loop. Off: nothing of
         // it is done.

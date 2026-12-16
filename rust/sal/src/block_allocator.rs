@@ -8,7 +8,7 @@
 //! The exclusive `flock` is the writer's lock on the store.
 
 use crate::error::{Error, Result};
-use crate::mapping::{flock_exclusive, fsync_file, MemRegion};
+use crate::mapping::{flock_exclusive, flush_call, fsync_file, FlushCall, MemRegion};
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::fs::File;
@@ -314,19 +314,24 @@ impl BlockAllocator {
         // SAFETY: mprotect inside this value's own mapping; the pages made
         // read-only hold synced objects, which are never written again (a session
         // modifies only what lies at or after the segment's `_first_write_pos`).
-        if unsafe { libc::mprotect(self.base.add(offset) as *mut _, len, prot) } != 0 {
-            return Err(Error::io(&self.path, std::io::Error::last_os_error()));
+        let ask = || unsafe { libc::mprotect(self.base.add(offset) as *mut _, len, prot) };
+        if writable {
+            // (a segment handed out again: not part of a flush)
+            if ask() != 0 {
+                return Err(Error::io(&self.path, std::io::Error::last_os_error()));
+            }
+            return Ok(());
         }
-        Ok(())
+        flush_call(&self.path, FlushCall::Mprotect, ask)
     }
-    /// `msync(MS_SYNC)` over `[offset, offset + len)`.
+    /// `msync(MS_SYNC)` over `[offset, offset + len)`, asked again while it is
+    /// interrupted (C++ `durable_msync`).
     pub(crate) fn msync(&self, offset: usize, len: usize) -> Result<()> {
         assert!(offset + len <= self.file_size());
-        // SAFETY: msync inside this value's own mapping.
-        if unsafe { libc::msync(self.base.add(offset) as *mut _, len, libc::MS_SYNC) } != 0 {
-            return Err(Error::io(&self.path, std::io::Error::last_os_error()));
-        }
-        Ok(())
+        flush_call(&self.path, FlushCall::Msync, || {
+            // SAFETY: msync inside this value's own mapping.
+            unsafe { libc::msync(self.base.add(offset) as *mut _, len, libc::MS_SYNC) }
+        })
     }
     /// `fsync` (`F_FULLFSYNC` when `full`).
     pub(crate) fn fsync(&self, full: bool) -> Result<()> {

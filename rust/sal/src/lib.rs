@@ -96,7 +96,7 @@ pub use compactor::{
 pub use config::{RuntimeConfig, SyncType};
 pub use config::{CACHELINE_SIZE, MAX_COMPACT_THRESHOLD_MB, SEGMENT_SIZE};
 pub use control_block::{ControlBlock, ControlBlockData};
-pub use error::{Error, Result, StorageBound, StorageFull};
+pub use error::{Error, Result, StorageBound, StorageFull, FLUSH_FAILURE_EXIT_CODE};
 pub use health::{
     HealthLimitKind, HealthReader, SegmentHealth, SessionOperation, StoreHealth,
     SESSION_OPERATION_COUNT, SESSION_OPERATION_NAMES,
@@ -104,6 +104,8 @@ pub use health::{
 pub use location::Location;
 pub use mapped_memory::cache_difficulty::CacheTotals;
 pub use mapping::{store_lock_held, wait_store_unlocked};
+#[doc(hidden)]
+pub use mapping::{testing_fail_flush, testing_flush_calls, FlushCall};
 pub use numbers::{PtrAddress, NULL_PTR_ADDRESS};
 pub use read_cache::PromoteStats;
 pub use recovery::{RecoveryHooks, RecoveryStats};

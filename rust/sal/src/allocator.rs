@@ -279,7 +279,17 @@ struct ReadWrite {
     commit_flushes: AtomicU64,
     /// `_last_reservation_error`: its errno.
     last_reservation_error: core::sync::atomic::AtomicI32,
+    /// The first flush of this store that failed
+    /// ([`Allocator::flush_failure`]): set once, never cleared.
+    flush_failed: std::sync::OnceLock<FlushFailure>,
     closed: bool,
+}
+
+/// What [`Error::FlushFailed`] is made of.
+struct FlushFailure {
+    operation: &'static str,
+    path: std::path::PathBuf,
+    os_error: i32,
 }
 
 /// What the C++ keeps in `mapped_memory::segment_provider` and its provider
@@ -773,6 +783,7 @@ impl Allocator {
                 cache_restart: AtomicBool::new(false),
                 commit_flushes: AtomicU64::new(0),
                 last_reservation_error: core::sync::atomic::AtomicI32::new(0),
+                flush_failed: std::sync::OnceLock::new(),
                 closed: false,
             })),
         };
@@ -2120,18 +2131,62 @@ impl Allocator {
         }
     }
 
+    /// The flush failure this store stopped at ([`Error::FlushFailed`]), if a
+    /// flush of it has failed: an `msync`, an `fsync` or the `mprotect` of a
+    /// sync, of a commit, a sync or the close. The first one stays; every
+    /// later sync, commit and close returns it again and flushes nothing.
+    /// C++ ends the process at the same failure (`sal::fail_durable_io`).
+    pub fn flush_failure(&self) -> Option<Error> {
+        let Files::ReadWrite(rw) = &self.files else {
+            return None;
+        };
+        rw.flush_failed.get().map(|first| Error::FlushFailed {
+            operation: first.operation,
+            path: first.path.clone(),
+            os_error: first.os_error,
+        })
+    }
+    /// Before anything that flushes, or that says something is durable:
+    /// refused once a flush has failed.
+    pub(crate) fn check_flushes(&self) -> Result<()> {
+        match self.flush_failure() {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }
+    }
+    /// The outcome of one call of a flush. A failure becomes the store's (the
+    /// first one stays) and is returned as [`Error::FlushFailed`].
+    pub(crate) fn flushed(&self, operation: &'static str, outcome: Result<()>) -> Result<()> {
+        let (path, os_error) = match outcome {
+            Ok(()) => return Ok(()),
+            Err(Error::Io { path, source }) => (path, source.raw_os_error().unwrap_or(0)),
+            Err(other) => return Err(other),
+        };
+        let _ = self.rw().flush_failed.set(FlushFailure {
+            operation,
+            path,
+            os_error,
+        });
+        self.check_flushes()
+    }
+
     /// `allocator::sync(st)`: the commit's flush of what is not per session. The
     /// segment file's `fsync` for `fsync` and above, and the roots file.
     pub(crate) fn sync_roots_and_data(&self, st: SyncType) -> Result<()> {
+        // (whatever the level: after a failed flush no commit goes through)
+        self.check_flushes()?;
         if st < SyncType::MsyncSync {
             return Ok(());
         }
         let rw = self.rw();
         rw.commit_flushes.fetch_add(1, Relaxed);
         if st >= SyncType::Fsync {
-            rw.segs.fsync(false)?;
+            self.flushed("fsync of the segment file", rw.segs.fsync(false))?;
         }
-        rw.roots.sync(st == SyncType::Full)
+        self.flushed(
+            "sync of the roots file",
+            rw.roots.sync(st == SyncType::Full),
+        )
     }
 
     // ── deferred releases ───────────────────────────────────────────────────
@@ -2223,6 +2278,9 @@ impl Allocator {
         if self.read_only() || self.rw().closed {
             return Ok(());
         }
+        // A store whose flush failed is not closed: it stays as a process that
+        // died would leave it, and its next read-write open recovers it.
+        self.check_flushes()?;
         if self.rw().sessions.load(Relaxed) != 0 {
             return Err(Error::InvalidArgument(
                 "a session outlived its allocator's close".into(),
@@ -2270,12 +2328,15 @@ impl Allocator {
         let st = SyncType::from_raw(self.rw().cfg.sync_mode).unwrap_or(SyncType::None);
         if st >= SyncType::Fsync {
             let full = st == SyncType::Full;
-            self.ptrs.sync(full)?;
             let rw = self.rw();
-            rw.iref.sync(full)?;
-            rw.header.sync(full)?;
-            rw.segs.sync(full)?;
-            rw.roots.sync(full)?;
+            let control_state = self
+                .ptrs
+                .sync(full)
+                .and_then(|()| rw.iref.sync(full))
+                .and_then(|()| rw.header.sync(full))
+                .and_then(|()| rw.segs.sync(full))
+                .and_then(|()| rw.roots.sync(full));
+            self.flushed("sync of the store's files at close", control_state)?;
         }
         self.rw_mut().closed = true;
         Ok(())

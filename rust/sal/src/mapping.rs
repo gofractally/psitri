@@ -363,17 +363,16 @@ impl MappingRw {
     }
     /// `mapping::sync`: `msync(MS_SYNC)` and `fsync` (`F_FULLFSYNC` when `full`).
     pub(crate) fn sync(&self, full: bool) -> Result<()> {
-        // SAFETY: msync over this value's own mapping.
-        if unsafe {
-            libc::msync(
-                self.region.ptr() as *mut _,
-                self.region.len(),
-                libc::MS_SYNC,
-            )
-        } != 0
-        {
-            return Err(Error::io(&self.path, std::io::Error::last_os_error()));
-        }
+        flush_call(&self.path, FlushCall::Msync, || {
+            // SAFETY: msync over this value's own mapping.
+            unsafe {
+                libc::msync(
+                    self.region.ptr() as *mut _,
+                    self.region.len(),
+                    libc::MS_SYNC,
+                )
+            }
+        })?;
         fsync_file(&self.file, &self.path, full)
     }
 }
@@ -384,28 +383,98 @@ impl Drop for MappingRw {
     }
 }
 
+/// The calls a flush is made of: what a test can make fail
+/// ([`testing_fail_flush`]). `F_FULLFSYNC` counts as an `fsync`; `Mprotect`
+/// is the protection a sync puts on what it closes.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlushCall {
+    Msync,
+    Fsync,
+    Mprotect,
+}
+
+thread_local! {
+    /// The call to fail, how many of its kind go through first, and the errno.
+    static TESTING_FLUSH_FAULT: core::cell::Cell<Option<(FlushCall, u32, i32)>> =
+        const { core::cell::Cell::new(None) };
+    /// Calls of each kind this thread has made, a failed one included.
+    static TESTING_FLUSH_CALLS: core::cell::Cell<[u64; 3]> =
+        const { core::cell::Cell::new([0; 3]) };
+}
+/// [testing] On the calling thread: once `skip` more calls of `call` have gone
+/// through, the next one fails with `errno`, once, without the system being
+/// asked. (The C++ tests put their own `msync` and `fsync` in front of the
+/// system's: `tests/durability/fault_driver.cpp`.)
+#[doc(hidden)]
+pub fn testing_fail_flush(call: FlushCall, skip: u32, errno: i32) {
+    TESTING_FLUSH_FAULT.with(|fault| fault.set(Some((call, skip, errno))));
+}
+/// [testing] How many calls of `call` the calling thread has made so far.
+#[doc(hidden)]
+pub fn testing_flush_calls(call: FlushCall) -> u64 {
+    TESTING_FLUSH_CALLS.with(|calls| calls.get()[call as usize])
+}
+/// Counts the call, and answers with the errno a test asked for it.
+fn testing_fault(call: FlushCall) -> Option<i32> {
+    TESTING_FLUSH_CALLS.with(|calls| {
+        let mut made = calls.get();
+        made[call as usize] += 1;
+        calls.set(made);
+    });
+    TESTING_FLUSH_FAULT.with(|fault| match fault.get() {
+        Some((wanted, 0, errno)) if wanted == call => {
+            fault.set(None);
+            Some(errno)
+        }
+        Some((wanted, skip, errno)) if wanted == call => {
+            fault.set(Some((wanted, skip - 1, errno)));
+            None
+        }
+        _ => None,
+    })
+}
+
+/// One call of a flush (`ask` returns what the system call returned), asked
+/// again while it is interrupted: C++ `checked_durable_io`. Any other failure
+/// is returned; whoever flushes for a sync or a commit makes it the store's
+/// ([`crate::Allocator::flush_failure`]).
+pub(crate) fn flush_call(
+    path: &Path,
+    call: FlushCall,
+    mut ask: impl FnMut() -> libc::c_int,
+) -> Result<()> {
+    loop {
+        let err = match testing_fault(call) {
+            Some(errno) => std::io::Error::from_raw_os_error(errno),
+            None => {
+                if ask() == 0 {
+                    return Ok(());
+                }
+                std::io::Error::last_os_error()
+            }
+        };
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(Error::io(path, err));
+        }
+    }
+}
+
 /// `durable_fsync`.
 pub(crate) fn fsync_file(file: &File, path: &Path, full: bool) -> Result<()> {
     #[cfg(target_os = "macos")]
     if full {
-        // SAFETY: fcntl on a descriptor the caller owns.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } != 0 {
-            return Err(Error::io(path, std::io::Error::last_os_error()));
-        }
-        return Ok(());
+        return flush_call(path, FlushCall::Fsync, || {
+            // SAFETY: fcntl on a descriptor the caller owns.
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) }
+        });
     }
     let _ = full;
     // `fsync(2)`, as the C++ `durable_fsync` calls it: not `File::sync_all`, which
     // on macOS is `F_FULLFSYNC` (a flush of the drive's cache, an order of
     // magnitude slower, and what `sync_type::full` is for).
-    loop {
+    flush_call(path, FlushCall::Fsync, || {
         // SAFETY: fsync on a descriptor the caller owns.
-        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(Error::io(path, err));
-        }
-    }
+        unsafe { libc::fsync(file.as_raw_fd()) }
+    })
 }

@@ -1242,18 +1242,29 @@ impl<'a> AllocatorSession<'a> {
         let offset = seg as usize * SEGMENT_SIZE as usize + from as usize;
         let segs = self.sega.segs_file();
         if protects {
-            segs.protect(offset, len, false)?;
+            self.sega
+                .flushed("mprotect of a sync", segs.protect(offset, len, false))?;
             self.sega.set_protected();
         }
         if st.flushes_pages() {
-            segs.msync(offset, len)?;
+            self.sega
+                .flushed("msync of a sync", segs.msync(offset, len))?;
         }
         Ok(())
     }
 
     /// `mapped_memory::segment::sync`. Returns the bytes made read-only (or the
     /// size of a marker header that made none).
+    ///
+    /// The positions are stored before the range is protected and flushed (a
+    /// sync that closes the segment protects and flushes its footer, where
+    /// they are kept). So a failed flush leaves a range that says it is
+    /// synced and is not: that failure is the store's from then on
+    /// ([`Allocator::flush_failure`]), and no sync is tried again, here or
+    /// anywhere (gofractally/psitri#64: a second sync found nothing new and
+    /// reported success).
     fn segment_sync(&mut self, seg: u32, st: SyncType, user_data: &[u8]) -> Result<u64> {
+        self.sega.check_flushes()?;
         let s = self.sega.segment(seg);
         let page = os_page_size() as u32;
         let alloc_pos = s.alloc_pos();
@@ -1291,9 +1302,12 @@ impl<'a> AllocatorSession<'a> {
                 self.count_allocated(GRAIN);
                 if st.flushes_pages() {
                     let page_pos = alloc_pos & !(page - 1);
-                    self.sega.segs_file().msync(
-                        seg as usize * SEGMENT_SIZE as usize + page_pos as usize,
-                        page as usize,
+                    self.sega.flushed(
+                        "msync of a sync",
+                        self.sega.segs_file().msync(
+                            seg as usize * SEGMENT_SIZE as usize + page_pos as usize,
+                            page as usize,
+                        ),
                     )?;
                 }
                 return Ok(GRAIN as u64);

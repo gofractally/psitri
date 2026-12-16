@@ -48,7 +48,28 @@ pub enum Error {
     /// An argument outside the contract (a key longer than 1,024 bytes, a root index
     /// beyond 1,023).
     InvalidArgument(String),
+    /// A flush of the store failed: `operation` (an `msync`, an `fsync`, the
+    /// `mprotect` of a sync) on `path` with `os_error`. What the device holds
+    /// is unknown from then on, and asking again proves nothing (after a
+    /// failed write-back the system may answer the next flush with success
+    /// and write nothing). The C++ engine ends the process there
+    /// (`sal::fail_durable_io`, exit code 74). This one does not end a
+    /// process it is a library of: the failure becomes the store's
+    /// ([`crate::Allocator::flush_failure`]). Every sync, commit and close of
+    /// the store after it returns this same error without flushing anything,
+    /// nothing more is reported durable, and the store is not marked closed,
+    /// so its next read-write open recovers it. Whoever owns the process
+    /// should end it ([`FLUSH_FAILURE_EXIT_CODE`]).
+    FlushFailed {
+        operation: &'static str,
+        path: PathBuf,
+        os_error: i32,
+    },
 }
+
+/// C++ `sal::durable_io_failure_exit_code`: what a process ends with when a
+/// flush of its store failed ([`Error::FlushFailed`]).
+pub const FLUSH_FAILURE_EXIT_CODE: i32 = 74;
 
 /// C++ `storage_full::bound`: which limit refused a write, or is the one in
 /// force ([`crate::StorageUsage::bound`]).
@@ -111,6 +132,11 @@ impl Error {
             source,
         }
     }
+    /// Whether this is the store's flush failure ([`Error::FlushFailed`]):
+    /// the one error after which the process should end.
+    pub fn is_flush_failure(&self) -> bool {
+        matches!(self, Error::FlushFailed { .. })
+    }
 }
 
 impl fmt::Display for Error {
@@ -147,6 +173,14 @@ impl fmt::Display for Error {
                 write!(f, "sal: an object cannot have more than 262,080 references")
             }
             Error::InvalidArgument(what) => write!(f, "sal: invalid argument: {what}"),
+            Error::FlushFailed { operation, path, os_error } => write!(
+                f,
+                "sal: durability failure: {operation} of {} failed ({}); what the device holds \
+                 is unknown, nothing more of this store is flushed or reported durable, and its \
+                 next read-write open recovers it",
+                path.display(),
+                io::Error::from_raw_os_error(*os_error)
+            ),
         }
     }
 }

@@ -417,8 +417,9 @@ session that needs a segment it did not announce (the engine's writes announce w
 they need; a program that uses the allocator directly may not) is given one by the same
 rule as an announced write, or `storage_full`. On a store that cannot grow the compactor takes the deadest segments
 whatever the configured thresholds, as long as the 64 deadest hold a whole segment of
-dead space between them; a segment with nothing live in it comes back without needing
-any room.
+dead space between them (what one segment holds: 32 MiB less its 64-byte footer, so one
+segment with nothing live in it is enough by itself); a segment with nothing live in it
+comes back without needing any room.
 
 **What is guaranteed on a store that cannot grow**
 

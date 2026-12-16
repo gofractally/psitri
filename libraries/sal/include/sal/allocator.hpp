@@ -1047,7 +1047,10 @@ namespace sal
        * those do, else none. So a low threshold copies nothing for less than a segment
        * back, and where the youngest do not hold a segment what is deader does not wait
        * behind them. (Where they do hold one they go first, at any threshold, and of
-       * the deadest the whole list is moved, not as many as make up a segment.)
+       * the deadest the whole list is moved, not as many as make up a segment.) A
+       * whole segment of freed space is what one segment holds, the segment less its
+       * footer (sal::gives_a_segment_back): one segment with nothing live in it is
+       * enough by itself.
        */
       void set_compact_thresholds(uint32_t unpinned_mb, uint32_t pinned_mb);
       /// The thresholds in force, as configured (MiB).

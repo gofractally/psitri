@@ -335,10 +335,10 @@ namespace sal
          choice moved() const
          {
             const uint64_t young = held(_youngest, _youngest_count);
-            if (young >= segment_size)
+            if (young >= gives_a_segment_back)
                return {&_youngest, _youngest_count, young};
             const uint64_t dead = held(_deadest, _deadest_count);
-            if (dead >= segment_size)
+            if (dead >= gives_a_segment_back)
                return {&_deadest, _deadest_count, dead};
             return {nullptr, 0, dead};
          }
@@ -2098,7 +2098,8 @@ namespace sal
     * configured thresholds (how dead a segment must be to be worth moving) do not apply.
     * Take the deadest segments, whatever they are, as long as moving them gives back at
     * least one whole segment: the 64 deadest must hold a segment's worth of dead space
-    * between them. Their live parts go into the compactor's own segments one after
+    * between them (gives_a_segment_back: what one segment holds, so one with nothing
+    * live in it is enough). Their live parts go into the compactor's own segments one after
     * another, and each emptied source comes back before the next destination is needed,
     * so two segments of working room are enough for any number of sources.
     *
@@ -2136,7 +2137,7 @@ namespace sal
       uint64_t sum = 0;
       for (size_t i = 0; i < n; ++i)
          sum += dead[i].first;
-      if (sum < segment_size)
+      if (sum < gives_a_segment_back)
          return false;
       for (size_t i = 0; i < n; ++i)
       {

@@ -50,6 +50,16 @@ namespace sal
    /// footer. (The count never reaches segment_size: the footer is never freed.)
    inline constexpr uint64_t wholly_freed_bytes = segment_size - mapped_memory::segment_footer_size;
 
+   /// The gate of a compaction pass: the freed space the segments it moves must hold
+   /// between them for the move to give one whole segment back. That is what one
+   /// segment holds, the segment less its footer, and not segment_size: N segments
+   /// that hold this much freed space have at most N - 1 segments of live data to be
+   /// copied, and a segment with nothing live in it holds exactly this much and no
+   /// more. (Compared with segment_size, one wholly freed segment never passed the gate
+   /// alone: it waited, 32 MiB of the file, until a second segment of its kind
+   /// qualified. gofractally/psitri#67)
+   inline constexpr uint64_t gives_a_segment_back = wholly_freed_bytes;
+
    /// A configured threshold (MiB, 0..max_compact_threshold_mb) in bytes of freed
    /// space. The largest value means "only a segment that is wholly freed": it is the
    /// freed count of such a segment, not segment_size, which no count reaches. (A

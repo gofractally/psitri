@@ -602,6 +602,140 @@ TEST_CASE("the largest threshold takes only a segment that is wholly freed",
          ses->release(adr);
 }
 
+// gofractally/psitri#67: one segment with nothing live in it passes the gate of a pass
+// by itself. It holds what a segment gives back, which is the segment less its footer
+// and not the segment size: compared with the segment size it waited until a second
+// segment of its kind qualified.
+TEST_CASE("a wholly freed segment comes back though no other segment qualifies",
+          "[sal][compaction][settings]")
+{
+   STATIC_REQUIRE(sal::gives_a_segment_back == sal::wholly_freed_bytes);
+   STATIC_REQUIRE(sal::gives_a_segment_back == sal::segment_size - 64);
+   temp_store     dir("whole_alone");
+   sal::allocator a(dir.path, config(32, 32), false);
+   a.register_type_ops<cs_node>();
+   a.start_background_threads();
+   a.stop_compactor_thread();
+   auto ses = a.create_session();
+
+   auto                  f = fill(a, *ses, 3);
+   std::vector<uint32_t> segs;
+   for (auto& [seg, objs] : f.by_segment)
+      if (seg != f.active)
+         segs.push_back(seg);
+   REQUIRE(segs.size() == 3);
+   // one wholly freed, one with a single object left, one untouched
+   for (uint32_t i = 0; i < 2; ++i)
+   {
+      auto& objs = f.by_segment[segs[i]];
+      while (objs.size() > i)
+      {
+         ses->release(objs.back());
+         objs.pop_back();
+      }
+   }
+   ses->sync(sal::sync_type::none);
+   REQUIRE(eventually([&] {
+      const auto s = segments(a);
+      return s[segs[0]].freed == sal::wholly_freed_bytes &&
+             s[segs[1]].freed == sal::wholly_freed_bytes - object_bytes;
+   }));
+   CHECK(a.health().segments_compactable == 1);
+   CHECK(count_qualifying(a) == 1);
+
+   a.start_background_threads();
+   // it comes back (its state is no longer read-only alone)
+   CHECK(eventually([&] {
+      return (segments(a)[segs[0]].flags & ~uint32_t(meta::pinned)) != meta::read_only;
+   }));
+   a.stop_compactor_thread();
+   CHECK(none_moved(a, *ses, f, segs[1]));
+   CHECK(none_moved(a, *ses, f, segs[2]));
+   CHECK(a.health().compactor_bytes_copied == 0);  // nothing was live in it
+
+   for (auto& [seg, objs] : f.by_segment)
+      for (auto adr : objs)
+         ses->release(adr);
+}
+
+// The same on a store that cannot grow, for the pass that takes the deadest segments
+// whatever the thresholds are: its gate is the same one. The thresholds are above
+// their range here (33 MiB, which a configuration given at open can hold): by them
+// nothing qualifies, so the threshold passes, which would take the segment first, take
+// nothing.
+TEST_CASE("on a store that cannot grow a wholly freed segment comes back by itself",
+          "[sal][compaction][settings][full]")
+{
+   temp_store     dir("whole_alone_full");
+   sal::allocator a(dir.path, config(33, 33), false);
+   a.register_type_ops<cs_node>();
+   a.start_background_threads();
+   auto ses = a.create_session();
+   auto f   = fill(a, *ses, 3);
+   REQUIRE(settles_at([&] { return a.storage().available_segments; }, a.spare_segment_level()));
+
+   a.testing_set_free_disk_space(0);  // the disk is full, from now on
+
+   // The writer goes on until it needs a segment that would come out of the reserve:
+   // every segment it has written is full, but the one it is in.
+   std::vector<sal::ptr_address> more;
+   bool                          refused = false;
+   try
+   {
+      for (int i = 0; i < 4 * 512; ++i)
+         more.push_back(ses->alloc<cs_node>(object_bytes, sal::alloc_hint{}));
+   }
+   catch (const sal::storage_full&)
+   {
+      refused = true;
+   }
+   REQUIRE(refused);
+   ses->sync(sal::sync_type::none);
+   REQUIRE(eventually([&] { return a.health().cannot_grow; }));
+   CHECK(a.compact_thresholds_now().unpinned_bytes == 33 * MiB);
+   CHECK(a.compact_thresholds_now().cannot_grow_bytes == sal::deadest_min_freed_bytes);
+   // (nothing is dead: what a full segment has freed is the end no object fitted in,
+   // under the 64 KiB a full store asks for)
+   CHECK(a.health().segments_compactable == 0);
+
+   // One whole segment is emptied.
+   a.stop_compactor_thread();
+   uint32_t emptied = ~0u;
+   for (auto& [seg, objs] : f.by_segment)
+      if (seg != f.active && emptied == ~0u)
+         emptied = seg;
+   REQUIRE(emptied != ~0u);
+   for (auto adr : f.by_segment[emptied])
+      ses->release(adr);
+   f.by_segment[emptied].clear();
+   ses->sync(sal::sync_type::none);
+   REQUIRE(eventually([&] { return segments(a)[emptied].freed == sal::wholly_freed_bytes; }));
+   CHECK((segments(a)[emptied].flags & ~uint32_t(meta::pinned)) == meta::read_only);
+   CHECK(a.health().segments_compactable == 1);
+   CHECK(count_qualifying(a) == 1);
+   // (by the thresholds not even it qualifies)
+   CHECK(!sal::qualifies(sal::segment_number(emptied), segments(a)[emptied].freed,
+                         segments(a)[emptied].flags, 0,
+                         a.compact_thresholds_now().for_threshold_pass()));
+
+   const uint64_t size_before  = a.health().store_bytes;
+   const auto     avail_before = a.storage().available_segments;
+   a.start_background_threads();
+   CHECK(eventually([&] {
+      return (segments(a)[emptied].flags & ~uint32_t(meta::pinned)) != meta::read_only;
+   }));
+   CHECK(eventually([&] { return a.storage().available_segments > avail_before; }));
+   a.stop_compactor_thread();
+   CHECK(a.health().store_bytes == size_before);
+   CHECK(a.health().compactor_bytes_copied == 0);  // nothing was live in it
+
+   for (auto adr : more)
+      ses->release(adr);
+   for (auto& [seg, objs] : f.by_segment)
+      for (auto adr : objs)
+         ses->release(adr);
+}
+
 // gofractally/psitri#66: the threshold pass moves segments when the ones it MOVES give
 // back a whole segment between them. A segment that was in the list of the youngest
 // during the scan and was pushed out of it by a younger one does not count for them.
@@ -644,9 +778,9 @@ TEST_CASE("the threshold pass counts the freed space of the segments it moves",
    {
       const scan now = threshold_scan(a);
       REQUIRE(now.youngest == young);
-      REQUIRE(now.entered >= sal::segment_size);
-      REQUIRE(now.youngest_hold < sal::segment_size);
-      REQUIRE(now.deadest_hold < sal::segment_size);
+      REQUIRE(now.entered >= sal::gives_a_segment_back);
+      REQUIRE(now.youngest_hold < sal::gives_a_segment_back);
+      REQUIRE(now.deadest_hold < sal::gives_a_segment_back);
    }
 
    // Nothing is moved, pass after pass.
@@ -672,7 +806,7 @@ TEST_CASE("the threshold pass counts the freed space of the segments it moves",
    {
       const scan now = threshold_scan(a);
       CHECK(now.youngest == young);
-      CHECK(now.youngest_hold >= sal::segment_size);
+      CHECK(now.youngest_hold >= sal::gives_a_segment_back);
    }
    uint64_t live_in_young = 0;
    for (auto seg : young)
@@ -745,8 +879,8 @@ TEST_CASE("when the youngest do not hold a segment the deadest that do are moved
    REQUIRE(a.health().segments_compactable == 10);
    const scan now = threshold_scan(a);
    REQUIRE(now.youngest == young);
-   REQUIRE(now.youngest_hold < sal::segment_size);
-   REQUIRE(now.deadest_hold >= sal::segment_size);
+   REQUIRE(now.youngest_hold < sal::gives_a_segment_back);
+   REQUIRE(now.deadest_hold >= sal::gives_a_segment_back);
    REQUIRE(now.deadest.size() == 8);
    {
       std::vector<uint32_t> first_two(now.deadest.begin(), now.deadest.begin() + 2);

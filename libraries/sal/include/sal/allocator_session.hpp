@@ -622,6 +622,23 @@ namespace sal
       uint32_t _meta_grant           = 0;  // the size of the grant _meta_writes is left of
       uint32_t _reserve_ok         = 0;       // live reserve_use guards
       bool     _background         = false;   // the compactor's session
+      bool     _ending             = false;   // its destructor has begun
+      /**
+       * `bytes` of segment `seg` were just counted as freed that hold no object: a
+       * sync header of this session with its padding, or the end of a segment this
+       * session has done with. In the compactor's session, while it runs, they are
+       * what its copying left unused, and are recorded as that: the header that ends
+       * a pass, and the end of a segment the next copy did not fit in. A copy of the
+       * segment would leave the like again (allocator::freed_to_gain). Not recorded,
+       * and so freed space like any other:
+       *
+       *  - a writer's: its segment holds a sync header for every commit, and a copy
+       *    of it holds one;
+       *  - the end of the segment a session was filling when it ended: nothing was
+       *    refused there, a copy of what the segment holds into a segment that is
+       *    being filled gives the rest back.
+       */
+      void count_unused(segment_number seg, uint32_t bytes) noexcept;
       // allocator::active_write_sessions: whether this session is counted there while
       // it holds a segment (false for the store's own background sessions), and the
       // queue it is counted under now (1 pinned, 0 unpinned, -1 not counted).

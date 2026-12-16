@@ -45,6 +45,9 @@ namespace sal
       _sega.return_metadata(_meta_grant);
       _meta_grant = _meta_writes = 0;
       finalize_active_segment();
+      // (the end of the segment this session was filling is not what a copy leaves
+      // again: see count_unused)
+      _ending = true;
       SAL_CRASH_POINT("session:destroy_finalized");
       // The queue belongs to the session NUMBER, in mapped state. Left
       // undrained, the segment just finalized stays flagged active for good:
@@ -221,6 +224,12 @@ namespace sal
       _promises_of_reserve = freeing && tight;
    }
 
+   void allocator_session::count_unused(segment_number seg, uint32_t bytes) noexcept
+   {
+      if (_background && !_ending)
+         _sega.note_left_by_a_copy(seg, bytes);
+   }
+
    bool allocator_session::try_ensure_background_space(uint64_t bytes)
    {
       _background = true;
@@ -318,6 +327,7 @@ namespace sal
              _alloc_seg_ptr->data + pos_before,
              sync_hdr_size,
              "active_sync_padding");
+         count_unused(_alloc_seg_num, sync_hdr_size);
          SAL_CRASH_POINT("sync:active_synced");
       }
 
@@ -381,6 +391,7 @@ namespace sal
          {
             auto ahead = seg->get_last_aheader();
             _sega.record_freed_space(_session_num, ahead, "drain_terminal_sync_header");
+            count_unused(seg_num, ahead->size());
          }
 
          // If this drain pass transitioned a partial-finalized segment to
@@ -405,6 +416,7 @@ namespace sal
                    seg->data + tail_start,
                    tail,
                    "drain_fall_through_tail");
+               count_unused(seg_num, tail);
             }
          }
 

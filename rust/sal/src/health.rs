@@ -10,7 +10,8 @@
 //! walks no directory and asks the filesystem nothing. Any thread may call it
 //! while writers and the compactor run. The figures are loaded one after
 //! another with relaxed loads: they may disagree with each other by what
-//! happened between two loads.
+//! happened between two loads. (Only the two positions of a queue are
+//! loaded in an order that matters: [`queue_usage`].)
 //!
 //! One exception, and only where the store's owner has set a wait since
 //! sealing ([`crate::Allocator::set_compact_min_sealed_ms`]; the default is
@@ -35,7 +36,7 @@ use crate::config::{MAX_SEGMENT_COUNT, SEGMENT_SIZE};
 use crate::mapped_memory::allocator_state as state;
 use crate::mapping::MemRegion;
 use crate::shutdown_record::PriorShutdown;
-use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+use core::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8};
 use std::sync::Arc;
 
@@ -155,19 +156,36 @@ pub(crate) fn thresholds_in_force(header: MemRegion) -> crate::compactor::Compac
 }
 
 /// Entries waiting in the 64 circular buffers that start at `first`, each of
-/// `size` bytes (its two positions follow its payload): relaxed loads of the
-/// positions, nothing else.
+/// `size` bytes (its two positions follow its payload): two loads for each
+/// buffer, nothing else.
+///
+/// A buffer's read position is loaded BEFORE its push position, as the
+/// buffer's own `usage()` loads them: the consumer never reads past what was
+/// pushed, and a push position loaded later is no older, so the difference is
+/// what waited at the first load plus what was pushed since. (Loaded the
+/// other way round, a push and a pop between the two loads left the read
+/// position ahead of the push position that had been loaded, and the buffer
+/// counted for nearly 2^64: gofractally/psitri#67.) The loads are acquire
+/// loads so that a processor which may run two loads out of order runs
+/// these two in this one. And a term saturates, as the sum does: a figure
+/// read beside running threads is never worth a panic.
 pub(crate) fn queue_usage(header: MemRegion, first: usize, size: usize) -> u64 {
     let (push, read) = state::session_data::positions(size - 2 * state::LINE);
     (0..state::session_data::SESSION_CAP)
         .map(|i| {
             let at = first + i * size;
-            header
-                .atomic_u64(at + push)
-                .load(Relaxed)
-                .wrapping_sub(header.atomic_u64(at + read).load(Relaxed))
+            let read = header.atomic_u64(at + read).load(Acquire);
+            let push = header.atomic_u64(at + push).load(Acquire);
+            waiting(read, push)
         })
-        .sum()
+        .fold(0, u64::saturating_add)
+}
+/// What a circular buffer holds, from its read position and a push position
+/// loaded after it. None where the read position is ahead (see
+/// [`queue_usage`]).
+#[inline]
+fn waiting(read: u64, push: u64) -> u64 {
+    push.saturating_sub(read)
 }
 
 /// C++ `sal::health_limit_kind`: which bound the store's limit is.
@@ -961,5 +979,99 @@ mod tests {
         assert_eq!(gate.0.load(SeqCst), 0);
         drop(gate.hold());
         gate.close();
+    }
+
+    /// The part of the mapped header that holds the sessions' queues, zeroed
+    /// (pages nothing touches cost nothing).
+    struct Queues {
+        _words: Vec<u64>,
+        region: MemRegion,
+    }
+    fn queues() -> Queues {
+        use state::session_data as sd;
+        let bytes = sd::RELEASE_QUEUE + sd::SESSION_CAP * sd::RELEASE_QUEUE_SIZE;
+        let mut words = vec![0u64; bytes.div_ceil(8)];
+        // SAFETY: the vector is owned by the struct that holds the region and
+        // is not resized.
+        let region = unsafe { MemRegion::new(words.as_mut_ptr().cast(), bytes) };
+        Queues {
+            _words: words,
+            region,
+        }
+    }
+    /// As `Allocator::release_queued_now` and a health sample ask.
+    fn release_backlog(q: &Queues) -> u64 {
+        queue_usage(
+            q.region,
+            state::session_data::RELEASE_QUEUE,
+            state::session_data::RELEASE_QUEUE_SIZE,
+        )
+    }
+
+    /// One producer and one consumer on a queue, as a session and the release
+    /// thread are, and a sampler beside them: no sample is more than a queue
+    /// holds. (Loaded push position first, a push and a pop between the two
+    /// loads made the queue count for nearly 2^64: gofractally/psitri#67. A
+    /// race: with that order this test fails in most runs, not in all.)
+    #[test]
+    fn the_backlog_sampled_beside_a_producer_and_a_consumer_is_never_more_than_a_queue_holds() {
+        use crate::mapped_memory::release_queue::{ReleaseQueue, CAPACITY};
+        use crate::numbers::PtrAddress;
+        let q = queues();
+        let queue = ReleaseQueue::of_session(&q.region, 0);
+        let stop = AtomicBool::new(false);
+        let (worst, samples) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut next = 1u32;
+                while !stop.load(Relaxed) {
+                    if queue.try_push(PtrAddress(next)) {
+                        next = next.wrapping_add(1);
+                    }
+                }
+            });
+            scope.spawn(|| {
+                let mut out = [PtrAddress(0); 64];
+                while !stop.load(Relaxed) {
+                    queue.pop(&mut out);
+                }
+            });
+            let (mut worst, mut samples) = (0u64, 0u64);
+            let until = std::time::Instant::now() + Duration::from_millis(1500);
+            while std::time::Instant::now() < until && worst <= CAPACITY {
+                for _ in 0..1000 {
+                    worst = worst.max(release_backlog(&q));
+                }
+                samples += 1000;
+            }
+            stop.store(true, SeqCst);
+            (worst, samples)
+        });
+        assert!(
+            worst <= CAPACITY,
+            "a sample of {worst} waiting in a queue of {CAPACITY}, within {samples} samples"
+        );
+    }
+
+    /// The arithmetic of that, without the race: positions as a sampler that
+    /// loaded the push position first could see them (the read position two
+    /// pops further on) count for nothing, beside a queue with six waiting;
+    /// and the sum of the queues does not wrap.
+    #[test]
+    fn a_read_position_ahead_of_the_push_position_counts_for_nothing_and_the_sum_does_not_wrap() {
+        use state::session_data as sd;
+        let q = queues();
+        let (push, read) = sd::positions(sd::RELEASE_QUEUE_SIZE - 2 * state::LINE);
+        let set = |session: usize, pushed: u64, popped: u64| {
+            let at = sd::RELEASE_QUEUE + session * sd::RELEASE_QUEUE_SIZE;
+            q.region.atomic_u64(at + push).store(pushed, SeqCst);
+            q.region.atomic_u64(at + read).store(popped, SeqCst);
+        };
+        assert_eq!(release_backlog(&q), 0);
+        set(0, 5, 7);
+        set(1, 10, 4);
+        assert_eq!(release_backlog(&q), 6);
+        set(2, u64::MAX, 0);
+        assert_eq!(release_backlog(&q), u64::MAX);
+        assert_eq!((waiting(7, 5), waiting(4, 10), waiting(3, 3)), (0, 6, 0));
     }
 }

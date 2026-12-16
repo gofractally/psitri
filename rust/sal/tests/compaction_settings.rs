@@ -639,6 +639,15 @@ fn a_wholly_freed_segment_comes_back_though_no_other_segment_qualifies() {
         "the one wholly freed segment was left: {:?}",
         segments(&a)[segs[0] as usize]
     );
+    // and all the way: recycled (free, or handed out again), not left waiting.
+    // (What the compactor took waits for the read locks that were held then,
+    // and this session has held its own since it first read: given back.)
+    ses.release_read_lock();
+    assert!(
+        eventually(|| segments(&a)[segs[0] as usize].flags & (READ_ONLY | PENDING) == 0),
+        "the wholly freed segment was taken and not recycled: {:?}",
+        segments(&a)[segs[0] as usize]
+    );
     assert!(bg.stop());
     assert!(none_moved(&a, &ses, &f, segs[1]));
     assert!(none_moved(&a, &ses, &f, segs[2]));

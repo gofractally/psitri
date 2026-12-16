@@ -648,6 +648,10 @@ TEST_CASE("a wholly freed segment comes back though no other segment qualifies",
    CHECK(eventually([&] {
       return (segments(a)[segs[0]].flags & ~uint32_t(meta::pinned)) != meta::read_only;
    }));
+   // and all the way: recycled (free, or handed out again), not left waiting
+   CHECK(eventually([&] {
+      return (segments(a)[segs[0]].flags & (meta::read_only | meta::pending)) == 0;
+   }));
    a.stop_compactor_thread();
    CHECK(none_moved(a, *ses, f, segs[1]));
    CHECK(none_moved(a, *ses, f, segs[2]));

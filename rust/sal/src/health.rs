@@ -643,15 +643,24 @@ impl HealthShared {
     /// compactable segments by.
     ///
     /// The freed space of a segment the compactor filled is, when nothing in
-    /// it has died, what its own copying left unused: its sync headers and
-    /// the end no object fitted in. A copy of that segment leaves the same
-    /// again in the segment it fills, so it gives nothing back, and a pass
-    /// that took such segments for their count found as much to take when it
-    /// was done: on a store that cannot grow, where a segment's worth between
-    /// 64 segments is enough, it never ended. So those bytes are not counted
-    /// here. They stay in the segment's freed space, which says what of the
-    /// file holds nothing, and they count again the moment nothing in the
-    /// segment is live: it then comes back whole, with nothing to copy.
+    /// it has died, what its own copying left unused: a sync header for each
+    /// segment it moved into it, and the end no object fitted in. A copy of
+    /// that segment leaves an end like it in the segment it fills, so it
+    /// gives nothing back, and a pass that took such segments for their
+    /// count found as much to take when it was done: on a store that cannot
+    /// grow, where a segment's worth between 64 segments is enough, it never
+    /// ended. So those bytes are not counted here. They stay in the segment's
+    /// freed space, which says what of the file holds nothing, and they count
+    /// again the moment nothing in the segment is live: it then comes back
+    /// whole, with nothing to copy.
+    ///
+    /// What a copy would give back is not recorded: an end of half a segment
+    /// or more, and what a session left that has ended
+    /// (`AllocatorSession::count_unused`). The headers are the exception. A
+    /// segment filled from N others holds N of them, and a copy of it would
+    /// leave one. They are a grain each, and with page protection up to a
+    /// page: at most a page for every segment moved, each of which was moved
+    /// for the freed space it held.
     ///
     /// The record is this process's. After a reopen it is empty, and the
     /// segments an earlier compactor filled count in full once more: each is

@@ -2010,12 +2010,16 @@ fn what_its_own_copies_left_unused_does_not_send_the_compactor_round_again() {
     // each of four of them: 9 MiB each, a segment and more between them.
     let mut moved = moved;
     let free_before = a.health().segments_free;
-    for &seg in &closed[..4] {
+    for (i, &seg) in closed[..4].iter().enumerate() {
         ses.release(moved.get_mut(&seg).unwrap().pop().unwrap())
             .unwrap();
-        assert_eq!(a.segment_freed_to_gain(seg) as u64, one);
+        // (three hold less than a segment between them and wait. The fourth
+        // sets the compactor going, and its count is the compactor's from
+        // then on.)
+        if i < 3 {
+            assert_eq!(a.segment_freed_to_gain(seg) as u64, one);
+        }
     }
-    ses.release_read_lock();
     // The four are moved: the eight objects left in them, and no more.
     copied_and_no_more(&a, (24 + 8) * one);
     // (four segments emptied and three taken for the eight objects that were
@@ -2033,12 +2037,16 @@ fn what_its_own_copies_left_unused_does_not_send_the_compactor_round_again() {
     // back whole, by itself, with nothing copied: its freed space is the
     // whole segment again, the end no object fitted in with it.
     let whole = closed[4];
+    // (under this session's read lock: the compactor takes the segment at
+    // once, but it is nobody's again, and its count 0, only when no reader
+    // can still be in it)
+    let _ = ses.reader();
     for o in moved.remove(&whole).unwrap() {
         ses.release(o).unwrap();
     }
-    ses.release_read_lock();
     assert_eq!(a.segment_freed_space(whole) as u64, WHOLLY_FREED_BYTES);
     assert_eq!(a.segment_freed_to_gain(whole) as u64, WHOLLY_FREED_BYTES);
+    ses.release_read_lock();
     assert!(
         eventually(|| segments(&a)[whole as usize].flags & FREE != 0),
         "{:?}",
@@ -2170,7 +2178,9 @@ fn on_a_store_that_cannot_grow_the_pass_over_the_deadest_ends() {
 /// What is recorded as left by a copy is what a copy would leave again: the
 /// end of a segment the next object did not fit in. The end of the segment a
 /// compacting session was filling when it ended is not that: nothing was
-/// refused there, and moving the little it holds gives the rest back.
+/// refused there, and moving what it holds gives the rest back. (An end of
+/// under half a segment here, 14 MiB: a larger one is not recorded in any
+/// session.)
 #[test]
 fn the_end_of_the_segment_a_compacting_session_ended_in_is_to_be_gained() {
     let dir = Scratch::new("left-by-copies-ended");
@@ -2178,21 +2188,21 @@ fn the_end_of_the_segment_a_compacting_session_ended_in_is_to_be_gained() {
     let mut ses = AllocatorSession::new(&a).unwrap();
     let mut f = fill_large(&a, &mut ses, 2);
     let one = f.one;
-    // two objects of the second segment die: four are left in the two
+    // one object of the second segment dies: five are left in the two
     let second = *f.whole.keys().nth(1).unwrap();
-    for o in f.whole.get_mut(&second).unwrap().split_off(1) {
+    for o in f.whole.get_mut(&second).unwrap().split_off(2) {
         ses.release(o).unwrap();
     }
     ses.sync(SyncType::None, &[]).unwrap();
     ses.release_read_lock();
     let objects: Vec<PtrAddress> = f.whole.values().flatten().copied().collect();
     // a session that compacts both and ends: three objects fill a segment,
-    // the fourth is alone in the one the session ends in
+    // the other two are in the one the session ends in
     let stats = a.compact_now(MIB as u32).unwrap();
-    assert_eq!((stats.segments, stats.bytes_moved), (2, 4 * one));
+    assert_eq!((stats.segments, stats.bytes_moved), (2, 5 * one));
     let moved = where_now(&a, &mut ses, &objects);
     let filled = *moved.iter().find(|(_, o)| o.len() == 3).unwrap().0;
-    let ended_in = *moved.iter().find(|(_, o)| o.len() == 1).unwrap().0;
+    let ended_in = *moved.iter().find(|(_, o)| o.len() == 2).unwrap().0;
     let s = segments(&a);
     assert_eq!(s[filled as usize].flags & !PINNED, READ_ONLY);
     assert_eq!(s[ended_in as usize].flags & !PINNED, READ_ONLY);
@@ -2204,12 +2214,127 @@ fn the_end_of_the_segment_a_compacting_session_ended_in_is_to_be_gained() {
     // (but for the header that ended the session's pass: a grain, or with
     // page protection the rest of its page)
     let freed = a.segment_freed_space(ended_in);
-    assert_eq!(freed as u64, WHOLLY_FREED_BYTES - one);
+    assert_eq!(freed as u64, WHOLLY_FREED_BYTES - 2 * one);
+    assert!((freed as u64) < SEGMENT_SIZE / 2);
     let to_gain = a.segment_freed_to_gain(ended_in);
     assert!(
         to_gain < freed && freed - to_gain <= 64 * 1024,
         "{to_gain} of {freed}"
     );
+    ses.finish().unwrap();
+    close(a);
+}
+
+/// And what a copy would not leave again is not recorded. An end of half a
+/// segment or more is of that kind: an object of more than half a segment
+/// was refused there, and the little that lies before the end fits into the
+/// room another segment has. Recorded, the end was kept for as long as
+/// anything before it lived: 14 MiB of small objects, closed by one of
+/// 20 MiB, held 18 MiB that a copy of 14 gives back.
+#[test]
+fn an_end_larger_than_what_lies_before_it_is_to_be_gained() {
+    let dir = Scratch::new("left-by-copies-large-end");
+    let a = open(&dir, config(4, 4), OpenMode::CreateNew);
+    let mut ses = AllocatorSession::new(&a).unwrap();
+    // Five segments of the writer's with 31 MiB in each: what is to stay,
+    // and last a filler that dies when the segment is to be moved. A sixth
+    // is open. (MiB)
+    let sizes: [&[usize]; 6] = [&[12, 19], &[1, 30], &[1, 20, 10], &[1, 30], &[1, 30], &[1]];
+    let mut written: Vec<Vec<PtrAddress>> = Vec::new();
+    for segment in sizes {
+        let objects = segment
+            .iter()
+            .map(|&mib| ses.alloc(TYPE, mib << 20, &[], |_, _| {}).unwrap())
+            .collect();
+        written.push(objects);
+    }
+    ses.sync(SyncType::None, &[]).unwrap();
+    let mut at: Vec<u32> = Vec::new();
+    for objects in &written {
+        let seg = segment_of(&a, &ses, objects[0]);
+        assert!(objects.iter().all(|&o| segment_of(&a, &ses, o) == seg));
+        assert!(!at.contains(&seg), "{at:?} {seg}");
+        at.push(seg);
+    }
+    let takes = |ses: &AllocatorSession<'_>, o: PtrAddress| -> u64 {
+        ses.resolve(o).unwrap().bytes().len() as u64
+    };
+    let (small, filler_1) = (written[0][0], written[0][1]);
+    let (tiny_2, filler_2) = (written[1][0], written[1][1]);
+    let (tiny_3, large, filler_3) = (written[2][0], written[2][1], written[2][2]);
+    let (tiny_4, filler_4) = (written[3][0], written[3][1]);
+    let (tiny_5, filler_5) = (written[4][0], written[4][1]);
+    let mut copied = 0;
+    ses.release_read_lock();
+    // (what the writer left at the end of each, 1 MiB, is under the
+    // threshold)
+    assert_eq!(through_reader(&a).segments_compactable, 0);
+    let mut bg = Allocator::start_background_threads(&a).unwrap();
+
+    // The first two are moved: the compactor's segment holds 13 MiB.
+    copied += takes(&ses, small) + takes(&ses, tiny_2);
+    ses.release(filler_1).unwrap();
+    ses.release(filler_2).unwrap();
+    ses.release_read_lock();
+    copied_and_no_more(&a, copied);
+    let filling = segment_of(&a, &ses, small);
+    assert_eq!(segment_of(&a, &ses, tiny_2), filling);
+    ses.release_read_lock();
+
+    // The next two, in whichever order: the small object of the third still
+    // fits, the large one behind it does not, and closes the segment on an
+    // end of 17 MiB or more.
+    copied += takes(&ses, tiny_3) + takes(&ses, large) + takes(&ses, tiny_4);
+    ses.release(filler_3).unwrap();
+    ses.release(filler_4).unwrap();
+    ses.release_read_lock();
+    copied_and_no_more(&a, copied);
+    assert_eq!(segment_of(&a, &ses, small), filling);
+    assert_eq!(segment_of(&a, &ses, tiny_3), filling);
+    let large_in = segment_of(&a, &ses, large);
+    assert_ne!(large_in, filling);
+    let in_it: Vec<PtrAddress> = [small, tiny_2, tiny_3, tiny_4]
+        .into_iter()
+        .filter(|&o| segment_of(&a, &ses, o) == filling)
+        .collect();
+    let holds: u64 = in_it.iter().map(|&o| takes(&ses, o)).sum();
+    ses.release_read_lock();
+    assert!(eventually(|| segments(&a)[filling as usize].flags
+        & !PINNED
+        == READ_ONLY));
+    // The end is freed space like any other: to be gained, all of it (the
+    // segment's freed space but for the headers that ended the passes: a
+    // grain each, or with page protection the rest of their page).
+    let freed = a.segment_freed_space(filling);
+    let to_gain = a.segment_freed_to_gain(filling);
+    assert!(freed as u64 >= SEGMENT_SIZE / 2 && holds < SEGMENT_SIZE / 2);
+    assert!(
+        to_gain < freed && freed - to_gain <= 64 * 1024,
+        "{to_gain} of {freed}"
+    );
+    // One such segment does not give a segment back, and waits.
+    let h = through_reader(&a);
+    assert_eq!(h.segments_compactable, 1, "{h:?}");
+
+    // With a second that qualifies it is moved, and its end comes back: two
+    // segments emptied, and one taken for what was in them (the large
+    // object's segment has no room for the small one).
+    let free_before = a.health().segments_free;
+    copied += takes(&ses, tiny_5) + holds;
+    ses.release(filler_5).unwrap();
+    ses.release_read_lock();
+    copied_and_no_more(&a, copied);
+    assert_ne!(segment_of(&a, &ses, small), filling);
+    // (the large object was not brought past a second time)
+    assert_eq!(segment_of(&a, &ses, large), large_in);
+    ses.release_read_lock();
+    assert!(
+        eventually(|| a.health().segments_free == free_before + 1),
+        "{:?} {:?}",
+        segments(&a),
+        a.health()
+    );
+    assert!(bg.stop());
     ses.finish().unwrap();
     close(a);
 }

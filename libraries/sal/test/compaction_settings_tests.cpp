@@ -1950,10 +1950,18 @@ namespace
    // copied one more.
    bool copied_and_no_more(const sal::allocator& a, uint64_t bytes)
    {
-      if (!eventually([&] { return a.health().compactor_bytes_copied >= bytes; }))
-         return false;
-      std::this_thread::sleep_for(std::chrono::milliseconds(500));
-      return a.health().compactor_bytes_copied == bytes;
+      if (eventually([&] { return a.health().compactor_bytes_copied >= bytes; }))
+         std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      const uint64_t copied = a.health().compactor_bytes_copied;
+      if (copied == bytes)
+         return true;
+      // (A pass that is refused a segment for its copies leaves its source for a
+      // later pass, and what is left need not hold a segment's worth by itself: the
+      // counts of these cases assume that no pass was refused one.)
+      UNSCOPED_INFO("copied " << copied << " of " << bytes
+                              << "; passes that were refused a segment since the open: "
+                              << a.storage().background_deferrals);
+      return false;
    }
    bool compactors_to_take(const sal::allocator& a, uint32_t seg)
    {
@@ -2187,4 +2195,103 @@ TEST_CASE("on a store that cannot grow the pass over the deadest ends",
    for (auto adr : objects)
       if (std::find(released.begin(), released.end(), adr) == released.end())
          ses->release(adr);
+}
+
+// And what a copy would not leave again is not recorded. An end of half a segment or
+// more is of that kind: an object of more than half a segment was refused there, and
+// the little that lies before the end fits into the room another segment has.
+// Recorded, the end was kept for as long as anything before it lived: 14 MiB of small
+// objects, closed by one of 20 MiB, held 18 MiB that a copy of 14 gives back.
+TEST_CASE("an end larger than what lies before it is to be gained",
+          "[sal][compaction][settings][left]")
+{
+   temp_store     dir("left_by_copies_large_end");
+   sal::allocator a(dir.path, config(4, 4), false);
+   a.register_type_ops<cs_node>();
+   a.start_background_threads();
+   a.stop_compactor_thread();
+   auto ses = a.create_session();
+
+   // Five segments of the writer's with 31 MiB in each: what is to stay, and last a
+   // filler that dies when the segment is to be moved. A sixth is open. (MiB)
+   const std::vector<std::vector<uint32_t>> sizes = {{12, 19}, {1, 30}, {1, 20, 10},
+                                                     {1, 30},  {1, 30}, {1}};
+   std::vector<std::vector<sal::ptr_address>> written;
+   for (auto& segment : sizes)
+   {
+      written.emplace_back();
+      for (auto mib : segment)
+         written.back().push_back(ses->alloc<cs_node>(mib << 20, sal::alloc_hint{}));
+   }
+   ses->sync(sal::sync_type::none);
+   std::vector<uint32_t> at;
+   for (auto& objs : written)
+   {
+      const uint32_t seg = segment_of(a, *ses, objs.front());
+      for (auto adr : objs)
+         REQUIRE(segment_of(a, *ses, adr) == seg);
+      REQUIRE(std::find(at.begin(), at.end(), seg) == at.end());
+      at.push_back(seg);
+   }
+   auto takes = [&](sal::ptr_address adr) { return uint64_t(end_of(a, *ses, adr).second); };
+   const sal::ptr_address small = written[0][0], filler_1 = written[0][1];
+   const sal::ptr_address tiny_2 = written[1][0], filler_2 = written[1][1];
+   const sal::ptr_address tiny_3 = written[2][0], big = written[2][1], filler_3 = written[2][2];
+   const sal::ptr_address tiny_4 = written[3][0], filler_4 = written[3][1];
+   const sal::ptr_address tiny_5 = written[4][0], filler_5 = written[4][1];
+   // (what the writer left at the end of each, 1 MiB, is under the threshold)
+   for (uint32_t i = 0; i < 5; ++i)
+      REQUIRE(eventually([&] { return compactors_to_take(a, at[i]); }));
+   CHECK(a.health().segments_compactable == 0);
+   a.start_background_threads();
+
+   // The first two are moved: the compactor's segment holds 13 MiB.
+   uint64_t copied = takes(small) + takes(tiny_2);
+   ses->release(filler_1);
+   ses->release(filler_2);
+   REQUIRE(copied_and_no_more(a, copied));
+   const uint32_t filling = segment_of(a, *ses, small);
+   CHECK(segment_of(a, *ses, tiny_2) == filling);
+
+   // The next two, in whichever order: the small object of the third still fits, the
+   // large one behind it does not, and closes the segment on an end of 17 MiB or more.
+   copied += takes(tiny_3) + takes(big) + takes(tiny_4);
+   ses->release(filler_3);
+   ses->release(filler_4);
+   REQUIRE(copied_and_no_more(a, copied));
+   CHECK(segment_of(a, *ses, small) == filling);
+   CHECK(segment_of(a, *ses, tiny_3) == filling);
+   const uint32_t big_in = segment_of(a, *ses, big);
+   CHECK(big_in != filling);
+   uint64_t holds = 0;
+   for (auto adr : {small, tiny_2, tiny_3, tiny_4})
+      if (segment_of(a, *ses, adr) == filling)
+         holds += takes(adr);
+   REQUIRE(eventually([&] { return compactors_to_take(a, filling); }));
+   // The end is freed space like any other: to be gained, all of it (the segment's
+   // freed space but for the headers that ended the passes: a grain each, or with
+   // page protection the rest of their page).
+   {
+      const uint32_t freed   = segments(a)[filling].freed;
+      const uint32_t to_gain = a.segment_freed_to_gain(sal::segment_number(filling));
+      INFO(to_gain << " of " << freed << ", " << holds << " before the end");
+      CHECK(freed >= sal::segment_size / 2);
+      CHECK(holds < sal::segment_size / 2);
+      CHECK(to_gain < freed);
+      CHECK(freed - to_gain <= 64 * 1024);
+   }
+   // One such segment does not give a segment back, and waits.
+   CHECK(a.health().segments_compactable == 1);
+
+   // With a second that qualifies it is moved, and its end comes back.
+   copied += takes(tiny_5) + holds;
+   ses->release(filler_5);
+   REQUIRE(copied_and_no_more(a, copied));
+   CHECK(segment_of(a, *ses, small) != filling);
+   // (the large object was not brought past a second time)
+   CHECK(segment_of(a, *ses, big) == big_in);
+   a.stop_compactor_thread();
+
+   for (auto adr : {small, tiny_2, tiny_3, big, tiny_4, tiny_5, written[5][0]})
+      ses->release(adr);
 }

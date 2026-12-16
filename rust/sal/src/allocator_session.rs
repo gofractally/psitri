@@ -1171,11 +1171,20 @@ impl<'a> AllocatorSession<'a> {
     ///
     /// * a writer's: its segment holds a sync header for every commit, and a
     ///   copy of it holds one;
-    /// * the end of the segment a session was filling when it ended
-    ///   (`finish`): nothing was refused there, a copy of what the segment
-    ///   holds into a segment that is being filled gives the rest back.
+    /// * what a session leaves that has ended (`finish`): the end of the
+    ///   segment it was filling, where nothing was refused, and of any other
+    ///   it had not synced yet. A copy of what such a segment holds into a
+    ///   segment that is being filled gives the rest back;
+    /// * an end of half a segment or more. An object of more than half a
+    ///   segment was refused there, and what lies before the end is less than
+    ///   the end: copied into the room another segment has, it gives the end
+    ///   back (13 MiB of small objects, closed by one of 20 MiB, kept 19 MiB
+    ///   for as long as one of them lived). The passes end all the same: it
+    ///   takes an object of more than half a segment to leave such an end,
+    ///   and that object is then in a segment whose own end is under half
+    ///   and recorded, so nothing brings it past a second time.
     fn count_unused(&self, seg: u32, bytes: u32) {
-        if self.background && !self.ended {
+        if self.background && !self.ended && bytes < SEG / 2 {
             self.sega.add_space_left_by_a_copy(seg, bytes);
         } else {
             self.sega.add_freed_space(seg, bytes);

@@ -154,6 +154,8 @@ namespace sal
       std::shared_ptr<allocator> shared_from_this() { return _self.lock(); }
 
       void start_background_threads();
+      /// Returns when the threads have ended. The compactor finishes the segment it is
+      /// copying first, and the sync that ends it: the stop waits that long.
       void stop_background_threads();
       /// [testing] Stop ONLY the compactor thread (provider/release/decay keep running).
       /// Lets a test isolate compactor interplay: run a workload with relocation disabled

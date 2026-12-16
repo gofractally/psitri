@@ -15,6 +15,8 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 #include <sal/allocator_impl.hpp>
 #include <sal/allocator_session_impl.hpp>
 #include <sal/smart_ptr_impl.hpp>
@@ -35,11 +37,15 @@ namespace
       }
    };
 
+   // A store of this test, under the temp directory: named by the case and by this
+   // process, as the Rust twin names its own. (By the case alone, two runs of these
+   // tests at once on one machine removed each other's store: gofractally/psitri#67.)
    struct temp_store
    {
       fs::path path;
       explicit temp_store(const char* name)
-          : path(fs::temp_directory_path() / (std::string("sal_compaction_settings_") + name))
+          : path(fs::temp_directory_path() / (std::string("sal_compaction_settings_") + name +
+                                              "_" + std::to_string(::getpid())))
       {
          fs::remove_all(path);
          fs::create_directories(path);

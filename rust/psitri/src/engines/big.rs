@@ -509,9 +509,9 @@ struct DbCore {
     /// Counts every end of a root's writer; waiters for a root sleep on it.
     root_writer_ended: Mutex<u64>,
     root_writer_ended_cv: Condvar,
-    /// Held for the length of the close; afterwards, the store's flush
-    /// failure if the close met it ([`Error::FlushFailed`]'s fields): what
-    /// every later close answers too.
+    /// The store's flush failure ([`Error::FlushFailed`]'s fields), kept
+    /// from the first close that found it: the store itself is gone then, and
+    /// every later close answers with it too.
     close_failure: Mutex<Option<(&'static str, PathBuf, i32)>>,
 }
 
@@ -689,12 +689,27 @@ impl DbCore {
         if self.aux.entered_by_caller() || sessions.iter().any(|s| s.gate.entered_by_caller()) {
             return Err(in_use());
         }
-        // (a second close waits here until the first has ended)
-        let mut close_failure = locked(&self.close_failure);
+        // A store whose flush has failed is not closed cleanly, and no close
+        // says it was: not this one, and no later one by another handle. The
+        // failure is kept here before the store is given up.
+        let keep = |failure: &Error| {
+            if let Error::FlushFailed {
+                operation,
+                path,
+                os_error,
+            } = failure
+            {
+                locked(&self.close_failure).get_or_insert((operation, path.clone(), *os_error));
+            }
+        };
+        if let Ok(Some(failure)) = self.with_sa(|db| Ok(db.allocator().flush_failure())) {
+            keep(&failure);
+        }
         if self.closed.swap(true, Release) {
-            // Closed already. A close that met the store's flush failure did
-            // not close it cleanly, and no later one says it did.
-            return match &*close_failure {
+            // Closed already, or being closed by another thread (which is not
+            // waited for: a flush that fails first in that close is its
+            // answer alone).
+            return match &*locked(&self.close_failure) {
                 Some((operation, path, os_error)) => Err(Error::FlushFailed {
                     operation,
                     path: path.clone(),
@@ -705,6 +720,9 @@ impl DbCore {
         }
         let mut first = Ok(());
         let mut note = |result: Result<()>| {
+            if let Err(failure) = &result {
+                keep(failure);
+            }
             if first.is_ok() {
                 first = result;
             }
@@ -755,14 +773,6 @@ impl DbCore {
             }
         }
         self.root_writer_ended();
-        if let Err(Error::FlushFailed {
-            operation,
-            path,
-            os_error,
-        }) = &first
-        {
-            *close_failure = Some((operation, path.clone(), *os_error));
-        }
         first
     }
 }

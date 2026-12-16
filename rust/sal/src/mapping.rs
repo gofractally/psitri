@@ -429,7 +429,9 @@ pub fn testing_flush_calls(call: FlushCall) -> u64 {
 }
 /// Counts the call, and answers with the errno a test asked for it.
 fn testing_fault(call: FlushCall) -> Option<i32> {
-    let run = TESTING_FLUSH_PAUSE.with(|pause| {
+    // (`try_with`: this one has a destructor, and a store dropped by a
+    // thread that is ending may flush after it has run. Nothing is armed then.)
+    let run = TESTING_FLUSH_PAUSE.try_with(|pause| {
         let mut pause = pause.borrow_mut();
         match pause.as_mut() {
             Some((wanted, 0, _)) if *wanted == call => pause.take().map(|(_, _, run)| run),
@@ -440,7 +442,7 @@ fn testing_fault(call: FlushCall) -> Option<i32> {
             _ => None,
         }
     });
-    if let Some(run) = run {
+    if let Ok(Some(run)) = run {
         run();
     }
     TESTING_FLUSH_CALLS.with(|calls| {

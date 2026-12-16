@@ -353,3 +353,50 @@ fn the_compactor_ends_once_a_flush_has_failed() {
     assert!(bg.stop(), "it ended by itself, not by a panic");
     let _ = ses.finish();
 }
+
+thread_local! {
+    static KEPT: std::cell::RefCell<Option<Arc<Allocator>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// A store a thread keeps in its own storage is dropped when the thread ends,
+/// and closes there: it flushes while the thread's storage is being taken
+/// down. The test hooks above live in such storage too, and theirs, made at
+/// the thread's first flush, is gone by then (the later one goes first). A
+/// flush must not depend on it.
+#[test]
+fn a_store_a_thread_keeps_to_its_end_still_closes() {
+    let dir = Scratch::new("thread-end");
+    let path = dir.0.clone();
+    std::thread::spawn(move || {
+        // this thread's storage for the store first, before any flush of it
+        KEPT.with(|kept| assert!(kept.borrow().is_none()));
+        // (a store that flushes when it closes)
+        let cfg = RuntimeConfig {
+            max_pinned_cache_size_mb: 0,
+            enable_read_cache: 0,
+            sync_mode: SyncType::Fsync as i32,
+            ..RuntimeConfig::default()
+        };
+        let a = Arc::new(
+            Allocator::open_read_write(&path, cfg, OpenMode::CreateNew, Box::new(Plain)).unwrap(),
+        );
+        let mut ses = AllocatorSession::new(&a).unwrap();
+        committed(&mut ses, SyncType::Fsync);
+        assert!(testing_flush_calls(FlushCall::Fsync) > 0);
+        ses.finish().unwrap();
+        KEPT.with(|kept| *kept.borrow_mut() = Some(a));
+    })
+    .join()
+    .unwrap();
+    // it was closed, and cleanly: the next owner opens it
+    let cfg = RuntimeConfig {
+        max_pinned_cache_size_mb: 0,
+        enable_read_cache: 0,
+        sync_mode: SyncType::Fsync as i32,
+        ..RuntimeConfig::default()
+    };
+    let a =
+        Allocator::open_read_write(&dir.0, cfg, OpenMode::OpenExisting, Box::new(Plain)).unwrap();
+    assert!(a.flush_failure().is_none());
+    a.close().unwrap();
+}

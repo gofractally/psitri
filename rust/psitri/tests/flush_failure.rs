@@ -159,14 +159,19 @@ fn wherever_a_commit_stops_the_store_recovers_whole() {
     println!("recovered to: {seen}");
 }
 
-/// A tree published as a root in one step (`set_root`), with the flush behind
-/// the record failing: the record names the tree, so the reference taken for
-/// the record is the record's, whatever the publisher was told. Nothing of the
-/// tree is destroyed when the publisher lets go of it, and a reader of the
-/// process reads it whole.
-#[test]
-fn a_tree_published_as_a_root_is_the_records_though_the_flush_behind_it_failed() {
-    let temp = Scratch::new("set-root");
+/// A tree published as a root in one step (`set_root`) while a flush of the
+/// publication fails. Behind the record, the record names the tree: the
+/// reference taken for the record is the record's, whatever the publisher was
+/// told, nothing of the tree is destroyed when the publisher lets go of it,
+/// and a reader of the process reads it whole. In front of the record nothing
+/// names it: the reference is given back, and the tree goes with its
+/// publisher.
+fn publish_while_a_flush_fails(behind_the_record: bool) {
+    let temp = Scratch::new(if behind_the_record {
+        "set-root-behind"
+    } else {
+        "set-root-before"
+    });
     let db = big::Database::open(temp.path(), OpenMode::CreateOnly, &config()).unwrap();
     let ws = db.start_write_session().unwrap();
     let tree_of = |fill: u8| {
@@ -188,29 +193,46 @@ fn a_tree_published_as_a_root_is_the_records_though_the_flush_behind_it_failed()
         "{calls} fsync calls in a publication that flushes"
     );
     drop(first);
+    let one_tree = settled_objects(&db);
 
     let second = tree_of(b'n');
-    let objects = settled_objects(&db);
-    // its last fsync is behind the record
-    testing_fail_flush(FlushCall::Fsync, calls - 1, EIO);
+    let two_trees = settled_objects(&db);
+    assert!(two_trees > one_tree);
+    // its first fsync is in front of the record, its last one behind it
+    let skip = if behind_the_record { calls - 1 } else { 0 };
+    testing_fail_flush(FlushCall::Fsync, skip, EIO);
     let failed = ws.set_root_synced(0, &second, SyncMode::Fsync).unwrap_err();
     assert!(failed.is_flush_failure(), "{failed}");
     drop(second);
-    // nothing was destroyed: not the tree the record names, and not the one
-    // it named before (what the device holds may still name that one)
+    let (objects, fill) = if behind_the_record {
+        // nothing was destroyed: not the tree the record names, and not the
+        // one it named before (what the device holds may still name that one)
+        (two_trees, b'n')
+    } else {
+        // the tree that was not published went with its publisher
+        (one_tree, b'o')
+    };
     assert_eq!(settled_objects(&db), objects);
     {
         let rs = db.start_read_session().unwrap();
         let tree = rs.get_root(0).unwrap();
-        assert_eq!(tree.get(b"payload").unwrap().unwrap(), vec![b'n'; 65536]);
+        assert_eq!(tree.get(b"payload").unwrap().unwrap(), vec![fill; 65536]);
         for i in 0..100 {
             assert_eq!(
                 tree.get(format!("key{i}").as_bytes()).unwrap().unwrap(),
-                vec![b'n'; 128]
+                vec![fill; 128]
             );
         }
     }
     drop(ws);
     assert!(db.close().unwrap_err().is_flush_failure());
     assert!(!big::Database::closed_cleanly(temp.path()));
+}
+#[test]
+fn a_tree_published_as_a_root_is_the_records_though_the_flush_behind_it_failed() {
+    publish_while_a_flush_fails(true);
+}
+#[test]
+fn a_tree_that_was_not_published_goes_with_its_publisher() {
+    publish_while_a_flush_fails(false);
 }

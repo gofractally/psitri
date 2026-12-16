@@ -2164,7 +2164,10 @@ impl Allocator {
     /// first one stays) and is returned as [`Error::FlushFailed`]. A call
     /// that succeeded is the store's failure too once another thread's has
     /// failed: a sync or a commit that was under way when the flush of
-    /// another failed does not come back as done.
+    /// another failed does not come back as done. (One whose last call was
+    /// answered before the failure was recorded here is done: nothing orders
+    /// the two, as nothing orders a C++ commit's return and another thread's
+    /// exit.)
     pub(crate) fn flushed(&self, operation: &'static str, outcome: Result<()>) -> Result<()> {
         let (path, os_error) = match outcome {
             Ok(()) => return self.check_flushes(),

@@ -705,6 +705,8 @@ fn compact_segment_locked(
     while !q.push_recycled_segment(seg) {
         // 1,024 emptied segments wait for readers: take back what can be taken
         alloc.recycle_segments()?;
+        // (none comes back once a flush has failed: left pending, as below)
+        alloc.check_flushes()?;
         if thread.is_some_and(|t| t.stopping()) {
             // left pending: the next open takes it back (repair, or recovery)
             return Ok(());

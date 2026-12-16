@@ -706,9 +706,11 @@ impl DbCore {
             keep(&failure);
         }
         if self.closed.swap(true, Release) {
-            // Closed already, or being closed by another thread (which is not
-            // waited for: a flush that fails first in that close is its
-            // answer alone).
+            // Closed already, or being closed by another thread. While that
+            // thread waits for sessions to end it is not waited for: the
+            // store was there a moment ago and had no failure. Once it has
+            // given the store up, this waits (at the lock) for what the
+            // store's own close answered.
             return match &*locked(&self.close_failure) {
                 Some((operation, path, os_error)) => Err(Error::FlushFailed {
                     operation,
@@ -760,18 +762,33 @@ impl DbCore {
             }
             Err(e) => note(Err(e)),
         }
-        // And the database, which nothing else holds now.
-        let db = self.sa.write().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(db) = db {
-            match Arc::try_unwrap(db) {
-                Ok(db) if !self.read_only => note(db.close()),
-                Ok(_) => {}
-                Err(_) if self.read_only => {} // a read is under way; nothing to flush
-                Err(_) => note(Err(Error::InvalidArgument(
+        // And the database, which nothing else holds now. `close_failure` is
+        // held from before the store is given up until its close has
+        // answered: a close by another thread that finds the store gone
+        // waits there for that answer. (No session is waited for in here:
+        // they have ended.)
+        let closed = {
+            let mut kept = locked(&self.close_failure);
+            let db = self.sa.write().unwrap_or_else(|e| e.into_inner()).take();
+            let closed = match db.map(Arc::try_unwrap) {
+                Some(Ok(db)) if !self.read_only => db.close(),
+                Some(Ok(_)) | None => Ok(()),
+                Some(Err(_)) if self.read_only => Ok(()), // a read is under way; nothing to flush
+                Some(Err(_)) => Err(Error::InvalidArgument(
                     "the database is still in use at close".into(),
-                ))),
+                )),
+            };
+            if let Err(Error::FlushFailed {
+                operation,
+                path,
+                os_error,
+            }) = &closed
+            {
+                kept.get_or_insert((operation, path.clone(), *os_error));
             }
-        }
+            closed
+        };
+        note(closed);
         self.root_writer_ended();
         first
     }

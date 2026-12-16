@@ -108,6 +108,37 @@ if(SAL_BUILD_TESTS)
         PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )
+
+    # A project that includes these headers in a release build with
+    # -Werror=unused-parameter has to compile (psitri#51): a parameter that only an
+    # assertion reads is unused there. The library's own sources show that only in a
+    # build type that defines NDEBUG, and some of the headers are included by none
+    # of them. So every header under include/sal is compiled here with NDEBUG and
+    # that error, whatever the build type; a header added later is picked up by
+    # itself. Part of the default build: there is nothing to run.
+    file(GLOB_RECURSE SAL_PUBLIC_HEADERS CONFIGURE_DEPENDS
+        RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/sal/*.hpp"
+    )
+    set(SAL_HEADERS_CHECK "${CMAKE_CURRENT_BINARY_DIR}/headers_release_check.cpp")
+    set(SAL_HEADERS_CHECK_TEXT "// Written by libraries/sal/CMakeLists.txt.\n")
+    foreach(SAL_HEADER IN LISTS SAL_PUBLIC_HEADERS)
+        string(APPEND SAL_HEADERS_CHECK_TEXT "#include <${SAL_HEADER}>\n")
+    endforeach()
+    # Through a copy, so that the file changes only when the list does.
+    file(WRITE "${SAL_HEADERS_CHECK}.in" "${SAL_HEADERS_CHECK_TEXT}")
+    configure_file("${SAL_HEADERS_CHECK}.in" "${SAL_HEADERS_CHECK}" COPYONLY)
+
+    add_library(sal-headers-release-check OBJECT "${SAL_HEADERS_CHECK}")
+    target_link_libraries(sal-headers-release-check PRIVATE sal)
+    target_compile_definitions(sal-headers-release-check PRIVATE NDEBUG)
+    target_compile_options(sal-headers-release-check
+        PRIVATE
+            -Wall
+            -Wextra
+            -Werror=unused-parameter
+            $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-vla-cxx-extension>
+    )
 endif()
 
 # Check if the parent project enabled sanitizers

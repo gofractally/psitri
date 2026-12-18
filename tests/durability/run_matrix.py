@@ -125,7 +125,12 @@ finally:
     save()
 if not report['passed'] and report['cases']:
     # The files are removed below, so what failed is said here.
-    print('last case: ' + json.dumps(report['cases'][-1], indent=2), file=sys.stderr)
+    last = report['cases'][-1]
+    print('last case: ' + json.dumps(last, indent=2), file=sys.stderr)
+    for kind in ('stdout', 'stderr'):
+        for file in sorted(evidence.glob(last['label'] + '*.' + kind)):
+            text = file.read_text(errors='replace')
+            print('--- %s (%d bytes, the last 4000 shown) ---\n%s' % (file.name, len(text), text[-4000:]), file=sys.stderr)
 print(json.dumps({'evidence': str(evidence) if keep else None, 'passed': report['passed'], 'cases': len(report['cases']), 'error': report.get('error')}))
 if not keep:
     shutil.rmtree(output, ignore_errors=True)

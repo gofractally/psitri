@@ -32,6 +32,8 @@ option(BUILD_TESTS "Build test suites" ${PSITRI_IS_TOP})
 option(BUILD_BENCHMARKS "Build benchmarks" ${PSITRI_IS_TOP})
 if(BUILD_TESTS)
     enable_testing()
+    # psitri_test/scratch.hpp: where a test puts what it makes, and removes it.
+    include_directories("${CMAKE_CURRENT_SOURCE_DIR}/tests/include")
 endif()
 
 # ── vendored deps: psio + ucc (dependency-pattern §6b, co-dev defaults) ──────

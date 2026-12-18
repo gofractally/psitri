@@ -4,6 +4,7 @@
 // stamp_death→reclaim returns the slot to free, and the arena fully drains.
 // ~6M ops across classes. (Version-liveness model: "delete" = stamp a death
 // version, then the GC reclaims; here the test reclaims immediately.)
+#include <psitri_test/scratch.hpp>
 #include <sal_gc/fixed_allocator.hpp>
 #include <cstdio>
 #include <random>
@@ -13,7 +14,7 @@ using namespace sal_gc;
 
 template<uint32_t SB>
 int fuzz(const char* name, int ops){
-   namespace fs=std::filesystem; auto dir=fs::temp_directory_path()/("fa_"+std::string(name)); fs::remove_all(dir);
+   namespace fs=std::filesystem; auto dir=psitri_test::scratch()/("fa_"+std::string(name)); fs::remove_all(dir);
    fixed_allocator<SB> fa(typename fixed_allocator<SB>::config{.dir=dir, .name=name});
    auto ses=fa.start_session();
    std::mt19937 r(99);

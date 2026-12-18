@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstdio>
@@ -27,7 +28,7 @@ namespace
 
    std::filesystem::path tmp(const char* name)
    {
-      return std::filesystem::temp_directory_path() / name;
+      return psitri_test::scratch() / name;
    }
 }  // namespace
 

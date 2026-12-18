@@ -6,6 +6,7 @@
 // per-txn versioning viable: a transaction that writes the same key 100
 // times produces 1 chain entry, not 100.
 
+#include <psitri_test/scratch.hpp>
 #include <unistd.h>
 #include <catch2/catch_all.hpp>
 #include <chrono>
@@ -33,7 +34,7 @@ namespace
       ptv_db()
       {
          auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-         dir     = std::filesystem::temp_directory_path() /
+         dir     = psitri_test::scratch() /
                    ("psitri_ptv_" + std::to_string(getpid()) + "_" + std::to_string(ts));
          std::filesystem::remove_all(dir);
          alloc = std::make_unique<sal::allocator>(dir, sal::runtime_config());
@@ -285,7 +286,7 @@ namespace
       ptv_pubapi_db()
       {
          auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-         dir     = std::filesystem::temp_directory_path() /
+         dir     = psitri_test::scratch() /
                    ("psitri_ptv_pub_" + std::to_string(getpid()) + "_" + std::to_string(ts));
          std::filesystem::remove_all(dir);
          std::filesystem::create_directories(dir / "data");

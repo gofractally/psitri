@@ -11,6 +11,7 @@
 //      every copy that dies gives one back — through overwrite, remove, abort,
 //      copy-on-write of a shared page, page splits, external records, the
 //      background release thread, and across close and recovery.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
@@ -114,7 +115,7 @@ namespace
    {
       std::filesystem::path path;
       explicit temp_dir(const char* name)
-          : path(std::filesystem::temp_directory_path() /
+          : path(psitri_test::scratch() /
                  (std::string("psitri-typed-") + name + "-" + std::to_string(::getpid())))
       {
          std::filesystem::remove_all(path);

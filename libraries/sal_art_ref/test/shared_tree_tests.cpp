@@ -1,6 +1,7 @@
 // shared_tree: the handle that carries a tree between the single writer and reader threads.
 // Readers open their own cursors on snapshots the writer shared, concurrently with further
 // publication, and drop the references on their own threads.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
@@ -61,7 +62,7 @@ namespace
 
 TEST_CASE("shared_tree: readers on shared snapshots run beside the writer", "[shared_tree]")
 {
-   const auto dir = std::filesystem::temp_directory_path() / "heart_shared_tree";
+   const auto dir = psitri_test::scratch() / "heart_shared_tree";
    std::filesystem::remove_all(dir);
    uint64_t baseline = 0;
    {
@@ -182,7 +183,7 @@ TEST_CASE("shared_tree: readers on shared snapshots run beside the writer", "[sh
 TEST_CASE("shared_tree: seeks and point reads agree after single-key edits of kept versions",
           "[shared_tree][versions]")
 {
-   const auto dir = std::filesystem::temp_directory_path() / "heart_shared_tree_versions";
+   const auto dir = psitri_test::scratch() / "heart_shared_tree_versions";
    std::filesystem::remove_all(dir);
    {
       auto db     = engine::database::open(dir, sal::open_mode::create_only);
@@ -296,7 +297,7 @@ TEST_CASE("shared_tree: seeks and point reads agree after single-key edits of ke
 // session relies on running out of sessions being an exception it can catch.
 TEST_CASE("starting more read sessions than the allocator has slots throws", "[shared_tree][limit]")
 {
-   const auto dir = std::filesystem::temp_directory_path() / "heart_session_limit";
+   const auto dir = psitri_test::scratch() / "heart_session_limit";
    std::filesystem::remove_all(dir);
    {
       auto db = engine::database::open(dir, sal::open_mode::create_only);

@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <algorithm>
 #include <chrono>
@@ -93,7 +94,7 @@ namespace
       std::shared_ptr<write_session> ses;
 
       test_db(const std::string& name = "public_api_testdb")
-          : dir(name)
+          : dir((psitri_test::scratch() / name).string())
       {
          std::filesystem::remove_all(dir);
          std::filesystem::create_directories(dir + "/data");
@@ -175,7 +176,7 @@ TEST_CASE("multi-root transaction publishes additional roots with their write ve
 TEST_CASE("multi-root transaction records recovery metadata for each dirty root",
           "[public-api][multi-root][recovery]")
 {
-   const std::filesystem::path dir = "multi_root_recovery_marker_testdb";
+   const std::filesystem::path dir = psitri_test::scratch() / "multi_root_recovery_marker_testdb";
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir / "data");
 
@@ -776,7 +777,7 @@ TEST_CASE("multiple independent roots", "[public-api][session]")
 
 TEST_CASE("database reopen preserves data", "[public-api][database]")
 {
-   const std::string dir = "reopen_testdb";
+   const std::string dir = (psitri_test::scratch() / "reopen_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 

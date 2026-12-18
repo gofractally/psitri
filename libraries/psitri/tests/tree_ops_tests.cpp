@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <psitri/database.hpp>
 #include <psitri/database_impl.hpp>
@@ -21,7 +22,7 @@ namespace
       std::shared_ptr<write_session> ses;
 
       test_db(const std::string& name = "tree_ops_testdb")
-          : dir(name)
+          : dir((psitri_test::scratch() / name).string())
       {
          std::filesystem::remove_all(dir);
          std::filesystem::create_directories(dir + "/data");

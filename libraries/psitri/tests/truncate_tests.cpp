@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <filesystem>
 #include <psitri/database.hpp>
@@ -12,7 +13,7 @@ using namespace psitri;
 
 namespace
 {
-   const std::string test_dir = "truncate_testdb";
+   const std::string test_dir = (psitri_test::scratch() / "truncate_testdb").string();
 
    struct truncate_test_db
    {

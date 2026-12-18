@@ -1,6 +1,7 @@
 // Test: DWAL cursor visibility after committed transactions
 // Verifies all four read modes: trie, buffered, fresh, latest.
 
+#include <psitri_test/scratch.hpp>
 #include <psitri/database.hpp>
 #include <psitri/database_impl.hpp>
 #include <psitri/dwal/dwal_database.hpp>
@@ -24,7 +25,7 @@ struct test_db {
 static test_db make_test_db(const std::string& name,
                             psitri::dwal::dwal_config cfg = {})
 {
-   auto path = fs::temp_directory_path() / name;
+   auto path = psitri_test::scratch() / name;
    fs::remove_all(path);
 
    auto psi_db = psitri::database::create(path / "data");

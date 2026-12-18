@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
@@ -19,7 +20,7 @@ namespace
       small_temp()
       {
          auto name =
-             (std::filesystem::temp_directory_path() / "psitri-small-large-XXXXXX").string();
+             (psitri_test::scratch() / "psitri-small-large-XXXXXX").string();
          if (!::mkdtemp(name.data()))
             throw std::runtime_error("mkdtemp failed");
          path = name;

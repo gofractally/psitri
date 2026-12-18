@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <mdbx.h>
@@ -16,7 +17,7 @@ namespace fs = std::filesystem;
 
 static fs::path make_temp_dir(const char* prefix)
 {
-   auto p = fs::temp_directory_path() / (std::string(prefix) + "_mdbx_test");
+   auto p = psitri_test::scratch() / (std::string(prefix) + "_mdbx_test");
    fs::remove_all(p);  // Clean any leftover from prior run
    fs::create_directories(p);
    return p;
@@ -89,7 +90,7 @@ TEST_CASE("C API: Silkworm env options, marker file, and copy",
           "[mdbx][c-api][silkworm]")
 {
    auto dir = make_temp_dir("c_env_silkworm");
-   auto copy_dir = fs::temp_directory_path() / "c_env_silkworm_copy_mdbx_test";
+   auto copy_dir = psitri_test::scratch() / "c_env_silkworm_copy_mdbx_test";
    fs::remove_all(copy_dir);
 
    MDBX_env* env = nullptr;

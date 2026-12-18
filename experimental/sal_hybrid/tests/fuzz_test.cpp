@@ -1,5 +1,6 @@
 // sal_hybrid allocator robustness gate (design §8): random alloc/free, verify no
 // overlap, full reclaim, refcount lifecycle. Plain main (no Catch2 dep).
+#include <psitri_test/scratch.hpp>
 #include <sal_hybrid/arena.hpp>
 
 #include <cstdio>
@@ -26,7 +27,7 @@ namespace
 int main()
 {
    namespace fs = std::filesystem;
-   const fs::path dir = fs::temp_directory_path() / "sal_hybrid_fuzz";
+   const fs::path dir = psitri_test::scratch() / "sal_hybrid_fuzz";
    fs::remove_all(dir);
 
    sal_hybrid::arena a(sal_hybrid::arena_config{.dir = dir});

@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <sal/debug.hpp>
 #include <sal/mapping.hpp>
@@ -19,7 +20,7 @@ constexpr size_t MEDIUM_SIZE = 4 * MB;   // 4 MB for initial content
 TEST_CASE("Memory mapping basic operations", "[mapping]")
 {
    // Create a temporary file path
-   fs::path temp_path = fs::temp_directory_path() / "sal_test_mapping.dat";
+   fs::path temp_path = psitri_test::scratch() / "sal_test_mapping.dat";
 
    // Make sure we start clean
    fs::remove(temp_path);
@@ -163,7 +164,7 @@ namespace
 TEST_CASE("A mapping given up beside a child process leaves its file unlocked", "[mapping][lock]")
 {
    const fs::path path =
-       fs::temp_directory_path() / ("sal_test_mapping_unlock_" + std::to_string(::getpid()) + ".dat");
+       psitri_test::scratch() / ("sal_test_mapping_unlock_" + std::to_string(::getpid()) + ".dat");
    fs::remove(path);
    {
       sal::mapping made(path, sal::access_mode::read_write);

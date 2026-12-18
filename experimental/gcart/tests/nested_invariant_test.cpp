@@ -16,6 +16,7 @@
 // needed). A "held snapshot" is modelled by keeping a saved (root_tag, root_ptr) +
 // bumping the write version so the live root reads birth<_V and clones (the SAME COW
 // the kv reader pin triggers).
+#include <psitri_test/scratch.hpp>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -62,7 +63,7 @@ static bool body_eq(const void* a, const void* b)
 // ── (1) UNIQUE == SHARED == CREATE body byte identity ──────────────────────────
 static void test_byte_identity()
 {
-   auto dir = fs::temp_directory_path() / "gni_byteid";
+   auto dir = psitri_test::scratch() / "gni_byteid";
    fs::remove_all(dir);
    engine e(dir);
 
@@ -120,7 +121,7 @@ static void test_byte_identity()
 //    a pre-existing gcart constraint at 255 — never enters.)
 static void test_inline_127_boundary()
 {
-   auto dir = fs::temp_directory_path() / "gni_slen";
+   auto dir = psitri_test::scratch() / "gni_slen";
    fs::remove_all(dir);
    engine e(dir);
    tree   t(e);
@@ -153,7 +154,7 @@ static void test_inline_127_boundary()
 //    node: the FIRST edit → exactly one fresh cl1 + one log_shallow of the old line.
 static void test_inplace_vs_clone_counts()
 {
-   auto dir = fs::temp_directory_path() / "gni_counts";
+   auto dir = psitri_test::scratch() / "gni_counts";
    fs::remove_all(dir);
    engine e(dir);
    tree   t(e);
@@ -197,7 +198,7 @@ static void test_inplace_vs_clone_counts()
 //    content cross-check with periodic held-snapshot edits (the UAF class). ──────
 static void test_overflow_remove_oracle()
 {
-   auto dir = fs::temp_directory_path() / "gni_oracle";
+   auto dir = psitri_test::scratch() / "gni_oracle";
    fs::remove_all(dir);
    engine e(dir);
    tree   t(e);

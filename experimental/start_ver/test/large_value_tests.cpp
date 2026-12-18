@@ -4,6 +4,7 @@
 // This drives the FULL lifecycle through the public kv API: insert / get /
 // update / remove / iterate / reopen-recover, with sizes spanning the
 // line<->large boundary and a >0.5 MB value that must throw a clear error.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
@@ -59,7 +60,7 @@ namespace
 // (leaf <= ~8 KB), 9000/100000/524000 B force value_large; one >0.5 MB throws.
 TEST_CASE("kv large values: round-trip across the line/large boundary", "[large_value]")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_largeval";
+   auto dir = psitri_test::scratch() / "part_kv_largeval";
    fs::remove_all(dir);
 
    const std::vector<size_t> sizes = {8000, 9000, 16384, 100000, 524000};
@@ -188,7 +189,7 @@ TEST_CASE("kv large values: round-trip across the line/large boundary", "[large_
 // A value larger than the large arena's 0.5 MB object cap throws a clear error.
 TEST_CASE("kv large values: above the 0.5 MB cap throws", "[large_value]")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_largeval_cap";
+   auto dir = psitri_test::scratch() / "part_kv_largeval_cap";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -206,7 +207,7 @@ TEST_CASE("kv large values: above the 0.5 MB cap throws", "[large_value]")
 // updates and removes, all verified against a std::map oracle, then drained.
 TEST_CASE("kv large values: mixed-size fuzz vs oracle", "[large_value]")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_largeval_fuzz";
+   auto dir = psitri_test::scratch() / "part_kv_largeval_fuzz";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -322,7 +323,7 @@ TEST_CASE("kv large values: mixed-size fuzz vs oracle", "[large_value]")
 // other bytes (or an invalid_type throw / fault) = a freed value was read => bug.
 TEST_CASE("kv large values: concurrent snapshot never reads a freed value", "[large_value][mt]")
 {
-   auto dir = fs::temp_directory_path() / "sv_largeval_mt";
+   auto dir = psitri_test::scratch() / "sv_largeval_mt";
    fs::remove_all(dir);
    start_ver::kv::runtime_config cfg;  // background_release ON (drain thread runs)
    auto db = start_ver::kv::database::open(dir, cfg);
@@ -419,7 +420,7 @@ TEST_CASE("kv large values: concurrent snapshot never reads a freed value", "[la
 TEST_CASE("kv: flush_releases drains inline (no spin) + pinned snapshot keeps its value",
           "[large_value]")
 {
-   auto dir = fs::temp_directory_path() / "sv_flush_inline";
+   auto dir = psitri_test::scratch() / "sv_flush_inline";
    fs::remove_all(dir);
    start_ver::kv::runtime_config cfg;
    cfg.background_release = false;  // no drain thread => flush_releases must drain inline

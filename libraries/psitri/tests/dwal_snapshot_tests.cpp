@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <psitri/dwal/read_snapshot.hpp>
 #include <psitri/dwal/dwal_transaction.hpp>
@@ -67,7 +68,7 @@ TEST_CASE("DWAL admission allows shared owners and excludes writers", "[dwal][ad
 
 TEST_CASE("DWAL snapshots retain values and range deletes across arena rotation", "[dwal][snapshot-regression]")
 {
-   auto path = std::filesystem::temp_directory_path() /
+   auto path = psitri_test::scratch() /
                ("dwal_snapshot_" + std::to_string(getpid()));
    std::filesystem::remove_all(path);
    auto db = psitri::database::create(path / "db");
@@ -130,7 +131,7 @@ TEST_CASE("DWAL snapshots retain values and range deletes across arena rotation"
 
 TEST_CASE("DWAL snapshot capture waits for an in-progress writer", "[dwal][snapshot-regression]")
 {
-   auto path = std::filesystem::temp_directory_path() /
+   auto path = psitri_test::scratch() /
                ("dwal_snapshot_pending_" + std::to_string(getpid()));
    std::filesystem::remove_all(path);
    auto db = psitri::database::create(path / "db");

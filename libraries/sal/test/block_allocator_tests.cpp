@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <sal/block_allocator.hpp>
 #include <sal/debug.hpp>
@@ -46,7 +47,7 @@ TEST_CASE("Block size validation", "[block_allocator]")
    SECTION("Constructor validation")
    {
       // Create a temporary file path
-      fs::path temp_path = fs::temp_directory_path() / "sal_test_block_file.dat";
+      fs::path temp_path = psitri_test::scratch() / "sal_test_block_file.dat";
       fs::remove(temp_path);
 
       // Valid block sizes (multiples of os_page_size) should work with any max_blocks
@@ -130,7 +131,7 @@ TEST_CASE("Find maximum reservation size", "[block_allocator][virtual_memory]")
 TEST_CASE("Block allocator basic operations", "[block_allocator]")
 {
    // Create a temporary file path
-   fs::path temp_path = fs::temp_directory_path() / "sal_test_block_file.dat";
+   fs::path temp_path = psitri_test::scratch() / "sal_test_block_file.dat";
 
    // Make sure we start clean
    fs::remove(temp_path);
@@ -363,7 +364,7 @@ TEST_CASE("Block allocator basic operations", "[block_allocator]")
 TEST_CASE("Block allocator truncate operations", "[block_allocator]")
 {
    // Create a temporary file path
-   fs::path temp_path = fs::temp_directory_path() / "sal_test_block_file_truncate.dat";
+   fs::path temp_path = psitri_test::scratch() / "sal_test_block_file_truncate.dat";
 
    // Make sure we start clean
    fs::remove(temp_path);
@@ -472,7 +473,7 @@ namespace
       fs::path path;
       reservation_test_dir()
       {
-         std::string pattern = (fs::temp_directory_path() / "sal-block-reserve-XXXXXX").string();
+         std::string pattern = (psitri_test::scratch() / "sal-block-reserve-XXXXXX").string();
          if (::mkdtemp(pattern.data()) == nullptr)
             throw std::runtime_error("mkdtemp failed");
          path = pattern;
@@ -628,7 +629,7 @@ TEST_CASE("A block file given up beside a child process is left unlocked",
           "[block_allocator][lock]")
 {
    const fs::path path =
-       fs::temp_directory_path() / ("sal_test_blocks_unlock_" + std::to_string(::getpid()) + ".dat");
+       psitri_test::scratch() / ("sal_test_blocks_unlock_" + std::to_string(::getpid()) + ".dat");
    fs::remove(path);
    {
       sal::block_allocator made(path, BLOCK_SIZE, MAX_BLOCKS);

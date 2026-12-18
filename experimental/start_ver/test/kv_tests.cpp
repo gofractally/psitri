@@ -1,6 +1,7 @@
 // start_ver::kv end-to-end vs oracle, mirroring the kv-compat battery's phases
 // (batched commits — which retain the live root and force COW/demotion on the
 // next batch — then updates, removes, fuzz). Stops at first divergence.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
@@ -48,7 +49,7 @@ namespace
 
 TEST_CASE("kv battery: batched commits, updates, removes vs oracle")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_battery";
+   auto dir = psitri_test::scratch() / "part_kv_battery";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -161,7 +162,7 @@ TEST_CASE("kv battery: batched commits, updates, removes vs oracle")
 
 TEST_CASE("dense ladder: every tier boundary, narrow ranges, shared-seg widen")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_ladder";
+   auto dir = psitri_test::scratch() / "part_kv_ladder";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -266,7 +267,7 @@ TEST_CASE("pages: reprefix overflow splits the original (diverging key, fat cell
    // A page whose LCP is deep and whose cells are near the inline cap: a key
    // diverging early forces a reprefix whose longer suffixes can NOT fit the
    // rebuilt page — the engine must split the original and retry, never drop.
-   auto dir = fs::temp_directory_path() / "part_kv_reprefix";
+   auto dir = psitri_test::scratch() / "part_kv_reprefix";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -326,7 +327,7 @@ TEST_CASE("kv terms: a key that is a strict prefix of >64 same-byte siblings")
    // Burst shape that silently dropped the bucket term under NDEBUG: the
    // bucket holds a term ("base" == its prefix) and 64+ entries that all
    // share the next byte, so the rebuilt subtree tops with a prefix node.
-   auto dir = fs::temp_directory_path() / "part_kv_terms";
+   auto dir = psitri_test::scratch() / "part_kv_terms";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -407,7 +408,7 @@ TEST_CASE("synchronous mode: background_release=false drains identically")
 {
    // the queue reports blocked-forever; every cascade runs on its caller —
    // same battery shape, same drain gate, no second thread
-   auto dir = fs::temp_directory_path() / "part_kv_sync";
+   auto dir = psitri_test::scratch() / "part_kv_sync";
    fs::remove_all(dir);
    start_ver::kv::runtime_config cfg;
    cfg.background_release = false;
@@ -442,7 +443,7 @@ TEST_CASE("synchronous mode: background_release=false drains identically")
 
 TEST_CASE("kv churn: repeated overwrites under generation turnover drain fully")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_churn";
+   auto dir = psitri_test::scratch() / "part_kv_churn";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -489,7 +490,7 @@ TEST_CASE("kv churn: repeated overwrites under generation turnover drain fully")
 
 TEST_CASE("cursor bidirectional: seek_last/prev/rend conform to std::map order")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_bidir";
+   auto dir = psitri_test::scratch() / "part_kv_bidir";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -594,7 +595,7 @@ TEST_CASE("cursor bidirectional: seek_last/prev/rend conform to std::map order")
 
 TEST_CASE("tree_root: refcounted version roots — held trees live, last drop reaps exactly")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_treeroot";
+   auto dir = psitri_test::scratch() / "part_kv_treeroot";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -688,7 +689,7 @@ TEST_CASE("tree_root: refcounted version roots — held trees live, last drop re
 
 TEST_CASE("multi-root: basic commit, RYW per root, abort rolls back all roots")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_multiroot";
+   auto dir = psitri_test::scratch() / "part_kv_multiroot";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -733,7 +734,7 @@ TEST_CASE("multi-root: basic commit, RYW per root, abort rolls back all roots")
 
 TEST_CASE("multi-root: set_root exchange — the rotation, abort-safe, leak-exact")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_setroot";
+   auto dir = psitri_test::scratch() / "part_kv_setroot";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -819,7 +820,7 @@ TEST_CASE("multi-root: set_root exchange — the rotation, abort-safe, leak-exac
 
 TEST_CASE("BENCH density read")  // [.bench] inline-children density-lookup win — RANDOM U64 keys
 {
-   auto dir = fs::temp_directory_path() / "bench_density";
+   auto dir = psitri_test::scratch() / "bench_density";
    fs::remove_all(dir);
    auto db  = start_ver::kv::database::create(dir);
    auto ses = db->start_write_session();

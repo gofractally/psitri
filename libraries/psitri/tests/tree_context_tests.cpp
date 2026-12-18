@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <chrono>
 #include <fstream>
@@ -31,7 +32,7 @@ namespace
       {
          auto ts =
              std::chrono::steady_clock::now().time_since_epoch().count();
-         path = std::filesystem::temp_directory_path() /
+         path = psitri_test::scratch() /
                 ("psitri_treectx_" + std::string(label) + "_" +
                  std::to_string(getpid()) + "_" + std::to_string(ts));
          std::filesystem::remove_all(path);

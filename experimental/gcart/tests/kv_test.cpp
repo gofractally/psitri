@@ -1,5 +1,6 @@
 // gcart::kv adb adapter — CRUD + snapshot isolation + concurrent MVCC
 // (4 readers + writer, lock-free across the 3 regions). 0 fails expected.
+#include <psitri_test/scratch.hpp>
 #include <unistd.h>
 #include <adb/concepts.hpp>
 #include <adb/testing/kv_conformance.hpp>
@@ -48,7 +49,7 @@ int main()
       std::vector<fs::path> made;
       fs::path operator()(const char* name)
       {
-         made.push_back(fs::temp_directory_path() /
+         made.push_back(psitri_test::scratch() /
                         (std::string("gcart_") + name + "_" + std::to_string(::getpid())));
          return made.back();
       }

@@ -2,6 +2,7 @@
 // commit msync + write-amp stats, refcount bands + read-session slots, and the
 // commit-ordering protocol under SIGKILL (root flipped => new data, not
 // flipped => old tree intact).
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <signal.h>
@@ -23,7 +24,7 @@ namespace
    fs::path tmp_dir(const char* tag)
    {
       static std::mt19937_64 rng(std::random_device{}());
-      auto p = fs::temp_directory_path() / (std::string("part_") + tag + "_" +
+      auto p = psitri_test::scratch() / (std::string("part_") + tag + "_" +
                                             std::to_string(rng()));
       fs::remove_all(p);
       return p;

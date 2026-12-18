@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <atomic>
 #include <filesystem>
@@ -50,7 +51,7 @@ namespace
 TEST_CASE("the last reference is never dropped to zero before the object is protected",
           "[sal][release]")
 {
-   const auto path = fs::temp_directory_path() / "sal_release_not_through_zero_test";
+   const auto path = psitri_test::scratch() / "sal_release_not_through_zero_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {
@@ -108,7 +109,7 @@ TEST_CASE("the last reference is never dropped to zero before the object is prot
 TEST_CASE("the 65th session is refused with an exception and a freed slot can be reused",
           "[sal][session][limit]")
 {
-   const auto path = fs::temp_directory_path() / "sal_session_limit_test";
+   const auto path = psitri_test::scratch() / "sal_session_limit_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {
@@ -144,7 +145,7 @@ TEST_CASE("the 65th session is refused with an exception and a freed slot can be
 // The retain that would pass the limit throws and leaves the count alone.
 TEST_CASE("a retain past the reference limit throws and changes nothing", "[sal][release][limit]")
 {
-   const auto path = fs::temp_directory_path() / "sal_reference_limit_test";
+   const auto path = psitri_test::scratch() / "sal_reference_limit_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {

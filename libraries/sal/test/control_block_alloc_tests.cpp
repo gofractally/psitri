@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <sal/memory_locking.hpp>
 #include <sal/control_block.hpp>
@@ -30,7 +31,7 @@ void init_test_ptr(sal::control_block* ptr, uint32_t cacheline_val, int ref_coun
 TEST_CASE("ControlBlockAllocBasic", "[sal][control_block_alloc]")
 {
    // Create a temporary directory for tests
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 
@@ -222,7 +223,7 @@ TEST_CASE("ControlBlockAllocPersistence", "[sal][control_block_alloc]")
    // The counters this case reads exist only with memory locking on.
    memory_locking_scope locking(true);
    // Create a temporary directory for tests
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_persist_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_persist_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 
@@ -283,7 +284,7 @@ TEST_CASE("ControlBlockAllocPersistence", "[sal][control_block_alloc]")
 TEST_CASE("ControlBlockAllocLargeAllocFree", "[sal][control_block_alloc]")
 {
    // Create a temporary directory for tests
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_large_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_large_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 
@@ -345,7 +346,7 @@ TEST_CASE("ControlBlockAllocMultithreaded", "[sal][control_block_alloc][multithr
    sal::set_current_thread_name("TestMain");
 
    // Create a temporary directory for tests
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_mt_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_mt_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 
@@ -489,7 +490,7 @@ TEST_CASE("ControlBlockAllocMultithreaded", "[sal][control_block_alloc][multithr
 TEST_CASE("ControlBlockAllocTryGet", "[sal][control_block_alloc]")
 {
    // Create a temporary directory for tests
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_try_get_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_try_get_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 
@@ -582,7 +583,7 @@ TEST_CASE("ControlBlockAllocTryGet", "[sal][control_block_alloc]")
 TEST_CASE("ControlBlockAllocUsedCount", "[sal][control_block_alloc]")
 {
    // Create a temporary directory for tests
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_used_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_used_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 
@@ -638,7 +639,7 @@ TEST_CASE("ControlBlockAllocUsedCount", "[sal][control_block_alloc]")
 TEST_CASE("ControlBlockAllocGetOrAlloc", "[sal][control_block_alloc]")
 {
    // Create a temporary directory for tests
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_get_or_alloc_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_get_or_alloc_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 
@@ -730,7 +731,7 @@ TEST_CASE("ControlBlockAllocGetOrAlloc", "[sal][control_block_alloc]")
 TEST_CASE("ControlBlockAllocZoneGrowth", "[sal][control_block_alloc]")
 {
    // Create a temporary directory for tests
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_zone_growth_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_zone_growth_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 
@@ -802,7 +803,7 @@ TEST_CASE("ControlBlockAllocZoneGrowth", "[sal][control_block_alloc]")
 TEST_CASE("ControlBlockAlloc8MZoneExpansion", "[sal][control_block_alloc][!mayfail][long]")
 {
    // Create a temporary directory for tests
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_8m_zone_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_8m_zone_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 
@@ -862,7 +863,7 @@ TEST_CASE("ControlBlockAlloc8MZoneExpansion", "[sal][control_block_alloc][!mayfa
 TEST_CASE("ControlBlockAllocRandomAllocFree10M", "[sal][control_block_alloc][!mayfail][long]")
 {
    // Create a temporary directory for tests
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_10m_random_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_10m_random_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 
@@ -959,7 +960,7 @@ TEST_CASE("ControlBlockAllocRandomAllocFree10M_Multithreaded",
    sal::set_current_thread_name("TestMainMT10M");
 
    // Create a temporary directory for tests
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_10m_random_mt_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_10m_random_mt_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 
@@ -1202,7 +1203,7 @@ TEST_CASE("control_block_alloc: a zone that cannot be added does not fail alloca
           "slots are free",
           "[sal][control_block_alloc]")
 {
-   std::string pattern = (fs::temp_directory_path() / "sal-cb-zone-XXXXXX").string();
+   std::string pattern = (psitri_test::scratch() / "sal-cb-zone-XXXXXX").string();
    REQUIRE(::mkdtemp(pattern.data()) != nullptr);
    const fs::path dir = pattern;
    struct cleanup

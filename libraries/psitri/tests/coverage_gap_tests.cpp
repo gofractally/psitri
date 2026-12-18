@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <psitri/database.hpp>
 #include <psitri/database_impl.hpp>
@@ -21,7 +22,7 @@ namespace
       std::shared_ptr<write_session> ses;
 
       test_db(const std::string& name = "coverage_gap_testdb")
-          : dir(name)
+          : dir((psitri_test::scratch() / name).string())
       {
          std::filesystem::remove_all(dir);
          std::filesystem::create_directories(dir + "/data");
@@ -92,7 +93,7 @@ namespace
 
 TEST_CASE("database::create creates new database", "[database][create]")
 {
-   const std::string dir = "create_testdb";
+   const std::string dir = (psitri_test::scratch() / "create_testdb").string();
    std::filesystem::remove_all(dir);
 
    {
@@ -121,7 +122,7 @@ TEST_CASE("database::create creates new database", "[database][create]")
 
 TEST_CASE("database::create throws if directory already exists", "[database][create]")
 {
-   const std::string dir = "create_exists_testdb";
+   const std::string dir = (psitri_test::scratch() / "create_exists_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -136,7 +137,7 @@ TEST_CASE("database::create throws if directory already exists", "[database][cre
 
 TEST_CASE("database::set_runtime_config updates config", "[database][config]")
 {
-   const std::string dir = "config_testdb";
+   const std::string dir = (psitri_test::scratch() / "config_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -179,7 +180,7 @@ TEST_CASE("database::set_runtime_config updates config", "[database][config]")
 
 TEST_CASE("database constructor rejects corrupted magic number", "[database][error]")
 {
-   const std::string dir = "magic_testdb";
+   const std::string dir = (psitri_test::scratch() / "magic_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -203,7 +204,7 @@ TEST_CASE("database constructor rejects corrupted magic number", "[database][err
 
 TEST_CASE("database constructor rejects wrong file size", "[database][error]")
 {
-   const std::string dir = "badsize_testdb";
+   const std::string dir = (psitri_test::scratch() / "badsize_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -359,7 +360,7 @@ TEST_CASE("range_remove across inner boundaries with value_nodes", "[range_remov
 
 TEST_CASE("range_remove on shared root (snapshot + modify)", "[range_remove][shared]")
 {
-   const std::string dir = "shared_range_testdb";
+   const std::string dir = (psitri_test::scratch() / "shared_range_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -475,7 +476,7 @@ TEST_CASE("range_remove releases value_nodes correctly", "[range_remove][value_n
 
 TEST_CASE("wait_for_compactor returns true on idle database", "[database][compactor]")
 {
-   const std::string dir = "compactor_testdb";
+   const std::string dir = (psitri_test::scratch() / "compactor_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -525,7 +526,7 @@ TEST_CASE("database dump and get_stats", "[database][diagnostics]")
 
 TEST_CASE("database::recover rebuilds from segments", "[database][recover]")
 {
-   const std::string dir = "recover_api_testdb";
+   const std::string dir = (psitri_test::scratch() / "recover_api_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -553,7 +554,7 @@ TEST_CASE("database::recover rebuilds from segments", "[database][recover]")
 
 TEST_CASE("database::reset_reference_counts on live database", "[database][recover]")
 {
-   const std::string dir = "reset_ref_testdb";
+   const std::string dir = (psitri_test::scratch() / "reset_ref_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 

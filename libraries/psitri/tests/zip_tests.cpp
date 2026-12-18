@@ -19,6 +19,7 @@
  * Value sizes are varied to cross the 64-byte value_node threshold.
  */
 
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <algorithm>
 #include <fstream>
@@ -48,7 +49,7 @@ namespace
       std::shared_ptr<write_session> ses;
 
       zip_db(const std::string& name = "zip_testdb")
-          : dir(name)
+          : dir((psitri_test::scratch() / name).string())
       {
          std::filesystem::remove_all(dir);
          std::filesystem::create_directories(dir + "/data");

@@ -1,10 +1,11 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <start_ref/kv.hpp>
 #include <unistd.h>
 
 TEST_CASE("Small Engine write sessions begin from the latest committed roots", "[session-refresh]")
 {
-   auto path = std::filesystem::temp_directory_path() / ("small_sessions_" + std::to_string(getpid()));
+   auto path = psitri_test::scratch() / ("small_sessions_" + std::to_string(getpid()));
    std::filesystem::remove_all(path);
    {
       auto db = start_ref::kv::database::create(path);
@@ -56,7 +57,7 @@ TEST_CASE("Small Engine write sessions begin from the latest committed roots", "
 // This suite is built with assertions on, so the detector is active here.
 TEST_CASE("Small Engine: two threads active on one write session are detected", "[session-threads]")
 {
-   auto path = std::filesystem::temp_directory_path() / ("small_two_threads_" + std::to_string(getpid()));
+   auto path = psitri_test::scratch() / ("small_two_threads_" + std::to_string(getpid()));
    std::filesystem::remove_all(path);
    // Serialized use from several threads is the supported pattern: no report.
    {

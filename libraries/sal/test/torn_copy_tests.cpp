@@ -12,6 +12,7 @@
 // store), recover the copy, and require the object's content. They also plant
 // such a header in a store by hand, as a build before the fix left it, and
 // require that recovery passes it over.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <fcntl.h>
 #include <unistd.h>
@@ -196,8 +197,8 @@ namespace
 TEST_CASE("a compactor that dies before it has written a copy leaves nothing recover() takes",
           "[sal][recovery][full_verify][torn_copy]")
 {
-   g_store = fs::temp_directory_path() / "sal_torn_copy_compactor_test";
-   g_image = fs::temp_directory_path() / "sal_torn_copy_compactor_image";
+   g_store = psitri_test::scratch() / "sal_torn_copy_compactor_test";
+   g_image = psitri_test::scratch() / "sal_torn_copy_compactor_image";
    fs::remove_all(g_store);
    fs::remove_all(g_image);
    fs::create_directories(g_store);
@@ -272,8 +273,8 @@ TEST_CASE("a compactor that dies before it has written a copy leaves nothing rec
 TEST_CASE("a writer that dies inside copy_on_write leaves nothing recover() takes",
           "[sal][recovery][full_verify][torn_copy]")
 {
-   g_store = fs::temp_directory_path() / "sal_torn_copy_cow_test";
-   g_image = fs::temp_directory_path() / "sal_torn_copy_cow_image";
+   g_store = psitri_test::scratch() / "sal_torn_copy_cow_test";
+   g_image = psitri_test::scratch() / "sal_torn_copy_cow_image";
    fs::remove_all(g_store);
    fs::remove_all(g_image);
    fs::create_directories(g_store);
@@ -319,7 +320,7 @@ TEST_CASE("a writer that dies inside copy_on_write leaves nothing recover() take
 // in front of something else, later in the same segment or in a newer one.
 TEST_CASE("recovery passes over a copy that is not whole", "[sal][recovery][full_verify][torn_copy]")
 {
-   const auto path = fs::temp_directory_path() / "sal_torn_copy_planted_test";
+   const auto path = psitri_test::scratch() / "sal_torn_copy_planted_test";
    fs::remove_all(path);
    fs::create_directories(path);
    const uint32_t size = 4096;
@@ -433,7 +434,7 @@ TEST_CASE("recovery passes over a copy that is not whole", "[sal][recovery][full
 TEST_CASE("a power-loss recovery passes over a copy that is not whole",
           "[sal][recovery][torn_copy]")
 {
-   const auto path = fs::temp_directory_path() / "sal_torn_copy_power_loss_test";
+   const auto path = psitri_test::scratch() / "sal_torn_copy_power_loss_test";
    fs::remove_all(path);
    fs::create_directories(path);
    const uint32_t size = 4096;

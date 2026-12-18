@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <psitri/database.hpp>
 #include <psitri/database_impl.hpp>
@@ -51,7 +52,7 @@ namespace
 
 TEST_CASE("no leaked references after many small commits", "[allocator]")
 {
-   const std::string dir = "freed_space_testdb";
+   const std::string dir = (psitri_test::scratch() / "freed_space_testdb").string();
    std::filesystem::remove_all(dir);
 
    {

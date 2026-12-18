@@ -2,6 +2,7 @@
 // oracle — cells/pages/SP lines, duplicate updates, shrink/grow, page
 // lifecycle, multi-line equal-stem runs. Single txn (no sharing) first;
 // sharing covered by the kv battery once PART_CBUCKET=1.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <filesystem>
@@ -27,7 +28,7 @@ namespace
       rig()
           : a([] {
                arena_config c;
-               c.dir = fs::temp_directory_path() / "part_cbu";
+               c.dir = psitri_test::scratch() / "part_cbu";
                fs::remove_all(c.dir);
                return c;
             }()),

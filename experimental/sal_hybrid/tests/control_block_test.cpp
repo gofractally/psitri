@@ -2,6 +2,7 @@
 // Proves: alloc hands out distinct ptr_addresses; cb_at resolves; free recycles
 // (ref==0 marker, offset=next free-list link, no resurrection); cas_move
 // relocates the offset under a stable ptr_address; reopen restores live CBs.
+#include <psitri_test/scratch.hpp>
 #include <sal_hybrid/control_block_alloc.hpp>
 #include <cstdio>
 #include <filesystem>
@@ -13,7 +14,7 @@ using namespace sal_hybrid;
 int main()
 {
    namespace fs = std::filesystem;
-   auto dir     = fs::temp_directory_path() / "sal_hybrid_cb";
+   auto dir     = psitri_test::scratch() / "sal_hybrid_cb";
    fs::remove_all(dir);
    int fails = 0;
    auto ck   = [&](bool c, const char* m) { if (!c) { ++fails; std::printf("FAIL %s\n", m); } };

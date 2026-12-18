@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <psitri/live_range_map.hpp>
 
@@ -229,7 +230,7 @@ TEST_CASE("live_range_map: batch add_dead_versions", "[live_range_map]")
 TEST_CASE("live_range_map: mapped storage persists ranges and pending versions",
           "[live_range_map][mapped]")
 {
-   auto path = std::filesystem::temp_directory_path() / "psitri_live_range_map_mapped_test.bin";
+   auto path = psitri_test::scratch() / "psitri_live_range_map_mapped_test.bin";
    std::filesystem::remove(path);
 
    {

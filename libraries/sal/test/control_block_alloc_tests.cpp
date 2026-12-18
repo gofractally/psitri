@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <sal/memory_locking.hpp>
 #include <sal/control_block.hpp>
 #include <sal/control_block_alloc.hpp>
 #include <sal/debug.hpp>
@@ -159,8 +160,67 @@ TEST_CASE("ControlBlockAllocBasic", "[sal][control_block_alloc]")
    fs::remove_all(temp_path);
 }
 
+namespace
+{
+   // Memory locking is off unless a process turns it on (sal/memory_locking.hpp).
+   struct memory_locking_scope
+   {
+      bool was = sal::memory_locking();
+      explicit memory_locking_scope(bool on) { sal::set_memory_locking(on); }
+      ~memory_locking_scope() { sal::set_memory_locking(was); }
+   };
+}  // namespace
+
+TEST_CASE("control blocks are not locked into memory unless locking is turned on",
+          "[sal][control_block_alloc][mlock]")
+{
+   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_mlock_off_test";
+   fs::remove_all(temp_path);
+   fs::create_directories(temp_path);
+
+   REQUIRE_FALSE(sal::memory_locking());
+   auto none = [](const sal::block_allocator::mlock_stats& s)
+   {
+      return s.successful_regions == 0 && s.failed_regions == 0 && s.skipped_regions == 0 &&
+             s.successful_bytes == 0 && s.failed_bytes == 0 && s.skipped_bytes == 0;
+   };
+   {
+      // Off: nothing attempted, so nothing succeeded, failed or was skipped,
+      // on a first open, after growth, and on a second open.
+      sal::control_block_alloc alloc(temp_path);
+      for (int i = 0; i < 20; ++i)
+         init_test_ptr(alloc.alloc().ptr, 100 + i, 1);
+      auto stats = alloc.get_mlock_stats();
+      REQUIRE_FALSE(stats.header_pinned);
+      REQUIRE(none(stats.zones));
+      REQUIRE(none(stats.free_list));
+   }
+   {
+      sal::control_block_alloc alloc(temp_path);
+      auto stats = alloc.get_mlock_stats();
+      REQUIRE_FALSE(stats.header_pinned);
+      REQUIRE(none(stats.zones));
+      REQUIRE(none(stats.free_list));
+   }
+   {
+      // On: every mapped block is accounted for one way or another (which
+      // way depends on the machine's RLIMIT_MEMLOCK).
+      memory_locking_scope on(true);
+      sal::control_block_alloc alloc(temp_path);
+      auto stats = alloc.get_mlock_stats();
+      REQUIRE((stats.zones.successful_regions + stats.zones.failed_regions +
+               stats.zones.skipped_regions) >= 1);
+      REQUIRE((stats.free_list.successful_regions + stats.free_list.failed_regions +
+               stats.free_list.skipped_regions) >= 1);
+   }
+   REQUIRE_FALSE(sal::memory_locking());
+   fs::remove_all(temp_path);
+}
+
 TEST_CASE("ControlBlockAllocPersistence", "[sal][control_block_alloc]")
 {
+   // The counters this case reads exist only with memory locking on.
+   memory_locking_scope locking(true);
    // Create a temporary directory for tests
    fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_persist_test";
    fs::remove_all(temp_path);

@@ -4,6 +4,7 @@
 #include <sal/block_allocator.hpp>
 #include <sal/crash_point.hpp>
 #include <sal/debug.hpp>
+#include <sal/memory_locking.hpp>
 
 #ifdef __linux__
 #include <linux/falloc.h>  // FALLOC_FL_PUNCH_HOLE, FALLOC_FL_KEEP_SIZE
@@ -396,6 +397,10 @@ namespace sal
 
    bool block_allocator::mlock_mapped_blocks_locked(uint32_t desired_num_blocks) noexcept
    {
+      // Nothing is attempted, counted or logged while memory locking is off.
+      if (!memory_locking())
+         return false;
+
       auto file_size = _file_size.load(std::memory_order_relaxed);
       if (!_mapped_base || _mapped_base == MAP_FAILED || file_size == 0)
          return true;

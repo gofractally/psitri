@@ -2,6 +2,7 @@
 #include <sal/debug.hpp>
 #include <sal/durable_io.hpp>
 #include <sal/mapping.hpp>
+#include <sal/memory_locking.hpp>
 
 #include <cassert>
 #include <system_error>
@@ -30,6 +31,8 @@ namespace sal
 
       void try_pin(bool* pinned, void* base, std::size_t size)
       {
+         if (*pinned && !memory_locking())
+            *pinned = false;
          if (*pinned)
          {
             bool success = ::mlock(base, size) == 0;

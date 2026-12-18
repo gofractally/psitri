@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <vector>
 #include <sal/alloc_header.hpp>
+#include <sal/memory_locking.hpp>
 #include <sal/allocator.hpp>
 #include <sys/stat.h>
 #include <sal/allocator_impl.hpp>
@@ -570,6 +571,9 @@ namespace sal
 #endif
       // Cap pinned cache budget to what RLIMIT_MEMLOCK will allow, using the value
       // already cached by block_allocator (no extra syscall needed).
+      // With memory locking off (sal/memory_locking.hpp) nothing is locked, so
+      // the limit bounds nothing and the budget is left as configured.
+      if (memory_locking())
       {
          uint64_t mlock_limit = _block_alloc.mlock_limit_bytes();
          if (mlock_limit != RLIM_INFINITY)
@@ -648,6 +652,9 @@ namespace sal
     */
    void allocator::mlock_pinned_segments()
    {
+      // Segments stay marked pinned; their pages are not locked.
+      if (!memory_locking())
+         return;
       auto& provider_state = _mapped_state->_segment_provider;
       for (auto seg : _mapped_state->_segment_provider.mlock_segments)
       {
@@ -736,7 +743,8 @@ namespace sal
          if (provider_state.mlock_segments.test(i))
          {
             auto* seg_ptr = get_segment(segment_number(i));
-            ::munlock(seg_ptr, segment_size);
+            if (memory_locking())
+               ::munlock(seg_ptr, segment_size);
             update_segment_pinned_state(segment_number(i), false);
          }
          provider_state.free_segments.reset(i);
@@ -953,8 +961,9 @@ namespace sal
       auto& provider = _mapped_state->_segment_provider;
       auto& seg_data = _mapped_state->_segment_data;
 
-      for (auto seg : provider.mlock_segments)
-         ::munlock(get_segment(segment_number(seg)), segment_size);
+      if (memory_locking())
+         for (auto seg : provider.mlock_segments)
+            ::munlock(get_segment(segment_number(seg)), segment_size);
       provider.mlock_segments.reset();
       provider.free_segments.reset();
       provider.ready_pinned_segments.clear();
@@ -4122,7 +4131,14 @@ namespace sal
          // if it is not already mlocked, mlock it
          if (not provider_state.mlock_segments.test(*seg_num))
          {
-            if (mlock(sp, segment_size) != 0) [[unlikely]]
+            if (!memory_locking())
+            {
+               // Marked pinned (placement and compaction follow the mark);
+               // its pages are not locked.
+               update_segment_pinned_state(seg_num, true);
+               provider_munlock_excess_segments();
+            }
+            else if (mlock(sp, segment_size) != 0) [[unlikely]]
             {
                provider_state.failed_mlock_regions.fetch_add(1, std::memory_order_relaxed);
                SAL_ERROR("mlock error({}) {}", errno, strerror(errno));
@@ -4141,7 +4157,11 @@ namespace sal
       {
          if (provider_state.mlock_segments.test(*seg_num))
          {
-            if (munlock(sp, segment_size) != 0) [[unlikely]]
+            if (!memory_locking())
+            {
+               // never locked: only the mark is cleared below
+            }
+            else if (munlock(sp, segment_size) != 0) [[unlikely]]
             {
                provider_state.failed_munlock_regions.fetch_add(1, std::memory_order_relaxed);
                SAL_ERROR("munlock error({}) {}", errno, strerror(errno));
@@ -4209,7 +4229,12 @@ namespace sal
          return;
 
       void* seg_ptr = get_segment(segment_number(oldest_seg));
-      if (munlock(seg_ptr, segment_size) != 0) [[unlikely]]
+      if (!memory_locking())
+      {
+         // never locked: only the mark is cleared
+         update_segment_pinned_state(segment_number(oldest_seg), false);
+      }
+      else if (munlock(seg_ptr, segment_size) != 0) [[unlikely]]
       {
          provider_state.failed_munlock_regions.fetch_add(1, std::memory_order_relaxed);
          SAL_ERROR("munlock error({}) {}", errno, strerror(errno));

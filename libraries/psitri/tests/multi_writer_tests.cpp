@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <atomic>
 #include <thread>
@@ -21,7 +22,7 @@ namespace
       std::shared_ptr<database> db;
 
       multi_writer_db(const std::string& name = "multi_writer_testdb")
-          : dir(name)
+          : dir((psitri_test::scratch() / name).string())
       {
          std::filesystem::remove_all(dir);
          std::filesystem::create_directories(dir + "/data");

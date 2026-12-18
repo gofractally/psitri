@@ -4,6 +4,7 @@
 //
 // Values are arbitrary, dynamically-sized byte arrays (psitri value_view), NOT
 // fixed u64s — the tests exercise variable-length values on purpose.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
@@ -36,7 +37,7 @@ namespace
    }
    std::filesystem::path tmp(const char* name)
    {
-      return std::filesystem::temp_directory_path() / name;
+      return psitri_test::scratch() / name;
    }
 
    // GENERAL ordered-surface correctness: validates EVERY read surface of a tree against a

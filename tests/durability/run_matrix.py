@@ -4,17 +4,30 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
+import sys
+import tempfile
 import time
 
 p = argparse.ArgumentParser()
 p.add_argument('--binary', required=True, type=Path)
-p.add_argument('--output', required=True, type=Path)
+# Where the evidence of this run is written. Without --output it is a new
+# folder under the temporary folder, and the run removes what it made when it
+# ends, pass or fail: each case's database as soon as the case is done, and at
+# the end the whole folder of the run. PSITRI_TEST_KEEP=1 keeps everything (to
+# look at a failure); the folder is then named on the last line. A folder
+# given with --output is the caller's: everything stays in it, as before.
+p.add_argument('--output', type=Path)
 a = p.parse_args()
-evidence = a.output / datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+made_output = a.output is None
+keep = not made_output or os.environ.get('PSITRI_TEST_KEEP', '0') not in ('', '0')
+output = Path(tempfile.mkdtemp(prefix='psitri-durable-io-')) if made_output else a.output
+evidence = output / datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
 evidence.mkdir(parents=True, exist_ok=False)
 binary = a.binary.resolve()
 report = {'platform': platform.platform(), 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
@@ -31,6 +44,13 @@ def digest(directory):
 
 def run(label, kind, mode, operation, number, durability):
     database = evidence / 'database' / label
+    try:
+        return run_case(label, kind, mode, operation, number, durability, database)
+    finally:
+        if not keep:
+            shutil.rmtree(database, ignore_errors=True)
+
+def run_case(label, kind, mode, operation, number, durability, database):
     argv = [str(binary), kind, str(database), mode, operation, str(number), durability]
     start = time.monotonic()
     result = subprocess.run(argv, capture_output=True, text=True, timeout=20)
@@ -103,5 +123,10 @@ except Exception as error:
     report['error'] = str(error)
 finally:
     save()
-print(json.dumps({'evidence': str(evidence), 'passed': report['passed'], 'cases': len(report['cases']), 'error': report.get('error')}))
+if not report['passed'] and report['cases']:
+    # The files are removed below, so what failed is said here.
+    print('last case: ' + json.dumps(report['cases'][-1], indent=2), file=sys.stderr)
+print(json.dumps({'evidence': str(evidence) if keep else None, 'passed': report['passed'], 'cases': len(report['cases']), 'error': report.get('error')}))
+if not keep:
+    shutil.rmtree(output, ignore_errors=True)
 raise SystemExit(0 if report['passed'] else 1)

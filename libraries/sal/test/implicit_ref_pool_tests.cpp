@@ -2,6 +2,7 @@
 // Validates the lifetime model (alloc=1, retain++, release--→was_last frees the slot),
 // conservation under churn, concurrent retain/release safety, and the recovery re-tally
 // (counts reconstructed from replayed handles into a freshly-cleared pool).
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <sal/implicit_ref_pool.hpp>
@@ -21,7 +22,7 @@ namespace
 {
    fs::path fresh(const char* n)
    {
-      auto p = fs::temp_directory_path() / n;
+      auto p = psitri_test::scratch() / n;
       fs::remove_all(p);
       return p;
    }

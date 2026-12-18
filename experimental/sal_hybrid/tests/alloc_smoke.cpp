@@ -8,6 +8,7 @@
 //
 // No Catch2 — just a main() that returns 0 on success so CTest can run it.
 
+#include <psitri_test/scratch.hpp>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -55,7 +56,7 @@ namespace
 
    fs::path temp_dir(std::string name)
    {
-      auto path = fs::temp_directory_path() / name;
+      auto path = psitri_test::scratch() / name;
       fs::remove_all(path);
       fs::create_directories(path);
       return path;

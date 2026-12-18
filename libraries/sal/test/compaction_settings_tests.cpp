@@ -5,6 +5,7 @@
 // compactor copied, syncs and their padding).
 //
 // The Rust port has the same cases: rust/sal/tests/compaction_settings.rs.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
 #include <atomic>
@@ -45,7 +46,7 @@ namespace
    {
       fs::path path;
       explicit temp_store(const char* name)
-          : path(fs::temp_directory_path() / (std::string("sal_compaction_settings_") + name +
+          : path(psitri_test::scratch() / (std::string("sal_compaction_settings_") + name +
                                               "_" + std::to_string(::getpid())))
       {
          fs::remove_all(path);

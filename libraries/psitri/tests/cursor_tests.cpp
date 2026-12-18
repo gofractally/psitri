@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <algorithm>
 #include <array>
@@ -26,7 +27,7 @@ namespace
       std::shared_ptr<write_session> ses;
 
       cursor_test_db(const std::string& name = "cursor_testdb")
-          : dir(name)
+          : dir((psitri_test::scratch() / name).string())
       {
          std::filesystem::remove_all(dir);
          std::filesystem::create_directories(dir + "/data");
@@ -542,7 +543,7 @@ TEST_CASE("cursor: iteration with mixed inline and value_node values", "[cursor]
 
 TEST_CASE("cursor: complex tree survives reopen", "[cursor][persistence]")
 {
-   const std::string dir = "cursor_complex_reopen";
+   const std::string dir = (psitri_test::scratch() / "cursor_complex_reopen").string();
    const int N = 300 / CURSOR_SCALE;
 
    std::map<std::string, std::string> expected;
@@ -667,7 +668,7 @@ TEST_CASE("cursor: count_keys respects snapshot versions after insert and remove
           "[.][cursor][mvcc][count_keys]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("count_keys_mvcc_versions_testdb");
+   auto db_path = psitri_test::scratch() / "count_keys_mvcc_versions_testdb";
    std::filesystem::remove_all(db_path);
 
    auto db = database::create(db_path);

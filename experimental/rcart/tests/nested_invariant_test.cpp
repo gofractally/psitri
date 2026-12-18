@@ -21,6 +21,7 @@
 // and verifies the engine drains to ZERO live bytes after both trees are dropped
 // (catches a missing retain / extra release in the shared path).
 
+#include <psitri_test/scratch.hpp>
 #include <rcart/tree.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -320,8 +321,8 @@ int main()
 
    // NOTE: sizeof(engine) is ~4 MB (big inline FIX tables), so TWO engines as stack
    // locals would overflow the 8 MB main stack (a stack-probe fault on entry). Heap them.
-   auto dirA = fs::temp_directory_path() / "rcart_inv_A";
-   auto dirB = fs::temp_directory_path() / "rcart_inv_B";
+   auto dirA = psitri_test::scratch() / "rcart_inv_A";
+   auto dirB = psitri_test::scratch() / "rcart_inv_B";
    fs::remove_all(dirA);
    fs::remove_all(dirB);
    auto    eAp  = std::make_unique<engine>(dirA);

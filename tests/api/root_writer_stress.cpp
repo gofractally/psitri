@@ -30,6 +30,7 @@
 //   PSITRI_ROOT_STRESS_OWN      keys each thread stores         (default 40)
 //   PSITRI_ROOT_STRESS_BIG_MB   size of the occasional large value, MiB (default 3)
 //   PSITRI_ROOT_STRESS_CHAIN    1 = root 0 is written at the same time (default 1)
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
@@ -179,7 +180,7 @@ TEST_CASE("A second root is written key by key by its own thread while others re
 
    for (unsigned round = 0; round < rounds; ++round)
    {
-      const auto dir = std::filesystem::temp_directory_path() /
+      const auto dir = psitri_test::scratch() /
                        ("psitri_root_writer_stress_" + std::to_string(::getpid()));
       std::filesystem::remove_all(dir);
       std::atomic<uint32_t> wrong{0}, missing{0};
@@ -300,7 +301,7 @@ TEST_CASE("Two write sessions publish two roots at the same time", "[two_roots]"
 
    for (unsigned round = 0; round < rounds; ++round)
    {
-      const auto dir = std::filesystem::temp_directory_path() /
+      const auto dir = psitri_test::scratch() /
                        ("psitri_two_roots_" + std::to_string(::getpid()));
       std::filesystem::remove_all(dir);
       std::atomic<uint32_t> wrong{0};
@@ -419,7 +420,7 @@ TEST_CASE("Two write sessions publish two roots at the same time", "[two_roots]"
 TEST_CASE("More versions of a dense tree are alive than a range counter can count", "[versions]")
 {
    const unsigned versions = env("PSITRI_VERSIONS", 600);
-   const auto     dir      = std::filesystem::temp_directory_path() /
+   const auto     dir      = psitri_test::scratch() /
                              ("psitri_versions_" + std::to_string(::getpid()));
    std::filesystem::remove_all(dir);
    {
@@ -514,7 +515,7 @@ TEST_CASE("A window of versions slides past the range counter's ceiling", "[vers
 {
    const unsigned window   = env("PSITRI_WINDOW", 300);
    const unsigned versions = env("PSITRI_WINDOW_VERSIONS", 3000);
-   const auto     dir      = std::filesystem::temp_directory_path() /
+   const auto     dir      = psitri_test::scratch() /
                              ("psitri_window_" + std::to_string(::getpid()));
    std::filesystem::remove_all(dir);
    {
@@ -654,7 +655,7 @@ TEST_CASE("Single-key publications of a dense root agree with a model", "[model]
 {
    const unsigned changes = env("PSITRI_MODEL_CHANGES", 4000);
    const unsigned seed    = env("PSITRI_MODEL_SEED", 1);
-   const auto     dir     = std::filesystem::temp_directory_path() /
+   const auto     dir     = psitri_test::scratch() /
                             ("psitri_model_" + std::to_string(::getpid()));
    std::filesystem::remove_all(dir);
    {
@@ -768,7 +769,7 @@ TEST_CASE("Many write sessions make their first write at the same moment", "[ses
    const unsigned rounds   = env("PSITRI_FIRST_WRITE_ROUNDS", 3);
    for (unsigned round = 0; round < rounds; ++round)
    {
-      const auto dir = std::filesystem::temp_directory_path() /
+      const auto dir = psitri_test::scratch() /
                        ("psitri_first_write_" + std::to_string(::getpid()));
       std::filesystem::remove_all(dir);
       {

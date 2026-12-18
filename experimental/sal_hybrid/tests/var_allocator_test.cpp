@@ -1,6 +1,7 @@
 // sal_hybrid var_allocator<Grain> fuzz — the SAL/movable region (suffix_value leaves,
 // 32B grain). Variable-size alloc/free robust: no live runs overlap, ref==1 on
 // alloc, release_one->free reclaims, arena drains. 2M ops across many segments.
+#include <psitri_test/scratch.hpp>
 #include <sal_hybrid/var_allocator.hpp>
 #include <cstdio>
 #include <cstring>
@@ -9,7 +10,7 @@
 #include <unordered_map>
 using namespace sal_hybrid;
 int main(){
-   namespace fs=std::filesystem; auto dir=fs::temp_directory_path()/"va32"; fs::remove_all(dir);
+   namespace fs=std::filesystem; auto dir=psitri_test::scratch()/"va32"; fs::remove_all(dir);
    var_allocator<32> va({.dir=dir,.name="sal"});
    auto ses=va.start_session();
    std::mt19937 r(7);

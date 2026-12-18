@@ -7,6 +7,7 @@
 // still hold roots, detached trees, and an open transaction. Nothing here injects
 // faults into the library: the process simply dies, as psinode would.
 #include <psitri/engines/big.hpp>
+#include <psitri_test/scratch.hpp>
 #include <sal/alloc_header.hpp>
 #include <sal/mapped_memory/segment.hpp>
 
@@ -789,13 +790,15 @@ namespace
 
 int main(int argc, char** argv)
 {
+   // Without a work directory the run makes its own under the temporary
+   // folder and removes it when it ends, pass or fail (PSITRI_TEST_KEEP=1
+   // keeps it). A work directory that is given is the caller's: the databases
+   // stay in it, as before.
+   std::optional<psitri_test::scratch_dir> own;
    if (argc < 2)
-   {
-      std::cerr << "usage: recovery_contract <workdir> [scenario]\n";
-      return 2;
-   }
+      own.emplace("psitri-recovery-contract");
    self = fs::absolute(argv[0]).string();
-   const fs::path work = fs::absolute(argv[1]);
+   const fs::path work = own ? own->path() : fs::absolute(argv[1]);
    try
    {
       if (argc >= 6 && std::string(argv[2]) == "writer-child")

@@ -1,6 +1,7 @@
 // start_ref::kv end-to-end vs oracle, mirroring the kv-compat battery's phases
 // (batched commits — which retain the live root and force COW/demotion on the
 // next batch — then updates, removes, fuzz). Stops at first divergence.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
@@ -48,7 +49,7 @@ namespace
 
 TEST_CASE("kv battery: batched commits, updates, removes vs oracle")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_battery";
+   auto dir = psitri_test::scratch() / "part_kv_battery";
    fs::remove_all(dir);
    auto db  = start_ref::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -161,7 +162,7 @@ TEST_CASE("kv battery: batched commits, updates, removes vs oracle")
 
 TEST_CASE("dense ladder: every tier boundary, narrow ranges, shared-seg widen")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_ladder";
+   auto dir = psitri_test::scratch() / "part_kv_ladder";
    fs::remove_all(dir);
    auto db  = start_ref::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -266,7 +267,7 @@ TEST_CASE("pages: reprefix overflow splits the original (diverging key, fat cell
    // A page whose LCP is deep and whose cells are near the inline cap: a key
    // diverging early forces a reprefix whose longer suffixes can NOT fit the
    // rebuilt page — the engine must split the original and retry, never drop.
-   auto dir = fs::temp_directory_path() / "part_kv_reprefix";
+   auto dir = psitri_test::scratch() / "part_kv_reprefix";
    fs::remove_all(dir);
    auto db  = start_ref::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -326,7 +327,7 @@ TEST_CASE("kv terms: a key that is a strict prefix of >64 same-byte siblings")
    // Burst shape that silently dropped the bucket term under NDEBUG: the
    // bucket holds a term ("base" == its prefix) and 64+ entries that all
    // share the next byte, so the rebuilt subtree tops with a prefix node.
-   auto dir = fs::temp_directory_path() / "part_kv_terms";
+   auto dir = psitri_test::scratch() / "part_kv_terms";
    fs::remove_all(dir);
    auto db  = start_ref::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -407,7 +408,7 @@ TEST_CASE("synchronous mode: background_release=false drains identically")
 {
    // the queue reports blocked-forever; every cascade runs on its caller —
    // same battery shape, same drain gate, no second thread
-   auto dir = fs::temp_directory_path() / "part_kv_sync";
+   auto dir = psitri_test::scratch() / "part_kv_sync";
    fs::remove_all(dir);
    start_ref::kv::runtime_config cfg;
    cfg.background_release = false;
@@ -442,7 +443,7 @@ TEST_CASE("synchronous mode: background_release=false drains identically")
 
 TEST_CASE("kv churn: repeated overwrites under generation turnover drain fully")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_churn";
+   auto dir = psitri_test::scratch() / "part_kv_churn";
    fs::remove_all(dir);
    auto db  = start_ref::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -507,7 +508,7 @@ namespace
 
 TEST_CASE("large values: >8KB and 0.5MB leaves route to the large arena and drain")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_large";
+   auto dir = psitri_test::scratch() / "part_kv_large";
    fs::remove_all(dir);
    auto db  = start_ref::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -603,7 +604,7 @@ TEST_CASE("large values: >8KB and 0.5MB leaves route to the large arena and drai
 // grow without bound and must drain fully.
 TEST_CASE("large values: many-key code-table churn drains the large arena")
 {
-   auto dir = fs::temp_directory_path() / "part_kv_large_churn";
+   auto dir = psitri_test::scratch() / "part_kv_large_churn";
    fs::remove_all(dir);
    auto db  = start_ref::kv::database::create(dir);
    auto ses = db->start_write_session();
@@ -695,7 +696,7 @@ TEST_CASE("kv: the last reference to a deep version is dropped on a small stack"
    for (bool background : {true, false})
    {
       INFO("background_release " << background);
-      auto dir = fs::temp_directory_path() / "part_kv_deep_release";
+      auto dir = psitri_test::scratch() / "part_kv_deep_release";
       fs::remove_all(dir);
       kv::runtime_config cfg;
       cfg.background_release = background;
@@ -762,7 +763,7 @@ namespace
 TEST_CASE("kv: a moved cursor stays on the key it stood on")
 {
    namespace kv = start_ref::kv;
-   auto dir = fs::temp_directory_path() / "part_kv_cursor_move";
+   auto dir = psitri_test::scratch() / "part_kv_cursor_move";
    fs::remove_all(dir);
    auto db = kv::database::create(dir);
    auto ws = db->start_write_session();

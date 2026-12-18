@@ -1,6 +1,7 @@
 // gcart spec-engine oracle — the §7 node taxonomy over 3 regions (FIX
 // setlist/full + SAL suffix_value), refcount COW. get/upsert vs std::map on
 // mixed string + hashed keys; reports bytes/key (target: beat sal_art_ref's 83).
+#include <psitri_test/scratch.hpp>
 #include <algorithm>
 #include <cstdio>
 #include <gcart/tree.hpp>
@@ -11,7 +12,7 @@
 int main()
 {
    namespace fs = std::filesystem;
-   auto dir     = fs::temp_directory_path() / "st_oracle";
+   auto dir     = psitri_test::scratch() / "st_oracle";
    fs::remove_all(dir);
    gcart::engine                  e(dir);
    gcart::tree                    t(e);

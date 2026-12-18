@@ -1,5 +1,6 @@
 // database::health(): the passive health figures of a store (gofractally/psibase#2396),
 // and the per-session operation counts the Large Engine's public operations feed.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <sys/mman.h>
@@ -25,7 +26,7 @@ namespace
    {
       std::filesystem::path path;
       explicit temp_dir(const char* name)
-          : path(std::filesystem::temp_directory_path() / (std::string("large_engine_health_") + name))
+          : path(psitri_test::scratch() / (std::string("large_engine_health_") + name))
       {
          std::filesystem::remove_all(path);
       }

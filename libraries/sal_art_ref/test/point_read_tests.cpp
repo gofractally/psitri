@@ -1,6 +1,7 @@
 // get_point: the point read with three outcomes (gofractally/psibase#2402). What
 // get(key, callback) does, and a key that holds a subtree is reported as such instead
 // of as not found; no cursor is positioned, and it counts as the callback get does.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
@@ -31,7 +32,7 @@ namespace
    {
       std::filesystem::path path;
       explicit temp_dir(const char* name)
-          : path(std::filesystem::temp_directory_path() / (std::string("large_engine_point_read_") + name))
+          : path(psitri_test::scratch() / (std::string("large_engine_point_read_") + name))
       {
          std::filesystem::remove_all(path);
       }

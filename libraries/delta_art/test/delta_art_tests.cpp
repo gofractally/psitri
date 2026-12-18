@@ -2,6 +2,7 @@
 // Covers: envelope round-trip, tombstone masking (point + both scan
 // directions), flush_now idempotence, the retire pump (keys rewritten after
 // the floor SURVIVE), both views, and kv_engine conformance (cursors incl.).
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <adb/testing/kv_conformance.hpp>  // shared bounds conformance (one check, all engines)
@@ -27,7 +28,7 @@ namespace
 {
    std::shared_ptr<TK::database> fresh(const char* tag)
    {
-      auto dir = fs::temp_directory_path() / (std::string("tiered_") + tag);
+      auto dir = psitri_test::scratch() / (std::string("tiered_") + tag);
       fs::remove_all(dir);
       TK::config cfg;
       cfg.knobs.background = false;  // tests drive flush_now() deterministically
@@ -367,7 +368,7 @@ TEST_CASE("delta_art: bidirectional merge cursor handles direction changes acros
 // read exactly V_k; any other bytes / throw / fault = a freed value was read => bug.
 TEST_CASE("delta_art: concurrent root-0 snapshot never reads a freed value across rotation")
 {
-   auto dir = fs::temp_directory_path() / "tiered_rotrace";
+   auto dir = psitri_test::scratch() / "tiered_rotrace";
    fs::remove_all(dir);
    TK::config cfg;                         // background ON: rotation + merge + drain + compaction
    cfg.knobs.hi_water_bytes = 1u << 20;    // small => frequent rotation/drain (warm churn)

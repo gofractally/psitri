@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <atomic>
 #include <latch>
@@ -21,7 +22,7 @@ namespace
       std::shared_ptr<database> db;
 
       smart_ptr_db(const std::string& name = "smart_ptr_testdb")
-          : dir(name)
+          : dir((psitri_test::scratch() / name).string())
       {
          std::filesystem::remove_all(dir);
          db = database::open(dir);

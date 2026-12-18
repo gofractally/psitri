@@ -5,6 +5,7 @@
 // the tree each commit published stored under a key of a snapshot root, and a
 // switch back to an earlier block by setting the chain root to its saved tree.
 // The cases are those of the Rust port (rust/psitri/tests/sub_transactions.rs).
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
@@ -32,7 +33,7 @@ namespace
    {
       std::filesystem::path path;
       explicit temp_dir(const char* name)
-          : path(std::filesystem::temp_directory_path() /
+          : path(psitri_test::scratch() /
                  (std::string("psitri-commit-") + name + "-" + std::to_string(::getpid())))
       {
          std::filesystem::remove_all(path);

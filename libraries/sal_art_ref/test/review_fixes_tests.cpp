@@ -1,6 +1,7 @@
 // Defects found by the review of the Large Engine (gofractally/psitri#19).
 // Each case is the reproduction of one issue and fails on the code before
 // its fix.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdio>
@@ -31,7 +32,7 @@ namespace
    {
       std::filesystem::path path;
       explicit temp_dir(const char* name)
-          : path(std::filesystem::temp_directory_path() /
+          : path(psitri_test::scratch() /
                  (std::string("psitri-review-") + name + "-" + std::to_string(::getpid())))
       {
          std::filesystem::remove_all(path);

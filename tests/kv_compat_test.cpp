@@ -3,6 +3,7 @@
 // call is made natively and identically: DB::create → start_write_session → start_transaction →
 // upsert/remove/commit, and reads via transaction::get(key, lambda). Each result is
 // cross-checked against std::map. Exit 0 iff both engines pass every check.
+#include <psitri_test/scratch.hpp>
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
@@ -152,7 +153,7 @@ namespace
    } made_dirs;
    std::filesystem::path tmp(const char* n)
    {
-      made_dirs.made.push_back(std::filesystem::temp_directory_path() /
+      made_dirs.made.push_back(psitri_test::scratch() /
                                (std::string(n) + "_" + std::to_string(::getpid())));
       return made_dirs.made.back();
    }

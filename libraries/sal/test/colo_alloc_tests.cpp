@@ -2,6 +2,7 @@
 // Validates the templated slot machinery for both extremes (control_block = 16 slots/line,
 // u8 = 128 slots/line), co-location via hints, concurrent conservation (no slot double-handed,
 // no lost free), and a DIFFERENTIAL gate against the original control_block_alloc.
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <sal/colo_alloc.hpp>
@@ -23,7 +24,7 @@ namespace
 {
    fs::path fresh(const char* name)
    {
-      auto p = fs::temp_directory_path() / name;
+      auto p = psitri_test::scratch() / name;
       fs::remove_all(p);
       return p;
    }

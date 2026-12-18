@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <map>
 #include <random>
@@ -23,7 +24,7 @@ namespace
       std::shared_ptr<write_session> ses;
 
       integrity_db(const std::string& name = "integrity_testdb")
-          : dir(name)
+          : dir((psitri_test::scratch() / name).string())
       {
          std::filesystem::remove_all(dir);
          std::filesystem::create_directories(dir + "/data");
@@ -360,7 +361,7 @@ TEST_CASE("integrity: transaction snapshot consistency", "[integrity][transactio
 
 TEST_CASE("integrity: 3-phase persist with structural changes", "[integrity][persistence]")
 {
-   const std::string dir = "integrity_3phase";
+   const std::string dir = (psitri_test::scratch() / "integrity_3phase").string();
    const int         N   = 200 / INTEG_SCALE;
    std::map<std::string, std::string> oracle;
 

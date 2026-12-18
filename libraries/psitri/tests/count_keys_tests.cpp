@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <algorithm>
 #include <random>
@@ -22,7 +23,7 @@ namespace
       std::shared_ptr<write_session> ses;
 
       test_db(const std::string& name = "count_keys_testdb")
-          : dir(name)
+          : dir((psitri_test::scratch() / name).string())
       {
          std::filesystem::remove_all(dir);
          std::filesystem::create_directories(dir + "/data");

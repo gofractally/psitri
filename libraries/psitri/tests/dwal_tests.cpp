@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <psitri/database.hpp>
@@ -36,9 +37,9 @@ namespace
       std::filesystem::path path;
       temp_dir()
       {
-         path = std::filesystem::temp_directory_path() / "dwal_test_XXXXXX";
+         path = psitri_test::scratch() / "dwal_test_XXXXXX";
          // Make unique dir name
-         path = std::filesystem::temp_directory_path() /
+         path = psitri_test::scratch() /
                 ("dwal_test_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
          std::filesystem::create_directories(path);
       }

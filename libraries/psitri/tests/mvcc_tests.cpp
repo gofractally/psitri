@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <psitri/cursor.hpp>
 #include <psitri/database.hpp>
@@ -30,7 +31,7 @@ namespace
       mvcc_db()
       {
          auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-         dir     = std::filesystem::temp_directory_path() /
+         dir     = psitri_test::scratch() /
                ("psitri_mvcc_" + std::to_string(getpid()) + "_" + std::to_string(ts));
          std::filesystem::remove_all(dir);
          alloc = std::make_unique<sal::allocator>(dir, sal::runtime_config());
@@ -486,7 +487,7 @@ namespace
       std::string               dir;
       std::shared_ptr<database> db;
 
-      immediate_db(const std::string& name = "mvcc_immediate_testdb") : dir(name)
+      immediate_db(const std::string& name = "mvcc_immediate_testdb") : dir((psitri_test::scratch() / name).string())
       {
          std::filesystem::remove_all(dir);
          std::filesystem::create_directories(dir + "/data");
@@ -1311,7 +1312,7 @@ TEST_CASE("defrag handles tree with only inline values", "[defrag]")
 
 TEST_CASE("defrag_tree via write_session", "[defrag]")
 {
-   auto db_path = std::filesystem::path("defrag_test_db");
+   auto db_path = psitri_test::scratch() / "defrag_test_db";
    std::filesystem::remove_all(db_path);
 
    auto db = database::create(db_path);
@@ -1556,7 +1557,7 @@ TEST_CASE("cow prunes value_node history at retained floor", "[mvcc_write][cow_p
 TEST_CASE("version entries accumulate then clean up after snapshot release", "[mvcc_lifecycle]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("lifecycle_testdb");
+   auto db_path = psitri_test::scratch() / "lifecycle_testdb";
    std::filesystem::remove_all(db_path);
 
    auto db = database::create(db_path);
@@ -1689,7 +1690,7 @@ TEST_CASE("version entries accumulate then clean up after snapshot release", "[m
 TEST_CASE("audit_versions reports retained value history", "[mvcc_lifecycle][audit]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("audit_versions_testdb");
+   auto db_path = psitri_test::scratch() / "audit_versions_testdb";
    std::filesystem::remove_all(db_path);
 
    auto db = database::create(db_path);
@@ -1725,7 +1726,7 @@ TEST_CASE("audit_versions reports retained value history", "[mvcc_lifecycle][aud
 TEST_CASE("version index persists across clean reopen", "[mvcc_lifecycle][audit]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("version_index_persist_testdb");
+   auto db_path = psitri_test::scratch() / "version_index_persist_testdb";
    std::filesystem::remove_all(db_path);
 
    uint64_t latest = 0;
@@ -1773,7 +1774,7 @@ TEST_CASE("version index persists across clean reopen", "[mvcc_lifecycle][audit]
 TEST_CASE("held snapshot prevents version cleanup", "[mvcc_lifecycle]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("held_snapshot_testdb");
+   auto db_path = psitri_test::scratch() / "held_snapshot_testdb";
    std::filesystem::remove_all(db_path);
 
    auto db = database::create(db_path);
@@ -1892,7 +1893,7 @@ static uint64_t hash_tree_contents(cursor& c)
 TEST_CASE("snapshot survives many MVCC writes and defrag", "[mvcc_snapshot][stress]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("snapshot_stress_testdb");
+   auto db_path = psitri_test::scratch() / "snapshot_stress_testdb";
    std::filesystem::remove_all(db_path);
 
    auto db = database::create(db_path);
@@ -1990,7 +1991,7 @@ TEST_CASE("snapshot survives many MVCC writes and defrag", "[mvcc_snapshot][stre
 TEST_CASE("snapshot survives COW epoch transitions", "[mvcc_snapshot][stress]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("snapshot_epoch_testdb");
+   auto db_path = psitri_test::scratch() / "snapshot_epoch_testdb";
    std::filesystem::remove_all(db_path);
 
    auto db = database::create(db_path);
@@ -2059,7 +2060,7 @@ TEST_CASE("snapshot survives COW epoch transitions", "[mvcc_snapshot][stress]")
 TEST_CASE("multiple snapshots at different versions coexist", "[mvcc_snapshot][stress]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("snapshot_multi_testdb");
+   auto db_path = psitri_test::scratch() / "snapshot_multi_testdb";
    std::filesystem::remove_all(db_path);
 
    auto db = database::create(db_path);
@@ -2143,7 +2144,7 @@ TEST_CASE("multiple snapshots at different versions coexist", "[mvcc_snapshot][s
 TEST_CASE("automatic version reclamation pipeline", "[mvcc_lifecycle]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("auto_reclaim_testdb");
+   auto db_path = psitri_test::scratch() / "auto_reclaim_testdb";
    std::filesystem::remove_all(db_path);
 
    auto db = database::create(db_path);
@@ -2239,7 +2240,7 @@ TEST_CASE("epoch boundary triggers COW maintenance and bounds version bloat",
           "[mvcc_epoch]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("epoch_maint_testdb");
+   auto db_path = psitri_test::scratch() / "epoch_maint_testdb";
    std::filesystem::remove_all(db_path);
 
    auto db = database::create(db_path);
@@ -2351,7 +2352,7 @@ namespace
 TEST_CASE("dictionary MVCC random update throughput", "[mvcc_bench]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("mvcc_dict_bench_testdb");
+   auto db_path = psitri_test::scratch() / "mvcc_dict_bench_testdb";
    std::filesystem::remove_all(db_path);
 
    auto words = load_dictionary();
@@ -2423,7 +2424,7 @@ TEST_CASE("dictionary MVCC random update throughput", "[mvcc_bench]")
 TEST_CASE("dictionary COW random update throughput", "[mvcc_bench]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("cow_dict_bench_testdb");
+   auto db_path = psitri_test::scratch() / "cow_dict_bench_testdb";
    std::filesystem::remove_all(db_path);
 
    auto words = load_dictionary();
@@ -2470,7 +2471,7 @@ TEST_CASE("dictionary COW random update throughput", "[mvcc_bench]")
 TEST_CASE("dictionary single-key hot update throughput", "[mvcc_bench]")
 {
    sal::set_current_thread_name("main");
-   auto db_path = std::filesystem::path("hot_dict_bench_testdb");
+   auto db_path = psitri_test::scratch() / "hot_dict_bench_testdb";
    std::filesystem::remove_all(db_path);
 
    auto words = load_dictionary();

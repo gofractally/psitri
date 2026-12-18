@@ -7,6 +7,7 @@
 //   B) drifting size distribution  — if A is bounded but B grows, it's per-class stranding
 // Bound check: at constant live, committed segments must stabilize (recycle reclaims
 // the >50%-free segments), not march upward.
+#include <psitri_test/scratch.hpp>
 #include <sal_hybrid/var_allocator.hpp>
 #include <cstdio>
 #include <cstring>
@@ -61,7 +62,7 @@ static uint32_t churn(const char* label, uint64_t ops, uint64_t target_grains,
 int main()
 {
    namespace fs = std::filesystem;
-   auto dir = fs::temp_directory_path() / "va32_recycle"; fs::remove_all(dir);
+   auto dir = psitri_test::scratch() / "va32_recycle"; fs::remove_all(dir);
    VA va({.dir = dir, .name = "sal"});
    auto ses = va.start_session();
    std::mt19937 r(11);

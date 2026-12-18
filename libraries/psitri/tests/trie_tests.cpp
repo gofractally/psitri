@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <chrono>
 #include <psitri/node/leaf.hpp>
@@ -9,7 +10,7 @@ TEST_CASE("trie_tests", "[psitri][trie]")
 {
    using namespace psitri;
    auto ts  = std::chrono::steady_clock::now().time_since_epoch().count();
-   auto dir = std::filesystem::temp_directory_path() /
+   auto dir = psitri_test::scratch() /
               ("psitri_trie_" + std::to_string(getpid()) + "_" + std::to_string(ts));
    std::filesystem::remove_all(dir);
 

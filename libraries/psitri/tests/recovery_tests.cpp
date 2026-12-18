@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <psitri/database.hpp>
 #include <psitri/database_impl.hpp>
@@ -64,7 +65,7 @@ namespace
 
 TEST_CASE("clean shutdown and reopen", "[recovery]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -92,7 +93,7 @@ TEST_CASE("clean shutdown and reopen", "[recovery]")
 
 TEST_CASE("unclean shutdown triggers recovery", "[recovery]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -122,7 +123,7 @@ TEST_CASE("unclean shutdown triggers recovery", "[recovery]")
 
 TEST_CASE("recovery with multiple roots", "[recovery]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -173,7 +174,7 @@ TEST_CASE("recovery with multiple roots", "[recovery]")
 
 TEST_CASE("empty database crash recovery", "[recovery]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -199,7 +200,7 @@ TEST_CASE("empty database crash recovery", "[recovery]")
 
 TEST_CASE("double recovery survives", "[recovery]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -233,7 +234,7 @@ TEST_CASE("double recovery survives", "[recovery]")
 
 TEST_CASE("explicit app_crash recovery mode", "[recovery]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -269,7 +270,7 @@ TEST_CASE("explicit app_crash recovery mode", "[recovery]")
 
 TEST_CASE("explicit power_loss recovery mode", "[recovery][power_loss]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -302,7 +303,7 @@ TEST_CASE("explicit power_loss recovery mode", "[recovery][power_loss]")
 
 TEST_CASE("power_loss recovery with multiple roots", "[recovery][power_loss]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -357,7 +358,7 @@ TEST_CASE("power_loss recovery with multiple roots", "[recovery][power_loss]")
 
 TEST_CASE("corruption flag halts writes", "[recovery]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -384,7 +385,7 @@ TEST_CASE("corruption flag halts writes", "[recovery]")
 
 TEST_CASE("deferred_cleanup is default for unclean shutdown", "[recovery][deferred_cleanup]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -418,7 +419,7 @@ TEST_CASE("deferred_cleanup is default for unclean shutdown", "[recovery][deferr
 
 TEST_CASE("deferred_cleanup flag persists across reopens", "[recovery][deferred_cleanup]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -450,7 +451,7 @@ TEST_CASE("deferred_cleanup flag persists across reopens", "[recovery][deferred_
 
 TEST_CASE("reclaim_leaked_memory clears stale flag", "[recovery][deferred_cleanup]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -493,7 +494,7 @@ TEST_CASE("reclaim_leaked_memory clears stale flag", "[recovery][deferred_cleanu
 
 TEST_CASE("explicit deferred_cleanup mode", "[recovery][deferred_cleanup]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -525,7 +526,7 @@ TEST_CASE("explicit deferred_cleanup mode", "[recovery][deferred_cleanup]")
 
 TEST_CASE("app_crash clears stale flag from prior deferred_cleanup", "[recovery][deferred_cleanup]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -566,7 +567,7 @@ TEST_CASE("app_crash clears stale flag from prior deferred_cleanup", "[recovery]
 
 TEST_CASE("writes work with stale ref counts", "[recovery][deferred_cleanup]")
 {
-   const std::string dir = "recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 

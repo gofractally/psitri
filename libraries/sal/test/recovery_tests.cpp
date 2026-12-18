@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <filesystem>
@@ -28,7 +29,7 @@ namespace
 // one must still be the newest when the next one runs.
 TEST_CASE("an object allocated after a recovery survives the next recovery", "[sal][recovery]")
 {
-   const auto path = fs::temp_directory_path() / "sal_recover_sequence_test";
+   const auto path = psitri_test::scratch() / "sal_recover_sequence_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {
@@ -121,7 +122,7 @@ namespace
 // if nothing had happened.
 TEST_CASE("recover() refuses a reachable object that fails its checksum", "[sal][recovery][full_verify]")
 {
-   const auto path = fs::temp_directory_path() / "sal_recover_checksum_test";
+   const auto path = psitri_test::scratch() / "sal_recover_checksum_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {
@@ -178,7 +179,7 @@ TEST_CASE("recover() refuses a reachable object that fails its checksum", "[sal]
 // more than the last, whatever the clock does and whatever other roots do.
 TEST_CASE("each root numbers its own commits", "[sal][recovery][commit_number]")
 {
-   const auto path = fs::temp_directory_path() / "sal_commit_number_test";
+   const auto path = psitri_test::scratch() / "sal_commit_number_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {
@@ -222,7 +223,7 @@ TEST_CASE("each root numbers its own commits", "[sal][recovery][commit_number]")
 // older commit found in the segments must not bring the root back.
 TEST_CASE("power-loss recovery keeps a root cleared by its newest commit", "[sal][recovery]")
 {
-   const auto path = fs::temp_directory_path() / "sal_recover_cleared_root_test";
+   const auto path = psitri_test::scratch() / "sal_recover_cleared_root_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {
@@ -256,7 +257,7 @@ TEST_CASE("power-loss recovery keeps a root cleared by its newest commit", "[sal
 TEST_CASE("a commit made after a recovery is newer than every commit the recovery found",
           "[sal][recovery]")
 {
-   const auto path = fs::temp_directory_path() / "sal_recover_stamp_order_test";
+   const auto path = psitri_test::scratch() / "sal_recover_stamp_order_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {
@@ -307,7 +308,7 @@ TEST_CASE("a commit made after a recovery is newer than every commit the recover
 TEST_CASE("recovery keeps what the closing sync header of a segment covers",
           "[sal][recovery][durable_prefix]")
 {
-   const auto path = fs::temp_directory_path() / "sal_recover_closing_header_test";
+   const auto path = psitri_test::scratch() / "sal_recover_closing_header_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {
@@ -352,7 +353,7 @@ TEST_CASE("recovery keeps what the closing sync header of a segment covers",
 TEST_CASE("a roots file that ends before this machine's page boundary keeps its roots",
           "[sal][recovery][roots_file]")
 {
-   const auto path = fs::temp_directory_path() / "sal_roots_file_page_size_test";
+   const auto path = psitri_test::scratch() / "sal_roots_file_page_size_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {
@@ -381,7 +382,7 @@ TEST_CASE("a roots file that ends before this machine's page boundary keeps its 
 
 TEST_CASE("a roots file too small to hold the root table is refused", "[sal][recovery][roots_file]")
 {
-   const auto path = fs::temp_directory_path() / "sal_roots_file_too_small_test";
+   const auto path = psitri_test::scratch() / "sal_roots_file_too_small_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {

@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
 
@@ -21,7 +22,7 @@ namespace
 
    fs::path temp_dir(std::string name)
    {
-      auto path = fs::temp_directory_path() / name;
+      auto path = psitri_test::scratch() / name;
       fs::remove_all(path);
       fs::create_directories(path);
       return path;

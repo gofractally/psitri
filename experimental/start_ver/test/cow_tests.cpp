@@ -5,6 +5,7 @@
 // garbage; at the end the arena drains to exactly empty (no leak, no double
 // free). The test drives the tree-level protocol directly — version eras are
 // switched by hand (the kv layer does the same per transaction).
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
@@ -28,7 +29,7 @@ namespace
    fs::path tmp_dir(const char* tag)
    {
       static std::mt19937_64 rng(std::random_device{}());
-      auto p = fs::temp_directory_path() /
+      auto p = psitri_test::scratch() /
                (std::string("vpart_cow_") + tag + "_" + std::to_string(rng()));
       fs::remove_all(p);
       return p;

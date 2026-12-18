@@ -11,6 +11,7 @@
 // grain is left behind it; otherwise that sync closes the segment.
 //
 // The Rust port has the same cases: rust/sal/src/recovery.rs (mod tests).
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <fcntl.h>
 #include <unistd.h>
@@ -56,7 +57,7 @@ namespace
    {
       fs::path path;
       explicit temp_store(const std::string& name)
-          : path(fs::temp_directory_path() / ("sal_sync_end_" + name))
+          : path(psitri_test::scratch() / ("sal_sync_end_" + name))
       {
          fs::remove_all(path);
          fs::create_directories(path);

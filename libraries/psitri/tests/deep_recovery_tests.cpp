@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_all.hpp>
 #include <psitri/database.hpp>
 #include <psitri/database_impl.hpp>
@@ -148,7 +149,7 @@ namespace
 
 TEST_CASE("full_verify recovery with diverse node types", "[recovery][full_verify]")
 {
-   const std::string dir = "deep_recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "deep_recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -178,7 +179,7 @@ TEST_CASE("full_verify recovery with diverse node types", "[recovery][full_verif
 
 TEST_CASE("power_loss recovery with diverse node types", "[recovery][power_loss]")
 {
-   const std::string dir = "deep_recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "deep_recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -208,7 +209,7 @@ TEST_CASE("power_loss recovery with diverse node types", "[recovery][power_loss]
 
 TEST_CASE("full_verify with multiple diverse roots", "[recovery][full_verify]")
 {
-   const std::string dir = "deep_recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "deep_recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -289,7 +290,7 @@ TEST_CASE("full_verify with multiple diverse roots", "[recovery][full_verify]")
 
 TEST_CASE("full_verify after insert-remove-reinsert cycles", "[recovery][full_verify]")
 {
-   const std::string dir = "deep_recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "deep_recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -364,7 +365,7 @@ TEST_CASE("full_verify after insert-remove-reinsert cycles", "[recovery][full_ve
 
 TEST_CASE("power_loss after insert-remove-reinsert cycles", "[recovery][power_loss]")
 {
-   const std::string dir = "deep_recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "deep_recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -424,7 +425,7 @@ TEST_CASE("power_loss after insert-remove-reinsert cycles", "[recovery][power_lo
 
 TEST_CASE("writes succeed after full_verify recovery", "[recovery][full_verify]")
 {
-   const std::string dir = "deep_recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "deep_recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -486,7 +487,7 @@ TEST_CASE("writes succeed after full_verify recovery", "[recovery][full_verify]"
 
 TEST_CASE("recovery handles corrupted segment data", "[recovery][corruption]")
 {
-   const std::string dir = "corruption_testdb";
+   const std::string dir = (psitri_test::scratch() / "corruption_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -585,7 +586,7 @@ TEST_CASE("recovery handles corrupted segment data", "[recovery][corruption]")
 
 TEST_CASE("power_loss recovery with corrupted roots file", "[recovery][corruption][power_loss]")
 {
-   const std::string dir = "corruption_roots_testdb";
+   const std::string dir = (psitri_test::scratch() / "corruption_roots_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -656,7 +657,7 @@ TEST_CASE("power_loss recovery with corrupted roots file", "[recovery][corruptio
 
 TEST_CASE("power_loss recovery with truncated segment file", "[recovery][corruption][power_loss]")
 {
-   const std::string dir = "corruption_trunc_testdb";
+   const std::string dir = (psitri_test::scratch() / "corruption_trunc_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -726,7 +727,7 @@ TEST_CASE("power_loss recovery with truncated segment file", "[recovery][corrupt
 
 TEST_CASE("full_verify clears stale flag and recovers data", "[recovery][full_verify]")
 {
-   const std::string dir = "deep_recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "deep_recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 
@@ -765,7 +766,7 @@ TEST_CASE("full_verify clears stale flag and recovers data", "[recovery][full_ve
 
 TEST_CASE("sequential full_verify then power_loss recovery", "[recovery][full_verify][power_loss]")
 {
-   const std::string dir = "deep_recovery_testdb";
+   const std::string dir = (psitri_test::scratch() / "deep_recovery_testdb").string();
    std::filesystem::remove_all(dir);
    std::filesystem::create_directories(dir + "/data");
 

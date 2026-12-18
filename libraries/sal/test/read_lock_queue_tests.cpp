@@ -1,3 +1,4 @@
+#include <psitri_test/scratch.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
 #include <atomic>
@@ -231,7 +232,7 @@ TEST_CASE("a session reading across the first recycled segment of a new database
           "[sal][read_lock_queue][first_recycle]")
 {
    namespace fs    = std::filesystem;
-   const auto path = fs::temp_directory_path() / "sal_first_recycle_test";
+   const auto path = psitri_test::scratch() / "sal_first_recycle_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {
@@ -301,7 +302,7 @@ TEST_CASE("a segment holding an object the compactor could not move is not recyc
           "[sal][compactor][corruption]")
 {
    namespace fs    = std::filesystem;
-   const auto path = fs::temp_directory_path() / "sal_compactor_left_behind_test";
+   const auto path = psitri_test::scratch() / "sal_compactor_left_behind_test";
    fs::remove_all(path);
    fs::create_directories(path);
    {

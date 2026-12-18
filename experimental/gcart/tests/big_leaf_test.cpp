@@ -4,6 +4,7 @@
 // so this gate confirms big insert / overwrite / remove reclaim correctly via the
 // SAL control_block refcount (don't assert/leak), and the leaf allocator
 // drains to 0 live bytes after remove-all.
+#include <psitri_test/scratch.hpp>
 #include <gcart/tree.hpp>
 #include <cstdio>
 #include <filesystem>
@@ -15,7 +16,7 @@ using namespace gcart;
 int main()
 {
    namespace fs = std::filesystem;
-   auto dir     = fs::temp_directory_path() / "gcart_bigleaf";
+   auto dir     = psitri_test::scratch() / "gcart_bigleaf";
    fs::remove_all(dir);
    int  fails = 0;
    auto ck    = [&](bool c, const char* m) { if (!c) { ++fails; std::printf("FAIL %s\n", m); } };

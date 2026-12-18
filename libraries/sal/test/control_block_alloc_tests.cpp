@@ -175,7 +175,7 @@ namespace
 TEST_CASE("control blocks are not locked into memory unless locking is turned on",
           "[sal][control_block_alloc][mlock]")
 {
-   fs::path temp_path = fs::temp_directory_path() / "control_block_alloc_mlock_off_test";
+   fs::path temp_path = psitri_test::scratch() / "control_block_alloc_mlock_off_test";
    fs::remove_all(temp_path);
    fs::create_directories(temp_path);
 

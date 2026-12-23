@@ -1526,7 +1526,8 @@ namespace sal_art_ref
             const bool     div_longer = div.size() > ncp;
             const uint32_t len        = div_longer ? uint32_t(div.size()) : uint32_t(ncp);
             std::memcpy(alloc_tail(uint16_t(len)), div_longer ? div.data() : cp, len);
-            _cpfx_pos = _div_pos = tail_pos();
+            _cpfx_pos = tail_pos();
+            _div_pos  = tail_pos();
          }
          else
          {

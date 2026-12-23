@@ -93,6 +93,7 @@ namespace psitri
             case types::remove:
                return -1;
          }
+         __builtin_unreachable();
       }
 
       const value_view& view() const noexcept { return std::get<value_view>(data); }

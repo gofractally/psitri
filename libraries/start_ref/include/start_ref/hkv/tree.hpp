@@ -3097,6 +3097,7 @@ namespace detail  // implementation types & node helpers — not part of the pub
             case K::prefix_node: case K::bucket: case K::cbucket: case K::null:
                assert(false); __builtin_unreachable();  // leaves size via leaf_alloc_size
          }
+         __builtin_unreachable();
       }
       // ONE typed visitor for the byte-router family: switch on the tag once, hand the
       // TYPED node to f. Every byte-router dispatcher below is a packed_ptr -> typed-overload
@@ -3125,6 +3126,7 @@ namespace detail  // implementation types & node helpers — not part of the pub
             case K::cbucket: case K::null:
                assert(false && "byte-routers only"); __builtin_unreachable();
          }
+         __builtin_unreachable();
       }
 
       // byte -> child (read step), per tier and dispatched.

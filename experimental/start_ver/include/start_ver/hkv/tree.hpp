@@ -5188,6 +5188,7 @@ namespace detail  // implementation types & node helpers — not part of the pub
             case K::prefix_node: case K::bucket: case K::hdr: case K::null:
                assert(false); __builtin_unreachable();  // leaves size via leaf_alloc_size
          }
+         __builtin_unreachable();
       }
       // ── see-header (K::hdr) wide routers: CL0 layout
       //    [router_hdr 6][base_kind u8][pad][vstamp u32][prefix bytes ..]
@@ -5260,6 +5261,7 @@ namespace detail  // implementation types & node helpers — not part of the pub
             case K::cbucket: case K::null:
                assert(false && "byte-routers only"); __builtin_unreachable();
          }
+         __builtin_unreachable();
       }
 
       // byte -> child (read step), per tier and dispatched.

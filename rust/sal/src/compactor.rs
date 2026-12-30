@@ -292,39 +292,69 @@ impl Allocator {
             seg_dirty[seg as usize] = dirty;
             total_live = total_live.saturating_add(live);
         }
-        // The fewest whole segments the live objects need, and the unused room
-        // over them. A clean contiguous prefix of segments is kept if leaving it
-        // in place still leaves room for all the other live objects in fresh
-        // segments: then it does not have to be rewritten (and a packed store
-        // is a no-op). Anything after the first hole, dirty segment, or segment
-        // beyond that budget is a source to compact.
-        let capacity = FRESH_ALLOCATION_CAPACITY as u64;
-        let target_segments = if total_live == 0 {
-            0
+        // A store whose live segments are already clean and contiguous from
+        // segment 0 is packed, however much unused room its segments have: no
+        // segment has to be rewritten (a second call on a packed store is a
+        // no-op, also with large objects that leave much room unused).
+        let mut clean_contiguous = true;
+        let mut expected_live_segment = 0u32;
+        for seg in 0..before as u32 {
+            if self.meta_flags(seg).load(Acquire) & state_mask != state::segment_meta::READ_ONLY {
+                continue;
+            }
+            if seg_live[seg as usize] == 0
+                || seg_dirty[seg as usize]
+                || seg != expected_live_segment
+            {
+                clean_contiguous = false;
+                break;
+            }
+            expected_live_segment += 1;
+        }
+        // Which clean segments to leave in place. A clean segment below the
+        // target segment count is kept if its unused room fits in the total
+        // slack (so the other live objects still fit into fresh segments).
+        // Prefer the fullest clean segments: each kept segment saves copying
+        // its live bytes, and keeping it does not depend on where it sits.
+        let mut seg_kept = vec![false; before as usize];
+        if clean_contiguous {
+            for seg in 0..before as u32 {
+                if seg_live[seg as usize] > 0 {
+                    seg_kept[seg as usize] = true;
+                }
+            }
         } else {
-            total_live.div_ceil(capacity)
-        };
-        let slack = target_segments
-            .saturating_mul(capacity)
-            .saturating_sub(total_live);
-        let mut keep_prefix = 0u32;
-        let mut kept_waste = 0u64;
-        while (keep_prefix as u64) < target_segments {
-            let seg = keep_prefix;
-            let live = seg_live[seg as usize];
-            if live == 0 || seg_dirty[seg as usize] {
-                break;
+            let capacity = FRESH_ALLOCATION_CAPACITY as u64;
+            let target_segments = if total_live == 0 {
+                0
+            } else {
+                total_live.div_ceil(capacity)
+            };
+            let slack = target_segments
+                .saturating_mul(capacity)
+                .saturating_sub(total_live);
+            let mut candidates: Vec<u32> = (0..before as u32)
+                .filter(|&seg| {
+                    (seg as u64) < target_segments
+                        && seg_live[seg as usize] > 0
+                        && !seg_dirty[seg as usize]
+                        && self.meta_flags(seg).load(Acquire) & state_mask
+                            == state::segment_meta::READ_ONLY
+                })
+                .collect();
+            candidates.sort_by_key(|&seg| std::cmp::Reverse(seg_live[seg as usize]));
+            let mut kept_waste = 0u64;
+            for seg in candidates {
+                let waste = capacity.saturating_sub(seg_live[seg as usize]);
+                if kept_waste.saturating_add(waste) <= slack {
+                    kept_waste += waste;
+                    seg_kept[seg as usize] = true;
+                }
             }
-            let waste = capacity.saturating_sub(live);
-            if kept_waste.saturating_add(waste) > slack {
-                break;
-            }
-            kept_waste += waste;
-            keep_prefix += 1;
         }
         let sources: Vec<u32> = (0..before as u32)
             .filter(|&seg| {
-                seg >= keep_prefix
+                !seg_kept[seg as usize]
                     && self.meta_flags(seg).load(Acquire) & state_mask
                         == state::segment_meta::READ_ONLY
             })
@@ -340,28 +370,62 @@ impl Allocator {
         }
         let mut cs = CompactStats::default();
         if !sources.is_empty() {
-            let mut ses = AllocatorSession::new_of_kind(self, crate::SessionKind::Background)?;
-            for seg in sources {
+            let mut queue = sources;
+            let mut next = 0usize;
+            let mut ses: Option<AllocatorSession<'_>> = None;
+            while next < queue.len() {
+                let seg = queue[next];
+                next += 1;
                 let flags = self.meta_flags(seg).load(Acquire);
                 if flags & state_mask != state::segment_meta::READ_ONLY {
                     continue;
                 }
+                if ses.is_none() {
+                    ses = Some(AllocatorSession::new_of_kind(
+                        self,
+                        crate::SessionKind::Background,
+                    )?);
+                }
                 self.defrag_clear_free_pins();
-                compact_segment_locked(self, &mut ses, seg, None, &mut cs)?;
+                compact_segment_locked(self, ses.as_mut().unwrap(), seg, None, &mut cs)?;
+                recycle_segments_wait(self)?;
+                // If a free segment below the destination is available now,
+                // seal the destination and continue into the lower segment:
+                // the sealed destination is queued as a source so its objects
+                // move down once, instead of all sources being copied into a
+                // segment that is later moved as a whole. Only the first
+                // temporary batch needs the extra copy.
+                let dest = ses.as_ref().and_then(|s| s.active_segment());
+                if let Some(dest) = dest {
+                    if let Some(low) = self.lowest_free_segment()? {
+                        if low < dest {
+                            ses.take().unwrap().finish()?;
+                            recycle_segments_wait(self)?;
+                            if self.meta_flags(dest).load(Acquire) & state_mask
+                                == state::segment_meta::READ_ONLY
+                            {
+                                queue.push(dest);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ses) = ses.take() {
+                ses.finish()?;
                 recycle_segments_wait(self)?;
             }
-            ses.finish()?;
-            recycle_segments_wait(self)?;
         }
         // If the initial destination was a grown segment at the end (or a
-        // pinned free segment above a lower hole), move the highest live
-        // segments down into the lowest free segments until every live segment
-        // sits contiguously at the head.
+        // pinned free segment above a lower hole), move the highest movable
+        // live segments down into the lowest free segments until every live
+        // segment sits contiguously at the head. Kept clean segments are not
+        // moved unless a hole below them cannot be filled otherwise.
         loop {
             recycle_segments_wait(self)?;
             let total = self.segment_count() as u32;
             let mut lowest_free: Option<u32> = None;
-            let mut highest_live: Option<u32> = None;
+            let mut highest_movable: Option<u32> = None;
+            let mut highest_any: Option<u32> = None;
             let mut live_bytes: u64 = 0;
             for seg in 0..total {
                 let flags = self.meta_flags(seg).load(Acquire);
@@ -374,8 +438,12 @@ impl Allocator {
                     let freed = self.segment_freed_space(seg);
                     let live = SEGMENT_SIZE.saturating_sub(freed as u64);
                     if live > SEGMENT_FOOTER_SIZE {
-                        highest_live = Some(seg);
+                        highest_any = Some(seg);
                         live_bytes += live;
+                        let kept = seg_kept.get(seg as usize).copied().unwrap_or(false);
+                        if !kept {
+                            highest_movable = Some(seg);
+                        }
                     }
                 } else {
                     return Err(Error::InvalidArgument(format!(
@@ -383,18 +451,22 @@ impl Allocator {
                     )));
                 }
             }
-            let Some(high) = highest_live else {
-                stats.bytes_live = 0;
-                break;
-            };
             let Some(low) = lowest_free else {
                 stats.bytes_live = live_bytes;
                 break;
             };
-            if low >= high {
+            let high = if let Some(high) = highest_movable.filter(|&high| low < high) {
+                high
+            } else if let Some(high) = highest_any.filter(|&high| low < high) {
+                // Only a kept segment sits above the hole: move it.
+                if let Some(slot) = seg_kept.get_mut(high as usize) {
+                    *slot = false;
+                }
+                high
+            } else {
                 stats.bytes_live = live_bytes;
                 break;
-            }
+            };
             self.defrag_clear_free_pins();
             let mut move_stats = CompactStats::default();
             let mut ses = AllocatorSession::new_of_kind(self, crate::SessionKind::Background)?;
@@ -506,7 +578,7 @@ fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
                 let _ = alloc.recycle_segments();
                 alloc.compactor_mark_paused()
             };
-            if parked && !alloc.compactor_wait_while_paused(|| thread.stopping()) {
+            if parked && !alloc.compactor_wait_while_paused(|| !thread.stopping()) {
                 break;
             }
             continue;
@@ -568,7 +640,7 @@ fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
             }
         }
         if parked {
-            if !alloc.compactor_wait_while_paused(|| thread.stopping()) {
+            if !alloc.compactor_wait_while_paused(|| !thread.stopping()) {
                 break;
             }
             continue;
@@ -1217,8 +1289,8 @@ fn compact_threshold_pass(
     };
     let before = stats.segments;
     for listed in moved {
-        if thread.stopping() {
-            return Ok(false);
+        if thread.stopping() || alloc.compactor_pause_requested() {
+            return Ok(stats.segments != before);
         }
         compact_segment_locked(alloc, ses, listed.seg, Some(thread), stats)?;
     }
@@ -1261,7 +1333,7 @@ fn compact_deadest_segments(
         return Ok(());
     }
     for (_, seg) in dead {
-        if thread.stopping() {
+        if thread.stopping() || alloc.compactor_pause_requested() {
             return Ok(());
         }
         compact_segment_locked(alloc, ses, seg, Some(thread), stats)?;
@@ -2138,6 +2210,12 @@ mod tests {
         assert_eq!(stats.segments_before, before as u64);
         assert_eq!(stats.segments_after, 1, "{stats:?}");
         assert!(stats.segments_moved >= 2, "{stats:?}");
+        // The temporary destination's batch is copied once more, not every
+        // source (16 MiB live would otherwise move 32 MiB).
+        assert!(
+            stats.bytes_moved < 2 * 16 * MB,
+            "defrag rewrote clean sources: {stats:?}"
+        );
         assert!(stats.padding_bytes <= SEGMENT_SIZE, "{stats:?}");
         assert_eq!(alloc.health().store_bytes, SEGMENT_SIZE);
         assert_eq!(alloc.health().segment_count, 1);
@@ -2157,6 +2235,64 @@ mod tests {
         assert_eq!(again.bytes_moved, 0, "{again:?}");
         assert_eq!(again.objects_moved, 0, "{again:?}");
         assert_eq!(again.segments_moved, 0, "{again:?}");
+        *store.lock().unwrap() = Weak::new();
+        Arc::try_unwrap(alloc).ok().expect("owner").close().unwrap();
+    }
+
+    #[test]
+    fn force_defrag_keeps_a_packed_store_with_unused_room() {
+        let temp = TempStore::new("defrag-room");
+        let dir = temp.path().to_path_buf();
+        let store = Arc::new(Mutex::new(Weak::new()));
+        let probe = Probe {
+            store: store.clone(),
+            copies: Arc::new(AtomicU32::new(0)),
+        };
+        let alloc = Arc::new(
+            Allocator::open_read_write(
+                &dir,
+                RuntimeConfig::default(),
+                OpenMode::CreateNew,
+                Box::new(probe),
+            )
+            .unwrap(),
+        );
+        *store.lock().unwrap() = Arc::downgrade(&alloc);
+        // 16 MiB objects: two do not fit in one segment, so each of the three
+        // live segments has much more unused room than segment slack allows if
+        // a second segment would have to be packed from scratch.
+        let obj = (16 * MB) as usize;
+        let mut addrs = Vec::new();
+        {
+            let mut ses = AllocatorSession::new(&alloc).unwrap();
+            for i in 0..3u8 {
+                let address = ses
+                    .alloc(HeaderType(5), obj, &[], |bytes, _| {
+                        bytes[AllocHeader::SIZE..].fill(i)
+                    })
+                    .unwrap();
+                addrs.push(address);
+            }
+            ses.sync(SyncType::None, &[]).unwrap();
+            ses.finish().unwrap();
+        }
+        assert_eq!(alloc.health().segment_count, 3);
+        let stats = alloc.force_defrag().unwrap();
+        assert_eq!(stats.segments_after, 3, "{stats:?}");
+        assert_eq!(stats.bytes_moved, 0, "{stats:?}");
+        assert_eq!(stats.objects_moved, 0, "{stats:?}");
+        assert_eq!(stats.segments_moved, 0, "{stats:?}");
+        let again = alloc.force_defrag().unwrap();
+        assert_eq!(again.bytes_moved, 0, "{again:?}");
+        {
+            let ses = AllocatorSession::new(&alloc).unwrap();
+            for (i, address) in addrs.iter().enumerate() {
+                let resolved = ses.resolve(*address).unwrap();
+                assert!(resolved.bytes()[AllocHeader::SIZE..]
+                    .iter()
+                    .all(|b| *b == i as u8));
+            }
+        }
         *store.lock().unwrap() = Weak::new();
         Arc::try_unwrap(alloc).ok().expect("owner").close().unwrap();
     }

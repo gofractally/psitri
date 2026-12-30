@@ -251,6 +251,10 @@ impl<'a> AllocatorSession<'a> {
     pub fn session_num(&self) -> u32 {
         self.session_num
     }
+    /// The segment this session is allocating into now, if any.
+    pub(crate) fn active_segment(&self) -> Option<u32> {
+        self.alloc_seg
+    }
     /// C++ `allocator_session::count_operation`: counts `count` public
     /// operations of an engine in this session's own row of `session_ops.bin`.
     /// A load and a store, not a locked add: the session is used by one thread

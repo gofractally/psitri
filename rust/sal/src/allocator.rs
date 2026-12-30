@@ -1994,16 +1994,27 @@ impl Allocator {
         if (keep as u64) < self.segment_count() {
             let health = Arc::clone(&self.health);
             let _held = health.hold_samples();
-            // SAFETY: the provider lock is held (no growth can add a segment
-            // under the cut); no read/write session is alive (force_defrag
-            // checked and holds the compaction lock; close has none) and health
-            // samples are held off above.
+            // SAFETY: the provider lock is held across the cut, so growth
+            // cannot extend the file again, and the segments being cut were
+            // removed from the free list above: a session started meanwhile
+            // sees only free segments below `keep`, and no live segment below
+            // `keep` is unmapped. Emptied segments were recycled and health
+            // samples are held off above (force_defrag checks the read/write
+            // session counts and holds the compaction lock; close has no
+            // session alive).
             unsafe { self.rw().segs.truncate(keep)? };
             let len = self.rw().segs.file_size();
             self.segs_len.store(len, Release);
             self.health.segs_len.store(len as u64, Relaxed);
         }
         Ok(())
+    }
+    /// The lowest-numbered free segment, after taking back what the compactor
+    /// emptied and no reader holds any more.
+    pub(crate) fn lowest_free_segment(&self) -> Result<Option<u32>> {
+        let mut p = self.provider();
+        self.provider_process_recycled_segments(&mut p)?;
+        Ok(p.free.iter().next().copied())
     }
     /// Segments that exist, are free and are promised to nobody, after taking
     /// back what the compactor emptied and no reader holds any more.

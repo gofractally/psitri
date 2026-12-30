@@ -1294,6 +1294,15 @@ impl Database {
     pub fn compact_min_sealed_ms(&self) -> Result<u64> {
         self.core.with_sa(|db| Ok(db.compact_min_sealed_ms()))
     }
+    /// The Rust-only hybrid compaction policy's process-memory configuration.
+    pub fn hybrid_compaction_config(&self) -> Result<sal::HybridCompactionConfig> {
+        self.core.with_sa(|db| Ok(db.hybrid_compaction_config()))
+    }
+    /// Change the Rust-only hybrid compaction policy's process-memory
+    /// configuration (not stored in the database; no on-disk format change).
+    pub fn set_hybrid_compaction_config(&self, cfg: sal::HybridCompactionConfig) -> Result<()> {
+        self.core.with_sa(|db| db.set_hybrid_compaction_config(cfg))
+    }
     /// C++ `underlying_allocator().get_runtime_config()`: the configuration as
     /// the store holds it.
     pub fn runtime_config(&self) -> Result<RuntimeConfig> {
@@ -1319,6 +1328,14 @@ impl Database {
     /// for tools and tests.
     pub fn compact_now(&self, min_freed: u32) -> Result<CompactStats> {
         self.core.with_sa(|db| db.compact_now(min_freed))
+    }
+    /// Force defragmentation: pack all live objects into contiguous segments at
+    /// the head of the file and truncate the free tail. Requires no open read or
+    /// write sessions (no active transactions); the database's own auxiliary
+    /// background session is allowed. The final file size is rounded to whole
+    /// 32 MiB segments, so `padding_bytes` is the segment-rounded slack.
+    pub fn force_defrag(&self) -> Result<sal::DefragStats> {
+        self.core.with_sa(|db| db.force_defrag())
     }
 }
 

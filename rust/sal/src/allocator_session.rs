@@ -251,6 +251,10 @@ impl<'a> AllocatorSession<'a> {
     pub fn session_num(&self) -> u32 {
         self.session_num
     }
+    /// The segment this session is allocating into now, if any.
+    pub(crate) fn active_segment(&self) -> Option<u32> {
+        self.alloc_seg
+    }
     /// C++ `allocator_session::count_operation`: counts `count` public
     /// operations of an engine in this session's own row of `session_ops.bin`.
     /// A load and a store, not a locked add: the session is used by one thread
@@ -1430,6 +1434,20 @@ impl<'a> AllocatorSession<'a> {
         self.sega
             .return_claims(core::mem::take(&mut self.seg_promises));
         self.sega.end_session(self.session_num);
+        r
+    }
+    /// Finalizes, syncs and seals the session's active segment, gives back its
+    /// read lock, and returns the segment promises it holds, leaving the session
+    /// open with no active segment. Used by the background compactor when a run
+    /// of passes has no more work: an idle compactor then keeps no segment open
+    /// for writing, so `force_defrag` can treat every live segment as sealed.
+    pub(crate) fn release_working_segment(&mut self) -> Result<()> {
+        self.finalize_active_segment();
+        let st = SyncType::from_raw(self.sega.config_rw().sync_mode).unwrap_or(SyncType::None);
+        let r = self.drain_dirty_segments(st, &[]);
+        self.release_read_lock();
+        self.sega
+            .return_claims(core::mem::take(&mut self.seg_promises));
         r
     }
 

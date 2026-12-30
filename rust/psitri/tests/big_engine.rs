@@ -1271,6 +1271,122 @@ fn a_full_store_refuses_the_write_and_keeps_the_transaction() {
 
 // ── the compactor ──────────────────────────────────────────────────────────────
 
+/// `force_defrag` works on a tree database opened as a node opens it (the
+/// compactor thread on), after the compactor has been at work; leaves every
+/// key and value intact; leaves the compactor running and able to compact more
+/// work; and a second call copies nothing.
+#[test]
+fn force_defrag_on_a_tree_database_with_the_compactor_running() {
+    const KEYS: u32 = 120_000;
+    const SECOND: u32 = 60_000;
+    // Leave every fifth key: the remaining live objects are spread through the
+    // segments that hold the freed ones, so the compactor has live objects to
+    // copy and keeps a destination segment for them (not only wholly freed
+    // segments it can take without copying).
+    const LIVE_EVERY: u32 = 5;
+    const VALUE_LEN: usize = 1_500;
+    const BATCH: u32 = 2_000;
+    let temp = Scratch::new("big-force-defrag");
+    let cfg = config(SyncMode::None);
+    let db = big::Database::open_with(
+        temp.path(),
+        OpenMode::CreateOnly,
+        &cfg,
+        big::OpenOptions::default(),
+    )
+    .unwrap();
+    assert!(big::OpenOptions::default().compactor);
+    let workload = |from: u32, to: u32| {
+        let ws = db.start_write_session().unwrap();
+        let mut next = from;
+        while next < to {
+            let mut tx = ws.start_transaction(0).unwrap();
+            let end = (next + BATCH).min(to);
+            for i in next..end {
+                let value = pattern(VALUE_LEN, i as u64);
+                tx.upsert(&i.to_be_bytes(), &value).unwrap();
+            }
+            tx.commit().unwrap();
+            next = end;
+        }
+        let mut next = from;
+        while next < to {
+            let mut tx = ws.start_transaction(0).unwrap();
+            let end = (next + BATCH).min(to);
+            for i in next..end {
+                if i % LIVE_EVERY != 0 {
+                    tx.remove(&i.to_be_bytes()).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+            next = end;
+        }
+    };
+    let wait_copied = |after: u64| {
+        let start = std::time::Instant::now();
+        loop {
+            let h = db.health().unwrap();
+            if h.compactor_bytes_copied > after {
+                return h.compactor_bytes_copied;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(30),
+                "the background compactor did not run: {h:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    workload(0, KEYS);
+    // Let the background compactor copy at least one object: then its
+    // destination segment is in play, as in the configuration a node runs.
+    wait_copied(0);
+    let check = |db: &big::Database, limit: u32| {
+        let rs = db.start_read_session().unwrap();
+        let mut cursor = rs.create_cursor(0).unwrap();
+        let mut more = cursor.seek_begin().unwrap();
+        let mut expected = 0u32;
+        while more {
+            assert_eq!(cursor.key(), &expected.to_be_bytes());
+            let value = pattern(VALUE_LEN, expected as u64);
+            assert_eq!(cursor.value().unwrap().as_deref(), Some(&value[..]));
+            expected += LIVE_EVERY;
+            more = cursor.next().unwrap();
+        }
+        assert_eq!(expected, limit);
+    };
+    let stats = db.force_defrag().unwrap();
+    assert!(stats.segments_after < stats.segments_before, "{stats:?}");
+    assert!(stats.segments_after <= 2, "{stats:?}");
+    check(&db, KEYS);
+    let again = db.force_defrag().unwrap();
+    assert_eq!(again.segments_after, stats.segments_after, "{again:?}");
+    assert_eq!(again.bytes_moved, 0, "{again:?}");
+    assert_eq!(again.objects_moved, 0, "{again:?}");
+    assert_eq!(again.segments_moved, 0, "{again:?}");
+    check(&db, KEYS);
+    // The compactor must still be running after the call, and must still compact
+    // a second workload: a parked compactor that exits would leave this store
+    // growing until reopened.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let h = db.health().unwrap();
+    assert!(
+        h.compactor_running,
+        "the compactor ended after force_defrag: {h:?}"
+    );
+    let copied_before = h.compactor_bytes_copied;
+    workload(KEYS, KEYS + SECOND);
+    let copied_after = wait_copied(copied_before);
+    assert!(
+        copied_after > copied_before,
+        "the compactor did not resume after force_defrag"
+    );
+    assert!(db.health().unwrap().compactor_running);
+    check(&db, KEYS + SECOND);
+    db.close().unwrap();
+    let db = big::Database::open(temp.path(), OpenMode::ReadOnly, &cfg).unwrap();
+    check(&db, KEYS + SECOND);
+}
+
 /// The compactor runs under the public interface, started by `open` and
 /// stopped by `close`, with the node's configuration (`psitriStorage.cpp`: no
 /// read cache, nothing pinned, so the unpinned threshold of 16 MiB of dead

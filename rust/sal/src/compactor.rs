@@ -52,7 +52,7 @@ use crate::mapped_memory::allocator_state as state;
 use crate::mapped_memory::segment::{Segment, SEGMENT_END_POS, SEGMENT_FOOTER_SIZE};
 use crate::mapping::MemRegion;
 use crate::segment_thread::{SegmentThread, ThreadControl};
-use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -86,6 +86,25 @@ impl BackgroundThreads {
     }
 }
 
+/// What [`Allocator::force_defrag`] did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefragStats {
+    /// Segments in the file before defragmentation.
+    pub segments_before: u64,
+    /// Segments in the file after packing and truncating the free tail.
+    pub segments_after: u64,
+    /// Segments moved into compacted destinations.
+    pub segments_moved: u64,
+    /// Objects copied out and redirected.
+    pub objects_moved: u64,
+    /// Bytes of those objects' copies.
+    pub bytes_moved: u64,
+    /// Bytes of live objects after defragmentation (allocated bytes less freed).
+    pub bytes_live: u64,
+    /// `segments_after * SEGMENT_SIZE - bytes_live`: segment-rounded slack.
+    pub padding_bytes: u64,
+}
+
 /// What a compaction did, for tests and tools.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CompactStats {
@@ -117,6 +136,7 @@ impl Allocator {
             move |thread| compactor_loop(&alloc, thread),
         )
         .map_err(|e| Error::io(this.dir(), e))?;
+        this.mark_compactor_started();
         // The read cache's sweep: started whether or not the cache is on (it
         // can be turned on while the store is open); off, it only waits.
         let alloc = Arc::clone(this);
@@ -150,12 +170,14 @@ impl Allocator {
         if !self.read_cache_on() {
             return Ok(stats);
         }
+        let _one = self.compaction_lock();
         // as the compactor's loop does between passes: emptied segments come
         // back, and pinned segments over the budget stop being pinned
         self.recycle_segments()?;
         let mut ses = AllocatorSession::new_of_kind(self, crate::SessionKind::Background)?;
         let result = crate::read_cache::promote_rcache_data(self, &mut ses, &mut stats);
         let finished = ses.finish();
+        self.recycle_segments()?;
         result.and(finished).map(|()| stats)
     }
 
@@ -202,6 +224,332 @@ impl Allocator {
         self.recycle_segments()?;
         result.and(finished).map(|()| stats)
     }
+
+    /// Force defragmentation: move every live object into packed segments at
+    /// the lowest segment numbers, then cut the contiguous free tail from the
+    /// file. The final occupied segments are contiguous at the head; the file
+    /// size is rounded up to whole 32 MiB segments, so at most one segment of
+    /// padding remains (`padding_bytes` in [`DefragStats`]).
+    ///
+    /// Requires a quiescent store: no open read or write sessions, no active
+    /// writer segment, and no pending compactor work. Background sessions
+    /// (including `psitri::big`'s auxiliary session) are allowed; if the
+    /// background compactor thread is running, it is asked to park, releases
+    /// its working segment, and stays parked until the defrag is done. The
+    /// caller must also ensure no other thread uses a handle to the store
+    /// concurrently.
+    ///
+    /// Only what is not already packed is copied: a contiguous prefix of clean
+    /// segments (no dead objects) that leaves room for the rest is left where
+    /// it is, so a second call on a packed store moves nothing. Unlike the
+    /// threshold compactor this ignores thresholds, deferral and the
+    /// whole-segment gate; when no free segment exists a temporary segment is
+    /// used and released before returning.
+    pub fn force_defrag(&self) -> Result<DefragStats> {
+        if self.read_only() {
+            return Err(Error::InvalidArgument(
+                "the store is open read-only: it has no allocator to defragment".into(),
+            ));
+        }
+        let _serial = self.defrag_serial();
+        let _paused = self.pause_compactor_for_defrag()?;
+        let _one = self.compaction_lock();
+        self.check_flushes()?;
+        let kinds = self.session_kinds();
+        if kinds[0] != 0 || kinds[1] != 0 {
+            return Err(Error::InvalidArgument(
+                "force_defrag requires no open read or write sessions".into(),
+            ));
+        }
+        recycle_segments_wait(self)?;
+        let before = self.segment_count();
+        let state_mask = !state::segment_meta::PINNED;
+        for seg in 0..before as u32 {
+            let flags = self.meta_flags(seg).load(Acquire);
+            let st = flags & state_mask;
+            if st != state::segment_meta::READ_ONLY && st != state::segment_meta::FREE {
+                return Err(Error::InvalidArgument(format!(
+                    "force_defrag requires a quiescent store: segment {seg} is not sealed \
+                     (state {st:#x})"
+                )));
+            }
+        }
+        let mut stats = DefragStats {
+            segments_before: before,
+            ..DefragStats::default()
+        };
+        // What is live in each segment, and whether it holds any dead object
+        // (a hole that has to be rewritten even if the segment is already low).
+        let mut seg_live = vec![0u64; before as usize];
+        let mut seg_dirty = vec![false; before as usize];
+        let mut total_live = 0u64;
+        for seg in 0..before as u32 {
+            if self.meta_flags(seg).load(Acquire) & state_mask != state::segment_meta::READ_ONLY {
+                continue;
+            }
+            let (live, dirty) = scan_defrag_segment(self, seg);
+            seg_live[seg as usize] = live;
+            seg_dirty[seg as usize] = dirty;
+            total_live = total_live.saturating_add(live);
+        }
+        // A store whose live segments are already clean and contiguous from
+        // segment 0 is packed, however much unused room its segments have: no
+        // segment has to be rewritten (a second call on a packed store is a
+        // no-op, also with large objects that leave much room unused).
+        let mut clean_contiguous = true;
+        let mut expected_live_segment = 0u32;
+        for seg in 0..before as u32 {
+            if self.meta_flags(seg).load(Acquire) & state_mask != state::segment_meta::READ_ONLY {
+                continue;
+            }
+            if seg_live[seg as usize] == 0
+                || seg_dirty[seg as usize]
+                || seg != expected_live_segment
+            {
+                clean_contiguous = false;
+                break;
+            }
+            expected_live_segment += 1;
+        }
+        // Which clean segments to leave in place. A clean segment below the
+        // target segment count is kept if its unused room fits in the total
+        // slack (so the other live objects still fit into fresh segments).
+        // Prefer the fullest clean segments: each kept segment saves copying
+        // its live bytes, and keeping it does not depend on where it sits.
+        let mut seg_kept = vec![false; before as usize];
+        if clean_contiguous {
+            for seg in 0..before as u32 {
+                if seg_live[seg as usize] > 0 {
+                    seg_kept[seg as usize] = true;
+                }
+            }
+        } else {
+            let capacity = FRESH_ALLOCATION_CAPACITY as u64;
+            let target_segments = if total_live == 0 {
+                0
+            } else {
+                total_live.div_ceil(capacity)
+            };
+            let slack = target_segments
+                .saturating_mul(capacity)
+                .saturating_sub(total_live);
+            let mut candidates: Vec<u32> = (0..before as u32)
+                .filter(|&seg| {
+                    (seg as u64) < target_segments
+                        && seg_live[seg as usize] > 0
+                        && !seg_dirty[seg as usize]
+                        && self.meta_flags(seg).load(Acquire) & state_mask
+                            == state::segment_meta::READ_ONLY
+                })
+                .collect();
+            candidates.sort_by_key(|&seg| std::cmp::Reverse(seg_live[seg as usize]));
+            let mut kept_waste = 0u64;
+            for seg in candidates {
+                let waste = capacity.saturating_sub(seg_live[seg as usize]);
+                if kept_waste.saturating_add(waste) <= slack {
+                    kept_waste += waste;
+                    seg_kept[seg as usize] = true;
+                }
+            }
+        }
+        let sources: Vec<u32> = (0..before as u32)
+            .filter(|&seg| {
+                !seg_kept[seg as usize]
+                    && self.meta_flags(seg).load(Acquire) & state_mask
+                        == state::segment_meta::READ_ONLY
+            })
+            .collect();
+        let source_has_live = sources.iter().any(|&seg| seg_live[seg as usize] > 0);
+        if source_has_live {
+            let (free, room) = self.segments_free_and_room();
+            if free == 0 && room == 0 {
+                return Err(Error::InvalidArgument(
+                    "force_defrag needs one free segment or room to grow".into(),
+                ));
+            }
+        }
+        let mut cs = CompactStats::default();
+        if !sources.is_empty() {
+            let mut queue = sources;
+            let mut next = 0usize;
+            let mut ses: Option<AllocatorSession<'_>> = None;
+            while next < queue.len() {
+                let seg = queue[next];
+                next += 1;
+                let flags = self.meta_flags(seg).load(Acquire);
+                if flags & state_mask != state::segment_meta::READ_ONLY {
+                    continue;
+                }
+                if ses.is_none() {
+                    ses = Some(AllocatorSession::new_of_kind(
+                        self,
+                        crate::SessionKind::Background,
+                    )?);
+                }
+                self.defrag_clear_free_pins();
+                compact_segment_locked(self, ses.as_mut().unwrap(), seg, None, &mut cs)?;
+                recycle_segments_wait(self)?;
+                // If a free segment below the destination is available now,
+                // seal the destination and continue into the lower segment:
+                // the sealed destination is queued as a source so its objects
+                // move down once, instead of all sources being copied into a
+                // segment that is later moved as a whole. Only the first
+                // temporary batch needs the extra copy.
+                let dest = ses.as_ref().and_then(|s| s.active_segment());
+                if let Some(dest) = dest {
+                    if let Some(low) = self.lowest_free_segment()? {
+                        if low < dest {
+                            ses.take().unwrap().finish()?;
+                            recycle_segments_wait(self)?;
+                            if self.meta_flags(dest).load(Acquire) & state_mask
+                                == state::segment_meta::READ_ONLY
+                            {
+                                queue.push(dest);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ses) = ses.take() {
+                ses.finish()?;
+                recycle_segments_wait(self)?;
+            }
+        }
+        // If the initial destination was a grown segment at the end (or a
+        // pinned free segment above a lower hole), move the highest movable
+        // live segments down into the lowest free segments until every live
+        // segment sits contiguously at the head. Kept clean segments are not
+        // moved unless a hole below them cannot be filled otherwise.
+        loop {
+            recycle_segments_wait(self)?;
+            let total = self.segment_count() as u32;
+            let mut lowest_free: Option<u32> = None;
+            let mut highest_movable: Option<u32> = None;
+            let mut highest_any: Option<u32> = None;
+            let mut live_bytes: u64 = 0;
+            for seg in 0..total {
+                let flags = self.meta_flags(seg).load(Acquire);
+                let st = flags & state_mask;
+                if st == state::segment_meta::FREE {
+                    if lowest_free.is_none() {
+                        lowest_free = Some(seg);
+                    }
+                } else if st == state::segment_meta::READ_ONLY {
+                    let freed = self.segment_freed_space(seg);
+                    let live = SEGMENT_SIZE.saturating_sub(freed as u64);
+                    if live > SEGMENT_FOOTER_SIZE {
+                        highest_any = Some(seg);
+                        live_bytes += live;
+                        let kept = seg_kept.get(seg as usize).copied().unwrap_or(false);
+                        if !kept {
+                            highest_movable = Some(seg);
+                        }
+                    }
+                } else {
+                    return Err(Error::InvalidArgument(format!(
+                        "force_defrag found segment {seg} in unexpected state {st:#x}"
+                    )));
+                }
+            }
+            let Some(low) = lowest_free else {
+                stats.bytes_live = live_bytes;
+                break;
+            };
+            let high = if let Some(high) = highest_movable.filter(|&high| low < high) {
+                high
+            } else if let Some(high) = highest_any.filter(|&high| low < high) {
+                // Only a kept segment sits above the hole: move it.
+                if let Some(slot) = seg_kept.get_mut(high as usize) {
+                    *slot = false;
+                }
+                high
+            } else {
+                stats.bytes_live = live_bytes;
+                break;
+            };
+            self.defrag_clear_free_pins();
+            let mut move_stats = CompactStats::default();
+            let mut ses = AllocatorSession::new_of_kind(self, crate::SessionKind::Background)?;
+            compact_segment_locked(self, &mut ses, high, None, &mut move_stats)?;
+            ses.finish()?;
+            recycle_segments_wait(self)?;
+            cs.segments += move_stats.segments;
+            cs.objects_moved += move_stats.objects_moved;
+            cs.bytes_moved += move_stats.bytes_moved;
+            cs.left_behind += move_stats.left_behind;
+        }
+        self.truncate_free_tail()?;
+        stats.segments_moved = cs.segments;
+        stats.objects_moved = cs.objects_moved;
+        stats.bytes_moved = cs.bytes_moved;
+        stats.segments_after = self.segment_count();
+        stats.padding_bytes = stats
+            .segments_after
+            .saturating_mul(SEGMENT_SIZE)
+            .saturating_sub(stats.bytes_live);
+        Ok(stats)
+    }
+}
+
+/// Live object bytes in segment `seg` and whether it holds any dead object (a
+/// header whose control block no longer points at it). Read-only: used by
+/// `force_defrag` to decide what is already packed.
+fn scan_defrag_segment(alloc: &Allocator, seg: u32) -> (u64, bool) {
+    let s = alloc.segment(seg);
+    let base = s.base();
+    let end = (s.alloc_pos_acquire() as u64).min(SEGMENT_END_POS) as usize;
+    let segs = alloc.segs_region();
+    let mut pos = 0usize;
+    let mut live = 0u64;
+    let mut dead = false;
+    while pos + AllocHeader::SIZE <= end {
+        let header = segs.read::<AllocHeader>(base + pos);
+        let size = header.size() as usize;
+        if size < AllocHeader::SIZE || pos + size > SEGMENT_END_POS as usize {
+            dead = true;
+            break;
+        }
+        if header.header_type() == HeaderType::SYNC_HEAD {
+            pos += size;
+            continue;
+        }
+        let address = header.address();
+        let is_live = alloc
+            .control_blocks()
+            .control_block(address)
+            .is_some_and(|cb| {
+                let word = cb.load();
+                !word.is_custom()
+                    && word.ref_count() != 0
+                    && word.loc().absolute_address() == (base + pos) as u64
+            });
+        if is_live {
+            live += size as u64;
+        } else {
+            dead = true;
+        }
+        pos += size;
+    }
+    (live, dead)
+}
+
+/// Takes back emptied segments, waiting a little while a background reader
+/// (the release thread, between two entries) still holds an older read lock.
+fn recycle_segments_wait(alloc: &Allocator) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        alloc.recycle_segments()?;
+        if !alloc.read_lock_queue().has_queued_segments() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::InvalidArgument(
+                "force_defrag: segments emptied by the compactor are still held by a session"
+                    .into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// `compactor_loop`.
@@ -211,35 +559,92 @@ fn compactor_loop(alloc: &Allocator, thread: &ThreadControl) {
     };
     let mut stats = CompactStats::default();
     let mut promoted = crate::read_cache::PromoteStats::default();
-    while thread.yield_for(Duration::ZERO) {
+    let mut hybrid = HybridPolicy::new(alloc.hybrid_compaction_config());
+    loop {
         // A flush of the store has failed: nothing more of it is flushed, so
         // nothing this thread moved could be given back. It stops; the owner
         // ends the process ([`crate::Error::FlushFailed`]).
-        if alloc.flush_failure().is_some() {
+        if alloc.flush_failure().is_some() || !thread.yield_for(Duration::ZERO) {
             break;
         }
-        // The read cache, when it is on: what the sessions queued is moved
-        // before and after a compaction, as in the C++ loop. Off: nothing of
-        // it is done.
-        // (an error: no room to copy into, or the file could not be extended:
-        // the compactor waits, it does not stop)
-        let cache = alloc.read_cache_on();
+        // `force_defrag` asked the compactor to park: release the destination
+        // segment (so every live segment is sealed) and wait until the defrag
+        // is done. Normally the destination stays active across idle waits and
+        // busy passes, as in the C++ loop.
+        if alloc.compactor_pause_requested() {
+            let parked = {
+                let _one = alloc.compaction_lock();
+                let _ = ses.release_working_segment();
+                let _ = alloc.recycle_segments();
+                alloc.compactor_mark_paused()
+            };
+            if parked && !alloc.compactor_wait_while_paused(|| !thread.stopping()) {
+                break;
+            }
+            continue;
+        }
         let mut worked = false;
-        let mut promote = |ses: &mut AllocatorSession<'_>| {
-            cache
-                && crate::read_cache::promote_rcache_data(alloc, ses, &mut promoted)
-                    .unwrap_or(false)
-        };
-        worked |= promote(&mut ses);
-        worked |=
-            compact_threshold_pass(alloc, &mut ses, thread, &mut stats, true).unwrap_or(false);
-        worked |= promote(&mut ses);
-        worked |=
-            compact_threshold_pass(alloc, &mut ses, thread, &mut stats, false).unwrap_or(false);
-        let before = stats.segments;
-        let _ = compact_deadest_segments(alloc, &mut ses, thread, &mut stats);
-        worked |= stats.segments != before;
-        let _ = alloc.recycle_segments();
+        let mut parked = false;
+        // Hold the compaction lock for the whole run of busy passes: the
+        // destination segment stays active and is filled across them, and no
+        // other compaction can interleave with it. The active segment is kept
+        // between busy passes and idle waits (as in the C++ loop); only a
+        // pause request or a stop seals it.
+        {
+            let _one = alloc.compaction_lock();
+            loop {
+                // The read cache, when it is on: what the sessions queued is
+                // moved before and after a compaction, as in the C++ loop. Off:
+                // nothing of it is done.
+                // (an error: no room to copy into, or the file could not be
+                // extended: the compactor waits, it does not stop)
+                let cache = alloc.read_cache_on();
+                let mut pass_worked = false;
+                let mut promote = |ses: &mut AllocatorSession<'_>| {
+                    cache
+                        && crate::read_cache::promote_rcache_data(alloc, ses, &mut promoted)
+                            .unwrap_or(false)
+                };
+                pass_worked |= promote(&mut ses);
+                pass_worked |=
+                    compact_threshold_pass(alloc, &mut ses, thread, &mut stats, &mut hybrid, true)
+                        .unwrap_or(false);
+                pass_worked |= promote(&mut ses);
+                pass_worked |=
+                    compact_threshold_pass(alloc, &mut ses, thread, &mut stats, &mut hybrid, false)
+                        .unwrap_or(false);
+                let before = stats.segments;
+                let _ = compact_deadest_segments(alloc, &mut ses, thread, &mut stats);
+                pass_worked |= stats.segments != before;
+                let _ = alloc.recycle_segments();
+                if !pass_worked {
+                    break;
+                }
+                worked = true;
+                if alloc.flush_failure().is_some()
+                    || alloc.compactor_pause_requested()
+                    || !thread.yield_for(Duration::ZERO)
+                {
+                    break;
+                }
+            }
+            if alloc.compactor_pause_requested()
+                || thread.stopping()
+                || alloc.flush_failure().is_some()
+            {
+                let _ = ses.release_working_segment();
+                let _ = alloc.recycle_segments();
+                if alloc.compactor_pause_requested() {
+                    parked = alloc.compactor_mark_paused();
+                }
+            }
+        }
+        if parked {
+            if !alloc.compactor_wait_while_paused(|| !thread.stopping()) {
+                break;
+            }
+            continue;
+        }
         if !worked && !thread.yield_for(Duration::from_millis(1)) {
             break;
         }
@@ -289,9 +694,330 @@ impl CompactThresholds {
         }
     }
 }
+/// Configuration of the Rust-only hybrid compaction policy. It lives in
+/// process memory (not in the store's files).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HybridCompactionConfig {
+    /// Run the hybrid policy in the background compactor's threshold passes.
+    /// Off by default until a recorded measurement shows its benefit and cost;
+    /// enable it explicitly with `set_hybrid_compaction_config`.
+    pub enabled: bool,
+    /// Defer a segment over its threshold while the observed free rate says it
+    /// will reach the target residual live size within this many milliseconds.
+    pub defer_horizon_ms: u64,
+    /// How long a segment may go without any newly freed bytes before its
+    /// threshold starts decaying toward the floor.
+    pub decay_start_ms: u64,
+    /// Half-life of the remaining distance from the current threshold to the
+    /// floor once decay has started.
+    pub decay_half_life_ms: u64,
+    /// Free rate below which natural progress is too slow to defer compaction.
+    pub min_free_rate_bytes_per_sec: u64,
+    /// Floor of the decayed threshold as parts per million of a wholly-freed
+    /// segment (`WHOLLY_FREED_BYTES`).
+    pub floor_fraction_ppm: u64,
+    /// Extra threshold (parts per million) applied to a cold segment when the
+    /// residency proxy says none of it is in the OS page cache.
+    pub cold_boost_ppm: u64,
+    /// Effective OS page-cache budget used by the age/churn residency proxy.
+    /// 0 disables the residency adjustment (p is taken as 1).
+    pub cache_bytes: u64,
+    /// Minimum time between per-segment free-rate samples.
+    pub sample_interval_ms: u64,
+    /// Longest continuous deferral before the segment is compacted anyway.
+    /// 0 means no cap.
+    pub max_defer_ms: u64,
+    /// Minimum observation time before a rate estimate can defer compaction.
+    pub min_observation_ms: u64,
+}
+impl Default for HybridCompactionConfig {
+    fn default() -> Self {
+        HybridCompactionConfig {
+            // Off until a recorded measurement shows what the rule wins and what
+            // it costs in disk writes. It can be enabled at run time.
+            enabled: false,
+            defer_horizon_ms: 30_000,
+            decay_start_ms: 120_000,
+            decay_half_life_ms: 120_000,
+            min_free_rate_bytes_per_sec: 4 * 1024,
+            floor_fraction_ppm: 125_000, // 1/8 of a segment (4 MiB)
+            cold_boost_ppm: 250_000,     // up to +25% for a cold segment
+            cache_bytes: 8 * 1024 * 1024 * 1024,
+            sample_interval_ms: 100,
+            max_defer_ms: 60_000,
+            min_observation_ms: 1_000,
+        }
+    }
+}
+
 /// C++ `sal::deadest_min_freed_bytes`: the least freed space from which a
 /// segment of a store that cannot grow is worth moving (64 KiB).
 pub const DEADEST_MIN_FREED_BYTES: u64 = 64 * 1024;
+
+/// Per-segment state of the hybrid policy. Owned by the compactor thread; no
+/// atomics or mapped layout.
+#[derive(Clone, Copy, Debug, Default)]
+struct SegmentPolicyState {
+    initialized: bool,
+    last_freed: u32,
+    last_sample_ms: u64,
+    first_seen_ms: u64,
+    /// Last time `freed` increased (or the first observation).
+    last_change_ms: u64,
+    rate_bytes_per_sec: f64,
+    /// Estimated age of the segment since its writes, milliseconds.
+    age_ms: u64,
+    /// When continuous deferral began, or 0.
+    defer_since_ms: u64,
+}
+
+/// Rust-only hybrid compaction policy. It derives its inputs from passive
+/// stats the compactor already reads (freed bytes, segment metadata, virtual
+/// age) and from the session I/O allocation counter; it stores only process
+/// memory and never changes the on-disk format.
+pub(crate) struct HybridPolicy {
+    cfg: HybridCompactionConfig,
+    segments: Vec<SegmentPolicyState>,
+    last_io_bytes: u64,
+    last_io_ms: u64,
+    churn_bytes_per_sec: f64,
+    io_initialized: bool,
+}
+
+impl HybridPolicy {
+    pub(crate) fn new(cfg: HybridCompactionConfig) -> HybridPolicy {
+        HybridPolicy {
+            cfg,
+            segments: Vec::new(),
+            last_io_bytes: 0,
+            last_io_ms: 0,
+            churn_bytes_per_sec: 0.0,
+            io_initialized: false,
+        }
+    }
+
+    pub(crate) fn set_config(&mut self, cfg: HybridCompactionConfig) {
+        self.cfg = cfg;
+        if !cfg.enabled {
+            self.segments.clear();
+        }
+    }
+
+    fn segment_mut(&mut self, seg: u32) -> &mut SegmentPolicyState {
+        let idx = seg as usize;
+        if idx >= self.segments.len() {
+            self.segments.resize(idx + 1, SegmentPolicyState::default());
+        }
+        &mut self.segments[idx]
+    }
+
+    pub(crate) fn forget(&mut self, seg: u32) {
+        if let Some(s) = self.segments.get_mut(seg as usize) {
+            if s.initialized || s.defer_since_ms != 0 {
+                *s = SegmentPolicyState::default();
+            }
+        }
+    }
+
+    /// Updates the global churn estimate from the passive session allocation
+    /// counter. Called at most once per `sample_interval_ms` and only by the
+    /// compactor thread.
+    pub(crate) fn sample_global(&mut self, alloc: &Allocator, now_ms: u64) {
+        if !self.cfg.enabled {
+            return;
+        }
+        if now_ms < self.last_io_ms {
+            self.io_initialized = false;
+        }
+        if !self.io_initialized {
+            self.last_io_bytes = alloc.allocated_bytes_total();
+            self.last_io_ms = now_ms;
+            self.io_initialized = true;
+            return;
+        }
+        let dt = now_ms.saturating_sub(self.last_io_ms);
+        if dt < self.cfg.sample_interval_ms.max(1) {
+            return;
+        }
+        let now_bytes = alloc.allocated_bytes_total();
+        let delta = now_bytes.saturating_sub(self.last_io_bytes);
+        let inst = delta as f64 * 1000.0 / dt as f64;
+        let alpha = (dt as f64 / 1000.0).min(1.0);
+        self.churn_bytes_per_sec += alpha * (inst - self.churn_bytes_per_sec);
+        self.last_io_bytes = now_bytes;
+        self.last_io_ms = now_ms;
+    }
+
+    fn residency_probability(&self, age_ms: u64) -> f64 {
+        if self.cfg.cache_bytes == 0 || self.churn_bytes_per_sec <= 1.0 || age_ms == 0 {
+            return 1.0;
+        }
+        let t_cache_ms = self.cfg.cache_bytes as f64 * 1000.0 / self.churn_bytes_per_sec;
+        if t_cache_ms <= 0.0 {
+            return 0.0;
+        }
+        (-(age_ms as f64) / t_cache_ms).exp().clamp(0.0, 1.0)
+    }
+
+    fn effective_threshold(
+        &self,
+        base: u64,
+        state: &SegmentPolicyState,
+        now_ms: u64,
+        cannot_grow: bool,
+    ) -> u64 {
+        if !self.cfg.enabled || cannot_grow || base == 0 || base >= WHOLLY_FREED_BYTES {
+            return base;
+        }
+        let floor =
+            ((WHOLLY_FREED_BYTES as u128 * self.cfg.floor_fraction_ppm as u128) / 1_000_000) as u64;
+        let floor = floor.min(base);
+        let p = self.residency_probability(state.age_ms);
+        let cold_boost = 1.0 + (1.0 - p) * (self.cfg.cold_boost_ppm as f64 / 1_000_000.0);
+        let boosted = (base as f64 * cold_boost).min(WHOLLY_FREED_BYTES as f64);
+        let idle = now_ms.saturating_sub(state.last_change_ms);
+        let decayed = if idle > self.cfg.decay_start_ms && self.cfg.decay_half_life_ms > 0 {
+            let d = (idle - self.cfg.decay_start_ms) as f64;
+            let factor =
+                (-(d / self.cfg.decay_half_life_ms as f64) * core::f64::consts::LN_2).exp();
+            floor as f64 + (boosted - floor as f64) * factor
+        } else if idle > self.cfg.decay_start_ms {
+            floor as f64
+        } else {
+            boosted
+        };
+        decayed.clamp(floor as f64, boosted).round() as u64
+    }
+
+    /// Whether natural progress justifies deferring compaction of a qualifying
+    /// segment. Updates the segment's deferral clock.
+    fn should_defer(&mut self, seg: u32, freed: u32, now_ms: u64, cannot_grow: bool) -> bool {
+        if !self.cfg.enabled || cannot_grow {
+            return false;
+        }
+        let cfg = self.cfg;
+        let Some(state) = self.segments.get_mut(seg as usize) else {
+            return false;
+        };
+        if !state.initialized {
+            return false;
+        }
+        let rate = state.rate_bytes_per_sec;
+        let observed = now_ms.saturating_sub(state.first_seen_ms);
+        if rate < cfg.min_free_rate_bytes_per_sec as f64 || observed < cfg.min_observation_ms {
+            state.defer_since_ms = 0;
+            return false;
+        }
+        let live = SEGMENT_SIZE.saturating_sub(freed as u64);
+        let target_live = SEGMENT_SIZE / 8;
+        if live <= target_live {
+            state.defer_since_ms = 0;
+            return false;
+        }
+        let remaining = live - target_live;
+        let eta_ms = (remaining as f64 * 1000.0 / rate).ceil() as u64;
+        if eta_ms <= cfg.defer_horizon_ms {
+            if state.defer_since_ms == 0 {
+                state.defer_since_ms = now_ms.max(1);
+            }
+            return cfg.max_defer_ms == 0
+                || now_ms.saturating_sub(state.defer_since_ms) < cfg.max_defer_ms;
+        }
+        state.defer_since_ms = 0;
+        false
+    }
+
+    fn observe(&mut self, seg: u32, freed: u32, flags: u32, age_ms: u64, now_ms: u64) {
+        use state::segment_meta as m;
+        if (flags & !m::PINNED) != m::READ_ONLY {
+            self.forget(seg);
+            return;
+        }
+        let cfg = self.cfg;
+        let state = self.segment_mut(seg);
+        if !state.initialized || freed < state.last_freed || now_ms < state.last_sample_ms {
+            *state = SegmentPolicyState {
+                initialized: true,
+                last_freed: freed,
+                last_sample_ms: now_ms,
+                first_seen_ms: now_ms,
+                last_change_ms: now_ms,
+                rate_bytes_per_sec: 0.0,
+                age_ms,
+                defer_since_ms: 0,
+            };
+            return;
+        }
+        let dt = now_ms.saturating_sub(state.last_sample_ms);
+        if dt >= cfg.sample_interval_ms.max(1) {
+            let delta = freed.saturating_sub(state.last_freed);
+            let inst = delta as f64 * 1000.0 / dt as f64;
+            let alpha = (dt as f64 / 1000.0).min(1.0);
+            state.rate_bytes_per_sec += alpha * (inst - state.rate_bytes_per_sec);
+            if delta > 0 {
+                state.last_change_ms = now_ms;
+            }
+            state.last_freed = freed;
+            state.last_sample_ms = now_ms;
+        }
+        state.age_ms = age_ms;
+    }
+
+    /// Hybrid version of [`qualifies`] + deferral, used by the background
+    /// threshold passes. Calls `forget` for segments that left `read_only`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qualifies_segment(
+        &mut self,
+        alloc: &Allocator,
+        seg: u32,
+        freed: u32,
+        flags: u32,
+        age_ms: u64,
+        now_ms: u64,
+        thresholds: &CompactThresholds,
+        cannot_grow: bool,
+    ) -> bool {
+        use state::segment_meta as m;
+        if !self.cfg.enabled {
+            let sealed_ms =
+                sealed_ms_for(alloc.segs_region(), seg, freed, flags, now_ms, thresholds);
+            return qualifies(seg, freed, flags, sealed_ms, now_ms, thresholds);
+        }
+        if (flags & !m::PINNED) != m::READ_ONLY {
+            self.forget(seg);
+            return false;
+        }
+        self.observe(seg, freed, flags, age_ms, now_ms);
+        let base = if flags & m::PINNED != 0 {
+            thresholds.pinned_bytes
+        } else {
+            thresholds.unpinned_bytes
+        };
+        let state = self.segments[seg as usize];
+        let effective = self.effective_threshold(base, &state, now_ms, cannot_grow);
+        let eff_thresholds = CompactThresholds {
+            unpinned_bytes: effective,
+            pinned_bytes: effective,
+            cannot_grow_bytes: thresholds.cannot_grow_bytes,
+            min_sealed_ms: thresholds.min_sealed_ms,
+        };
+        let sealed_ms = sealed_ms_for(
+            alloc.segs_region(),
+            seg,
+            freed,
+            flags,
+            now_ms,
+            &eff_thresholds,
+        );
+        if !qualifies(seg, freed, flags, sealed_ms, now_ms, &eff_thresholds) {
+            if let Some(s) = self.segments.get_mut(seg as usize) {
+                s.defer_since_ms = 0;
+            }
+            return false;
+        }
+        !self.should_defer(seg, freed, now_ms, cannot_grow)
+    }
+}
 
 /// C++ `sal::wholly_freed_bytes`: the freed-space count of a segment in which
 /// nothing is live: everything but its footer. (The count never reaches
@@ -502,13 +1228,18 @@ fn compact_threshold_pass(
     ses: &mut AllocatorSession<'_>,
     thread: &ThreadControl,
     stats: &mut CompactStats,
+    hybrid: &mut HybridPolicy,
     pinned: bool,
 ) -> Result<bool> {
     let n: usize = if pinned { 16 } else { 8 };
     // The thresholds as they are now: loaded from the mapped configuration at
     // each pass, never kept between passes (`Allocator::set_compact_thresholds`).
-    let thresholds = alloc.compact_thresholds_now().for_threshold_pass();
+    let full_thresholds = alloc.compact_thresholds_now();
+    let cannot_grow = full_thresholds.cannot_grow_bytes != 0;
+    let thresholds = full_thresholds.for_threshold_pass();
     let now_ms = crate::allocator::now_msec();
+    hybrid.set_config(alloc.hybrid_compaction_config());
+    hybrid.sample_global(alloc, now_ms);
     let total = alloc.segment_count() as u32;
     // of the segments that qualify: the n youngest (by virtual age) and the n
     // deadest (by freed space)
@@ -523,12 +1254,26 @@ fn compact_threshold_pass(
             continue;
         }
         let freed = alloc.segment_freed_space(seg);
-        let sealed_ms = sealed_ms_for(alloc.segs_region(), seg, freed, flags, now_ms, &thresholds);
-        if !qualifies(seg, freed, flags, sealed_ms, now_ms, &thresholds) {
+        let vage = alloc.meta_vage(seg).load(Relaxed);
+        let age_ms = if vage != 0 && now_ms >= vage {
+            now_ms - vage
+        } else {
+            0
+        };
+        if !hybrid.qualifies_segment(
+            alloc,
+            seg,
+            freed,
+            flags,
+            age_ms,
+            now_ms,
+            &thresholds,
+            cannot_grow,
+        ) {
             continue;
         }
         let freed = freed as u64;
-        let key = alloc.meta_vage(seg).load(Relaxed);
+        let key = vage;
         keep_largest(&mut youngest, n, Listed { key, seg, freed });
         let key = freed;
         keep_largest(&mut deadest, n, Listed { key, seg, freed });
@@ -544,10 +1289,10 @@ fn compact_threshold_pass(
     };
     let before = stats.segments;
     for listed in moved {
-        if thread.stopping() {
-            return Ok(false);
+        if thread.stopping() || alloc.compactor_pause_requested() {
+            return Ok(stats.segments != before);
         }
-        compact_segment(alloc, ses, listed.seg, Some(thread), stats)?;
+        compact_segment_locked(alloc, ses, listed.seg, Some(thread), stats)?;
     }
     Ok(stats.segments != before)
 }
@@ -588,10 +1333,10 @@ fn compact_deadest_segments(
         return Ok(());
     }
     for (_, seg) in dead {
-        if thread.stopping() {
+        if thread.stopping() || alloc.compactor_pause_requested() {
             return Ok(());
         }
-        compact_segment(alloc, ses, seg, Some(thread), stats)?;
+        compact_segment_locked(alloc, ses, seg, Some(thread), stats)?;
         // each emptied source comes back before the next destination is needed
         alloc.recycle_segments()?;
     }
@@ -616,13 +1361,19 @@ pub(crate) fn compact_segment(
     thread: Option<&ThreadControl>,
     stats: &mut CompactStats,
 ) -> Result<()> {
-    let r = compact_segment_locked(alloc, ses, seg, thread, stats);
-    // Give the lock back before the next segment: the compactor's own position
-    // must not hold back the segment it has just queued.
-    ses.release_read_lock();
-    r
+    // One compaction at a time in the process: the C++ has one compactor thread,
+    // and the read-lock queue one producer. (`compact_now` on another thread is
+    // serialized with the compactor thread here; whichever comes second finds
+    // the segment no longer compactable.) `force_defrag` and the compactor's
+    // loop hold the same lock around a whole run and call
+    // `compact_segment_locked` directly.
+    let _one = alloc.compaction_lock();
+    compact_segment_locked(alloc, ses, seg, thread, stats)
 }
 
+/// One segment compaction with `compaction_lock` already held by the caller.
+/// The session's read lock is released before returning (also on error), so
+/// the segment just queued can be recycled before the next one is begun.
 fn compact_segment_locked(
     alloc: &Allocator,
     ses: &mut AllocatorSession<'_>,
@@ -630,12 +1381,21 @@ fn compact_segment_locked(
     thread: Option<&ThreadControl>,
     stats: &mut CompactStats,
 ) -> Result<()> {
+    let r = compact_segment_body(alloc, ses, seg, thread, stats);
+    ses.release_read_lock();
+    r
+}
+
+/// The body of one segment compaction. The caller holds `compaction_lock` and
+/// releases the session's read lock after this returns.
+fn compact_segment_body(
+    alloc: &Allocator,
+    ses: &mut AllocatorSession<'_>,
+    seg: u32,
+    thread: Option<&ThreadControl>,
+    stats: &mut CompactStats,
+) -> Result<()> {
     let cfg = alloc.config_rw();
-    // One compaction at a time in the process: the C++ has one compactor thread,
-    // and the read-lock queue one producer. (`compact_now` on another thread is
-    // serialized with the compactor thread here; whichever comes second finds
-    // the segment no longer compactable.)
-    let _one = alloc.compaction_lock();
     // Only a segment its writer has frozen is walked, and only one the state word
     // gives to the compactor (the acquire load in `may_compact` is what makes the
     // writer's last stores to the segment visible here).
@@ -856,7 +1616,26 @@ mod tests {
     use crate::allocator::{DestroyContext, Object, ObjectTypeOps, OpenMode, RecoveryContext};
     use crate::config::RuntimeConfig;
     use core::sync::atomic::AtomicU32;
+    use std::path::PathBuf;
     use std::sync::{Mutex, Weak};
+
+    /// A scratch store directory removed when the test ends, also on panic.
+    struct TempStore(PathBuf);
+    impl TempStore {
+        fn new(name: &str) -> TempStore {
+            let dir = std::env::temp_dir().join(format!("sal-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            TempStore(dir)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     /// An object type whose `compact_to` looks at where it is asked to write.
     struct Probe {
@@ -1022,8 +1801,8 @@ mod tests {
 
     #[test]
     fn a_copy_is_made_outside_the_allocated_range_and_published_whole() {
-        let dir = std::env::temp_dir().join(format!("sal-compactor-probe-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = TempStore::new("compactor-probe");
+        let dir = temp.path().to_path_buf();
         let store = Arc::new(Mutex::new(Weak::new()));
         let copies = Arc::new(AtomicU32::new(0));
         let probe = Probe {
@@ -1073,7 +1852,6 @@ mod tests {
             .expect("the only owner")
             .close()
             .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The sessions' `allocated_bytes` (gofractally/psitri#63) is the advance
@@ -1082,8 +1860,8 @@ mod tests {
     /// compactor's copies are a background session's.
     #[test]
     fn allocated_bytes_are_the_advance_of_the_allocation_positions() {
-        let dir = std::env::temp_dir().join(format!("sal-allocated-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = TempStore::new("allocated");
+        let dir = temp.path().to_path_buf();
         let store = Arc::new(Mutex::new(Weak::new()));
         let probe = Probe {
             store: store.clone(),
@@ -1169,6 +1947,382 @@ mod tests {
             .expect("the only owner")
             .close()
             .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn hybrid_state(now_ms: u64) -> SegmentPolicyState {
+        SegmentPolicyState {
+            initialized: true,
+            last_freed: 0,
+            last_sample_ms: now_ms,
+            first_seen_ms: now_ms,
+            last_change_ms: now_ms,
+            rate_bytes_per_sec: 0.0,
+            age_ms: 0,
+            defer_since_ms: 0,
+        }
+    }
+
+    #[test]
+    fn hybrid_threshold_decays_from_idle_age_toward_its_floor() {
+        let cfg = HybridCompactionConfig {
+            enabled: true,
+            cache_bytes: 0,
+            decay_start_ms: 10_000,
+            decay_half_life_ms: 10_000,
+            floor_fraction_ppm: 125_000,
+            ..HybridCompactionConfig::default()
+        };
+        let policy = HybridPolicy::new(cfg);
+        let base = 16 * MB;
+        let floor =
+            ((WHOLLY_FREED_BYTES as u128 * cfg.floor_fraction_ppm as u128) / 1_000_000) as u64;
+        let mut state = hybrid_state(0);
+        state.last_change_ms = 0;
+        // idle but before decay_start: unchanged
+        let before = policy.effective_threshold(base, &state, 9_999, false);
+        assert_eq!(before, base);
+        // exactly one half-life after decay starts: halfway to the floor
+        let after = policy.effective_threshold(base, &state, 20_000, false);
+        let expected = floor as f64 + (base as f64 - floor as f64) * 0.5;
+        assert!(
+            (after as f64 - expected).abs() <= 2.0,
+            "{after} vs {expected}"
+        );
+        // long idle: approaches the floor, never below it
+        let long = policy.effective_threshold(base, &state, 20_000_000, false);
+        assert_eq!(long, floor);
+        // a store that cannot grow never decays
+        assert_eq!(
+            policy.effective_threshold(base, &state, 20_000_000, true),
+            base
+        );
+        // disabled policy keeps the base threshold
+        let disabled = HybridPolicy::new(HybridCompactionConfig {
+            enabled: false,
+            ..cfg
+        });
+        assert_eq!(
+            disabled.effective_threshold(base, &state, 20_000_000, false),
+            base
+        );
+    }
+
+    #[test]
+    fn hybrid_cold_residency_raises_the_threshold_but_not_above_a_whole_segment() {
+        let cfg = HybridCompactionConfig {
+            enabled: true,
+            cache_bytes: 8 * 1024 * 1024 * 1024,
+            cold_boost_ppm: 250_000,
+            ..HybridCompactionConfig::default()
+        };
+        let mut policy = HybridPolicy::new(cfg);
+        policy.churn_bytes_per_sec = 1024.0 * 1024.0 * 1024.0; // 1 GiB/s => 8 s cache
+        let mut state = hybrid_state(0);
+        state.last_change_ms = 1_000_000_000; // no idle decay
+        state.age_ms = 8_000; // one cache lifetime => p = e^-1
+        let base = 16 * MB;
+        let got = policy.effective_threshold(base, &state, 1_000_000_000, false);
+        let p = (-1.0f64).exp();
+        let expected = base as f64 * (1.0 + (1.0 - p) * 0.25);
+        assert!((got as f64 - expected).abs() <= 2.0, "{got} vs {expected}");
+        // with no churn the proxy says resident: no boost
+        policy.churn_bytes_per_sec = 0.0;
+        assert_eq!(
+            policy.effective_threshold(base, &state, 1_000_000_000, false),
+            base
+        );
+    }
+
+    #[test]
+    fn hybrid_eta_deferral_waits_for_observed_progress_and_respects_its_cap() {
+        let cfg = HybridCompactionConfig {
+            enabled: true,
+            defer_horizon_ms: 30_000,
+            min_observation_ms: 1_000,
+            max_defer_ms: 10_000,
+            min_free_rate_bytes_per_sec: 1_000,
+            ..HybridCompactionConfig::default()
+        };
+        let mut policy = HybridPolicy::new(cfg);
+        policy.segments.resize(1, SegmentPolicyState::default());
+        let now = 2_000_000;
+        let freed = (SEGMENT_SIZE / 2) as u32; // half freed: 16 MiB live
+        policy.segments[0] = SegmentPolicyState {
+            initialized: true,
+            last_freed: freed,
+            last_sample_ms: now,
+            first_seen_ms: now - 2_000,
+            last_change_ms: now,
+            // 1 MiB/s: 12 MiB above target live => 12 s <= 30 s horizon
+            rate_bytes_per_sec: 1024.0 * 1024.0,
+            age_ms: 0,
+            defer_since_ms: 0,
+        };
+        // Too little observation yet: no deferral.
+        policy.segments[0].first_seen_ms = now - 500;
+        assert!(!policy.should_defer(0, freed, now, false));
+        policy.segments[0].first_seen_ms = now - 2_000;
+        assert!(policy.should_defer(0, freed, now, false));
+        // After max_defer the cap expires even though ETA still looks good.
+        assert!(!policy.should_defer(0, freed, now + 10_000, false));
+        // A slow free rate is not progress.
+        policy.segments[0].defer_since_ms = 0;
+        policy.segments[0].rate_bytes_per_sec = 100.0;
+        assert!(!policy.should_defer(0, freed, now, false));
+        // A store that cannot grow ignores deferral entirely.
+        policy.segments[0].rate_bytes_per_sec = 1024.0 * 1024.0;
+        assert!(!policy.should_defer(0, freed, now, true));
+    }
+
+    #[test]
+    fn hybrid_observe_tracks_free_rate_and_resets_recycled_segments() {
+        let mut policy = HybridPolicy::new(HybridCompactionConfig {
+            enabled: true,
+            ..HybridCompactionConfig::default()
+        });
+        let read_only = state::segment_meta::READ_ONLY;
+        let active = state::segment_meta::ACTIVE;
+        let dt = 1_000u64;
+        policy.observe(0, 1_000, read_only, 0, dt);
+        policy.observe(0, 1_000 + 2 * 1024 * 1024, read_only, 0, 2 * dt);
+        let s = policy.segments[0];
+        assert!(s.initialized);
+        assert!(
+            s.rate_bytes_per_sec > 1_000_000.0,
+            "{}",
+            s.rate_bytes_per_sec
+        );
+        assert_eq!(s.last_freed, 1_000 + 2 * 1024 * 1024);
+        // Leaving read_only forgets the state; a new use starts fresh.
+        policy.observe(0, 0, active, 0, 3 * dt);
+        assert!(!policy.segments[0].initialized);
+        policy.observe(0, 10, read_only, 0, 4 * dt);
+        let s = policy.segments[0];
+        assert!(s.initialized);
+        assert_eq!(s.last_freed, 10);
+        assert_eq!(s.rate_bytes_per_sec, 0.0);
+    }
+
+    #[test]
+    fn hybrid_config_is_process_memory_and_never_changes_the_store_format() {
+        let temp = TempStore::new("hybrid-config");
+        let dir = temp.path().to_path_buf();
+        let defaults = HybridCompactionConfig::default();
+        assert!(!defaults.enabled, "hybrid compaction is off by default");
+        let store = Arc::new(Mutex::new(Weak::new()));
+        let probe = Probe {
+            store: store.clone(),
+            copies: Arc::new(AtomicU32::new(0)),
+        };
+        let cfg = HybridCompactionConfig {
+            enabled: true,
+            defer_horizon_ms: 1234,
+            decay_start_ms: 5678,
+            decay_half_life_ms: 9012,
+            floor_fraction_ppm: 250_000,
+            cold_boost_ppm: 125_000,
+            cache_bytes: 64 * MB,
+            ..defaults
+        };
+        {
+            let alloc = Arc::new(
+                Allocator::open_read_write(
+                    &dir,
+                    RuntimeConfig::default(),
+                    OpenMode::CreateNew,
+                    Box::new(probe),
+                )
+                .unwrap(),
+            );
+            *store.lock().unwrap() = Arc::downgrade(&alloc);
+            assert_eq!(alloc.hybrid_compaction_config(), defaults);
+            alloc.set_hybrid_compaction_config(cfg).unwrap();
+            assert_eq!(alloc.hybrid_compaction_config(), cfg);
+            // The on-disk/visible threshold fields are unchanged.
+            assert_eq!(alloc.compact_thresholds(), (16, 4));
+            let h = alloc.health();
+            assert_eq!(h.compact_unpinned_threshold_bytes, 16 * MB);
+            assert_eq!(h.compact_pinned_threshold_bytes, 4 * MB);
+            assert_eq!(h.compact_min_sealed_ms, 0);
+            *store.lock().unwrap() = Weak::new();
+            Arc::try_unwrap(alloc).ok().expect("owner").close().unwrap();
+        }
+        // A reopen gets the defaults again: nothing was written to the store.
+        let probe = Probe {
+            store: store.clone(),
+            copies: Arc::new(AtomicU32::new(0)),
+        };
+        let alloc = Arc::new(
+            Allocator::open_read_write(
+                &dir,
+                RuntimeConfig::default(),
+                OpenMode::OpenExisting,
+                Box::new(probe),
+            )
+            .unwrap(),
+        );
+        assert_eq!(alloc.hybrid_compaction_config(), defaults);
+        *store.lock().unwrap() = Weak::new();
+        Arc::try_unwrap(alloc).ok().expect("owner").close().unwrap();
+    }
+
+    #[test]
+    fn force_defrag_packs_live_objects_into_the_head_and_truncates_the_tail() {
+        let temp = TempStore::new("defrag");
+        let dir = temp.path().to_path_buf();
+        let store = Arc::new(Mutex::new(Weak::new()));
+        let probe = Probe {
+            store: store.clone(),
+            copies: Arc::new(AtomicU32::new(0)),
+        };
+        let alloc = Arc::new(
+            Allocator::open_read_write(
+                &dir,
+                RuntimeConfig::default(),
+                OpenMode::CreateNew,
+                Box::new(probe),
+            )
+            .unwrap(),
+        );
+        *store.lock().unwrap() = Arc::downgrade(&alloc);
+        let obj = (4 * MB) as usize;
+        let mut addrs = Vec::new();
+        {
+            let mut ses = AllocatorSession::new(&alloc).unwrap();
+            for i in 0..10u8 {
+                let address = ses
+                    .alloc(HeaderType(5), obj, &[], |bytes, _| {
+                        bytes[AllocHeader::SIZE..].fill(i)
+                    })
+                    .unwrap();
+                addrs.push(address);
+            }
+            // Leave 4 objects (16 MiB) across two segments.
+            for address in &addrs[..6] {
+                ses.release(*address).unwrap();
+            }
+            ses.sync(SyncType::None, &[]).unwrap();
+            ses.finish().unwrap();
+        }
+        let before = alloc.health().segment_count;
+        assert!(before >= 2, "{before}");
+        let stats = alloc.force_defrag().unwrap();
+        assert_eq!(stats.segments_before, before as u64);
+        assert_eq!(stats.segments_after, 1, "{stats:?}");
+        assert!(stats.segments_moved >= 2, "{stats:?}");
+        // The temporary destination's batch is copied once more, not every
+        // source (16 MiB live would otherwise move 32 MiB).
+        assert!(
+            stats.bytes_moved < 2 * 16 * MB,
+            "defrag rewrote clean sources: {stats:?}"
+        );
+        assert!(stats.padding_bytes <= SEGMENT_SIZE, "{stats:?}");
+        assert_eq!(alloc.health().store_bytes, SEGMENT_SIZE);
+        assert_eq!(alloc.health().segment_count, 1);
+        // Live objects survived with their contents and no high-index segment remains.
+        {
+            let ses = AllocatorSession::new(&alloc).unwrap();
+            for (i, address) in addrs[6..].iter().enumerate() {
+                let resolved = ses.resolve(*address).unwrap();
+                assert!(resolved.bytes()[AllocHeader::SIZE..]
+                    .iter()
+                    .all(|b| *b == (i + 6) as u8));
+            }
+        }
+        // A second defrag is a no-op: nothing is copied.
+        let again = alloc.force_defrag().unwrap();
+        assert_eq!(again.segments_after, 1, "{again:?}");
+        assert_eq!(again.bytes_moved, 0, "{again:?}");
+        assert_eq!(again.objects_moved, 0, "{again:?}");
+        assert_eq!(again.segments_moved, 0, "{again:?}");
+        *store.lock().unwrap() = Weak::new();
+        Arc::try_unwrap(alloc).ok().expect("owner").close().unwrap();
+    }
+
+    #[test]
+    fn force_defrag_keeps_a_packed_store_with_unused_room() {
+        let temp = TempStore::new("defrag-room");
+        let dir = temp.path().to_path_buf();
+        let store = Arc::new(Mutex::new(Weak::new()));
+        let probe = Probe {
+            store: store.clone(),
+            copies: Arc::new(AtomicU32::new(0)),
+        };
+        let alloc = Arc::new(
+            Allocator::open_read_write(
+                &dir,
+                RuntimeConfig::default(),
+                OpenMode::CreateNew,
+                Box::new(probe),
+            )
+            .unwrap(),
+        );
+        *store.lock().unwrap() = Arc::downgrade(&alloc);
+        // 16 MiB objects: two do not fit in one segment, so each of the three
+        // live segments has much more unused room than segment slack allows if
+        // a second segment would have to be packed from scratch.
+        let obj = (16 * MB) as usize;
+        let mut addrs = Vec::new();
+        {
+            let mut ses = AllocatorSession::new(&alloc).unwrap();
+            for i in 0..3u8 {
+                let address = ses
+                    .alloc(HeaderType(5), obj, &[], |bytes, _| {
+                        bytes[AllocHeader::SIZE..].fill(i)
+                    })
+                    .unwrap();
+                addrs.push(address);
+            }
+            ses.sync(SyncType::None, &[]).unwrap();
+            ses.finish().unwrap();
+        }
+        assert_eq!(alloc.health().segment_count, 3);
+        let stats = alloc.force_defrag().unwrap();
+        assert_eq!(stats.segments_after, 3, "{stats:?}");
+        assert_eq!(stats.bytes_moved, 0, "{stats:?}");
+        assert_eq!(stats.objects_moved, 0, "{stats:?}");
+        assert_eq!(stats.segments_moved, 0, "{stats:?}");
+        let again = alloc.force_defrag().unwrap();
+        assert_eq!(again.bytes_moved, 0, "{again:?}");
+        {
+            let ses = AllocatorSession::new(&alloc).unwrap();
+            for (i, address) in addrs.iter().enumerate() {
+                let resolved = ses.resolve(*address).unwrap();
+                assert!(resolved.bytes()[AllocHeader::SIZE..]
+                    .iter()
+                    .all(|b| *b == i as u8));
+            }
+        }
+        *store.lock().unwrap() = Weak::new();
+        Arc::try_unwrap(alloc).ok().expect("owner").close().unwrap();
+    }
+
+    #[test]
+    fn force_defrag_refuses_while_a_read_or_write_session_is_open() {
+        let temp = TempStore::new("defrag-busy");
+        let dir = temp.path().to_path_buf();
+        let store = Arc::new(Mutex::new(Weak::new()));
+        let probe = Probe {
+            store: store.clone(),
+            copies: Arc::new(AtomicU32::new(0)),
+        };
+        let alloc = Arc::new(
+            Allocator::open_read_write(
+                &dir,
+                RuntimeConfig::default(),
+                OpenMode::CreateNew,
+                Box::new(probe),
+            )
+            .unwrap(),
+        );
+        *store.lock().unwrap() = Arc::downgrade(&alloc);
+        let ses = AllocatorSession::new(&alloc).unwrap();
+        match alloc.force_defrag() {
+            Err(Error::InvalidArgument(_)) => {}
+            other => panic!("expected refusal while a session is open: {other:?}"),
+        }
+        drop(ses);
+        *store.lock().unwrap() = Weak::new();
+        Arc::try_unwrap(alloc).ok().expect("owner").close().unwrap();
     }
 }

@@ -133,6 +133,11 @@ impl ReadLockQueue {
             0
         }
     }
+    /// Whether any pushed segment is still in the queue (not yet popped by the
+    /// provider). 0 after a successful recycle.
+    pub(crate) fn has_queued_segments(&self) -> bool {
+        self.push_pos().load(Acquire) != self.read_pos().load(Acquire)
+    }
     /// `pop_recycled_segments`: takes up to `out.len()` segments off the queue;
     /// one popper at a time (the allocator's provider mutex).
     pub(crate) fn pop_recycled_segments(&self, out: &mut [u32]) -> usize {

@@ -478,6 +478,72 @@ impl Drop for SamplesHeld<'_> {
 
 const PRIOR_UNKNOWN: u8 = 255;
 
+/// Process-memory configuration of the Rust-only hybrid compactor policy.
+/// Not stored in any mapped file.
+pub(crate) struct HybridCompactionShared {
+    enabled: AtomicBool,
+    defer_horizon_ms: AtomicU64,
+    decay_start_ms: AtomicU64,
+    decay_half_life_ms: AtomicU64,
+    min_free_rate_bytes_per_sec: AtomicU64,
+    floor_fraction_ppm: AtomicU64,
+    cold_boost_ppm: AtomicU64,
+    cache_bytes: AtomicU64,
+    sample_interval_ms: AtomicU64,
+    max_defer_ms: AtomicU64,
+    min_observation_ms: AtomicU64,
+}
+impl HybridCompactionShared {
+    fn new(cfg: crate::compactor::HybridCompactionConfig) -> Self {
+        HybridCompactionShared {
+            enabled: AtomicBool::new(cfg.enabled),
+            defer_horizon_ms: AtomicU64::new(cfg.defer_horizon_ms),
+            decay_start_ms: AtomicU64::new(cfg.decay_start_ms),
+            decay_half_life_ms: AtomicU64::new(cfg.decay_half_life_ms),
+            min_free_rate_bytes_per_sec: AtomicU64::new(cfg.min_free_rate_bytes_per_sec),
+            floor_fraction_ppm: AtomicU64::new(cfg.floor_fraction_ppm),
+            cold_boost_ppm: AtomicU64::new(cfg.cold_boost_ppm),
+            cache_bytes: AtomicU64::new(cfg.cache_bytes),
+            sample_interval_ms: AtomicU64::new(cfg.sample_interval_ms),
+            max_defer_ms: AtomicU64::new(cfg.max_defer_ms),
+            min_observation_ms: AtomicU64::new(cfg.min_observation_ms),
+        }
+    }
+    fn set(&self, cfg: crate::compactor::HybridCompactionConfig) {
+        self.enabled.store(cfg.enabled, Relaxed);
+        self.defer_horizon_ms.store(cfg.defer_horizon_ms, Relaxed);
+        self.decay_start_ms.store(cfg.decay_start_ms, Relaxed);
+        self.decay_half_life_ms
+            .store(cfg.decay_half_life_ms, Relaxed);
+        self.min_free_rate_bytes_per_sec
+            .store(cfg.min_free_rate_bytes_per_sec, Relaxed);
+        self.floor_fraction_ppm
+            .store(cfg.floor_fraction_ppm, Relaxed);
+        self.cold_boost_ppm.store(cfg.cold_boost_ppm, Relaxed);
+        self.cache_bytes.store(cfg.cache_bytes, Relaxed);
+        self.sample_interval_ms
+            .store(cfg.sample_interval_ms, Relaxed);
+        self.max_defer_ms.store(cfg.max_defer_ms, Relaxed);
+        self.min_observation_ms
+            .store(cfg.min_observation_ms, Relaxed);
+    }
+    fn snapshot(&self) -> crate::compactor::HybridCompactionConfig {
+        crate::compactor::HybridCompactionConfig {
+            enabled: self.enabled.load(Relaxed),
+            defer_horizon_ms: self.defer_horizon_ms.load(Relaxed),
+            decay_start_ms: self.decay_start_ms.load(Relaxed),
+            decay_half_life_ms: self.decay_half_life_ms.load(Relaxed),
+            min_free_rate_bytes_per_sec: self.min_free_rate_bytes_per_sec.load(Relaxed),
+            floor_fraction_ppm: self.floor_fraction_ppm.load(Relaxed),
+            cold_boost_ppm: self.cold_boost_ppm.load(Relaxed),
+            cache_bytes: self.cache_bytes.load(Relaxed),
+            sample_interval_ms: self.sample_interval_ms.load(Relaxed),
+            max_defer_ms: self.max_defer_ms.load(Relaxed),
+            min_observation_ms: self.min_observation_ms.load(Relaxed),
+        }
+    }
+}
+
 /// What a [`HealthReader`] and its allocator share.
 pub(crate) struct HealthShared {
     header: MemRegion,
@@ -517,6 +583,8 @@ pub(crate) struct HealthShared {
     max_database_size: AtomicU64,
     /// The deferred releases' shared state and counters ([`crate::release`]).
     pub(crate) release: crate::release::ReleaseState,
+    /// The Rust-only hybrid compaction policy's process-memory configuration.
+    hybrid: HybridCompactionShared,
 }
 // SAFETY: the regions are used only inside the gate ([`Gate::inside`]) or by
 // the allocator itself, which keeps them mapped, and only through atomics.
@@ -547,7 +615,17 @@ impl HealthShared {
             max_database_size: AtomicU64::new(0),
             no_room: AtomicBool::new(false),
             release: Default::default(),
+            hybrid: HybridCompactionShared::new(crate::compactor::HybridCompactionConfig::default()),
         }
+    }
+    pub(crate) fn hybrid_compaction_config(&self) -> crate::compactor::HybridCompactionConfig {
+        self.hybrid.snapshot()
+    }
+    pub(crate) fn set_hybrid_compaction_config(
+        &self,
+        cfg: crate::compactor::HybridCompactionConfig,
+    ) {
+        self.hybrid.set(cfg);
     }
     /// The limit as `evaluate_limits` just worked it out. Stored only when it
     /// differs, so that writers that find the same limit share the line

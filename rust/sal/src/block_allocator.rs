@@ -24,7 +24,8 @@ pub(crate) struct BlockAllocator {
     asked: usize,
     block_size: usize,
     /// Bytes of the file that are mapped. Grows while other threads read (they load
-    /// it to bound what they touch); shrinks only under `&mut self`.
+    /// it to bound what they touch); shrinks only while the allocator holds its
+    /// compaction lock and no reader can reach the cut blocks (see `truncate`).
     file_size: AtomicUsize,
     /// `_reservation_unsupported`: a reservation was answered "not supported".
     reservation_unsupported: core::sync::atomic::AtomicBool,
@@ -275,7 +276,14 @@ impl BlockAllocator {
 
     /// `truncate`: shrinks the file to `blocks` blocks; the address range goes back
     /// to the reservation.
-    pub(crate) fn truncate(&mut self, blocks: u32) -> Result<()> {
+    ///
+    /// # Safety
+    ///
+    /// The caller must serialize this with `grow` (the allocator holds its
+    /// provider lock across the cut), and must guarantee no session or reader
+    /// can reach the blocks being cut (the allocator's compaction lock with
+    /// quiescent sessions in `force_defrag`, or `close` with no session alive).
+    pub(crate) unsafe fn truncate(&self, blocks: u32) -> Result<()> {
         let new_size = blocks as usize * self.block_size;
         let file_size = self.file_size();
         if new_size >= file_size {

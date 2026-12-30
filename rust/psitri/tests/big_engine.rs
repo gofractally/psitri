@@ -1271,6 +1271,99 @@ fn a_full_store_refuses_the_write_and_keeps_the_transaction() {
 
 // ── the compactor ──────────────────────────────────────────────────────────────
 
+/// `force_defrag` works on a tree database opened as a node opens it (the
+/// compactor thread on), after the compactor has been at work; leaves every
+/// key and value intact; and a second call copies nothing.
+#[test]
+fn force_defrag_on_a_tree_database_with_the_compactor_running() {
+    const KEYS: u32 = 120_000;
+    // Leave every fifth key: the remaining live objects are spread through the
+    // segments that hold the freed ones, so the compactor has live objects to
+    // copy and keeps a destination segment for them (not only wholly freed
+    // segments it can take without copying).
+    const LIVE_EVERY: u32 = 5;
+    const VALUE_LEN: usize = 1_500;
+    const BATCH: u32 = 2_000;
+    let temp = Scratch::new("big-force-defrag");
+    let cfg = config(SyncMode::None);
+    let db = big::Database::open_with(
+        temp.path(),
+        OpenMode::CreateOnly,
+        &cfg,
+        big::OpenOptions::default(),
+    )
+    .unwrap();
+    assert!(big::OpenOptions::default().compactor);
+    {
+        let ws = db.start_write_session().unwrap();
+        let mut next = 0u32;
+        while next < KEYS {
+            let mut tx = ws.start_transaction(0).unwrap();
+            let end = (next + BATCH).min(KEYS);
+            for i in next..end {
+                let value = pattern(VALUE_LEN, i as u64);
+                tx.upsert(&i.to_be_bytes(), &value).unwrap();
+            }
+            tx.commit().unwrap();
+            next = end;
+        }
+        let mut next = 0;
+        while next < KEYS {
+            let mut tx = ws.start_transaction(0).unwrap();
+            let end = (next + BATCH).min(KEYS);
+            for i in next..end {
+                if i % LIVE_EVERY != 0 {
+                    tx.remove(&i.to_be_bytes()).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+            next = end;
+        }
+    }
+    // Let the background compactor copy at least one object: then its
+    // destination segment is in play, as in the configuration a node runs.
+    let start = std::time::Instant::now();
+    loop {
+        let copied = db.health().unwrap().compactor_bytes_copied;
+        if copied > 0 {
+            break;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "the background compactor did not run: {:?}",
+            db.health().unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let check = |db: &big::Database| {
+        let rs = db.start_read_session().unwrap();
+        let mut cursor = rs.create_cursor(0).unwrap();
+        let mut more = cursor.seek_begin().unwrap();
+        let mut expected = 0u32;
+        while more {
+            assert_eq!(cursor.key(), &expected.to_be_bytes());
+            let value = pattern(VALUE_LEN, expected as u64);
+            assert_eq!(cursor.value().unwrap().as_deref(), Some(&value[..]));
+            expected += LIVE_EVERY;
+            more = cursor.next().unwrap();
+        }
+        assert_eq!(expected, KEYS);
+    };
+    let stats = db.force_defrag().unwrap();
+    assert!(stats.segments_after < stats.segments_before, "{stats:?}");
+    assert!(stats.segments_after <= 2, "{stats:?}");
+    check(&db);
+    let again = db.force_defrag().unwrap();
+    assert_eq!(again.segments_after, stats.segments_after, "{again:?}");
+    assert_eq!(again.bytes_moved, 0, "{again:?}");
+    assert_eq!(again.objects_moved, 0, "{again:?}");
+    assert_eq!(again.segments_moved, 0, "{again:?}");
+    check(&db);
+    db.close().unwrap();
+    let db = big::Database::open(temp.path(), OpenMode::ReadOnly, &cfg).unwrap();
+    check(&db);
+}
+
 /// The compactor runs under the public interface, started by `open` and
 /// stopped by `close`, with the node's configuration (`psitriStorage.cpp`: no
 /// read cache, nothing pinned, so the unpinned threshold of 16 MiB of dead

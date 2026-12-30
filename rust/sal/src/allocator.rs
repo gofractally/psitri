@@ -58,7 +58,7 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 
 /// `allocator::root_object_record`: one slot of the `roots` file. Atomics in C++.
 #[derive(Clone, Copy, Debug)]
@@ -261,6 +261,15 @@ struct ReadWrite {
     sessions: AtomicU32,
     /// Held while a segment is compacted (one compaction at a time).
     compaction: Mutex<()>,
+    /// Serializes `force_defrag` pause requests so only one defrag is between
+    /// pausing and resuming the compactor at a time.
+    defrag_serial: Mutex<()>,
+    /// Pause handshake with the background compactor for `force_defrag`.
+    compactor_pause: Mutex<CompactorPause>,
+    compactor_pause_cv: Condvar,
+    /// A background compactor thread was started for this open (process
+    /// memory: a mapped thread state from an earlier process is not ours).
+    compactor_started: AtomicBool,
     /// `_grow_refused`: the filesystem refused the last attempt to add a segment.
     grow_refused: AtomicBool,
     /// `enable_read_cache` as this process goes by it: read by every read of
@@ -283,6 +292,54 @@ struct ReadWrite {
     /// ([`Allocator::flush_failure`]): set once, never cleared.
     flush_failed: std::sync::OnceLock<FlushFailure>,
     closed: bool,
+}
+
+/// Releases the background compactor's pause when `force_defrag` ends.
+pub(crate) struct CompactorPauseGuard<'a> {
+    alloc: &'a Allocator,
+    active: bool,
+}
+impl Drop for CompactorPauseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut st = self
+            .alloc
+            .compactor_pause_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.requested = false;
+        self.alloc.compactor_pause_cv().notify_all();
+        // Wait for the compactor to leave its parked wait before another
+        // pause request can be made; bounded so a stopped thread never blocks.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while st.paused {
+            let now = std::time::Instant::now();
+            if now >= deadline || !self.alloc.compactor_thread_running() {
+                st.paused = false;
+                break;
+            }
+            let (g, _) = self
+                .alloc
+                .compactor_pause_cv()
+                .wait_timeout(
+                    st,
+                    (deadline - now).min(std::time::Duration::from_millis(50)),
+                )
+                .unwrap_or_else(|e| e.into_inner());
+            st = g;
+        }
+    }
+}
+
+/// State of the `force_defrag` pause handshake with the background compactor.
+#[derive(Default)]
+struct CompactorPause {
+    /// `force_defrag` wants the compactor parked with no active segment.
+    requested: bool,
+    /// The compactor has released its working segment and is parked.
+    paused: bool,
 }
 
 /// What [`Error::FlushFailed`] is made of.
@@ -777,6 +834,10 @@ impl Allocator {
                 corruption_detected: AtomicBool::new(false),
                 sessions: AtomicU32::new(0),
                 compaction: Mutex::new(()),
+                defrag_serial: Mutex::new(()),
+                compactor_pause: Mutex::new(CompactorPause::default()),
+                compactor_pause_cv: Condvar::new(),
+                compactor_started: AtomicBool::new(false),
                 grow_refused: AtomicBool::new(false),
                 read_cache_on: AtomicBool::new(cfg.enable_read_cache != 0),
                 mlock_pinned: AtomicBool::new(false),
@@ -864,6 +925,131 @@ impl Allocator {
             .compaction
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+    /// Held by `force_defrag` across its whole pause/defragment/resume run.
+    pub(crate) fn defrag_serial(&self) -> MutexGuard<'_, ()> {
+        self.rw()
+            .defrag_serial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+    fn compactor_pause_mutex(&self) -> &Mutex<CompactorPause> {
+        &self.rw().compactor_pause
+    }
+    fn compactor_pause_cv(&self) -> &Condvar {
+        &self.rw().compactor_pause_cv
+    }
+    /// Whether the background compactor thread started for this open is still
+    /// marked running in the mapped header.
+    fn compactor_thread_running(&self) -> bool {
+        self.rw().compactor_started.load(Relaxed)
+            && self
+                .header
+                .atomic_u8(state::OFFSET_COMPACT_THREAD_STATE)
+                .load(Relaxed)
+                != 0
+    }
+    pub(crate) fn mark_compactor_started(&self) {
+        self.rw().compactor_started.store(true, Relaxed);
+    }
+    /// The compactor thread's side of the `force_defrag` handshake: true while
+    /// a defrag has asked it to park.
+    pub(crate) fn compactor_pause_requested(&self) -> bool {
+        self.compactor_pause_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requested
+    }
+    /// The compactor has released its working segment: tell the waiting
+    /// `force_defrag`, if the request is still there. False when the request
+    /// went away first (nothing to wait for).
+    pub(crate) fn compactor_mark_paused(&self) -> bool {
+        let mut st = self
+            .compactor_pause_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !st.requested {
+            return false;
+        }
+        st.paused = true;
+        self.compactor_pause_cv().notify_all();
+        true
+    }
+    /// While a defrag holds the pause request, the compactor waits here (no
+    /// compaction lock held, no active segment). `keep_going` is polled so a
+    /// stopping thread can leave. Returns false when the thread is stopping.
+    pub(crate) fn compactor_wait_while_paused(&self, keep_going: impl Fn() -> bool) -> bool {
+        let mut st = self
+            .compactor_pause_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while st.requested {
+            if !keep_going() {
+                st.paused = false;
+                self.compactor_pause_cv().notify_all();
+                return false;
+            }
+            let (g, _) = self
+                .compactor_pause_cv()
+                .wait_timeout(st, std::time::Duration::from_millis(5))
+                .unwrap_or_else(|e| e.into_inner());
+            st = g;
+        }
+        st.paused = false;
+        self.compactor_pause_cv().notify_all();
+        true
+    }
+    /// Ask the background compactor thread, if it is running, to park with no
+    /// active segment and wait until it has. The returned guard releases it on
+    /// drop (also on error). The caller holds [`Allocator::defrag_serial`].
+    pub(crate) fn pause_compactor_for_defrag(&self) -> Result<CompactorPauseGuard<'_>> {
+        let mut st = self
+            .compactor_pause_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.compactor_thread_running() {
+            return Ok(CompactorPauseGuard {
+                alloc: self,
+                active: false,
+            });
+        }
+        st.requested = true;
+        self.compactor_pause_cv().notify_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if st.paused {
+                return Ok(CompactorPauseGuard {
+                    alloc: self,
+                    active: true,
+                });
+            }
+            if !self.compactor_thread_running() {
+                st.requested = false;
+                st.paused = false;
+                self.compactor_pause_cv().notify_all();
+                return Ok(CompactorPauseGuard {
+                    alloc: self,
+                    active: false,
+                });
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                st.requested = false;
+                st.paused = false;
+                self.compactor_pause_cv().notify_all();
+                return Err(Error::InvalidArgument(
+                    "force_defrag: the compactor thread did not become idle".into(),
+                ));
+            }
+            let (g, _) = self
+                .compactor_pause_cv()
+                .wait_timeout(
+                    st,
+                    (deadline - now).min(std::time::Duration::from_millis(50)),
+                )
+                .unwrap_or_else(|e| e.into_inner());
+            st = g;
+        }
     }
     pub(crate) fn read_lock_queue(&self) -> ReadLockQueue {
         ReadLockQueue::new(self.header)
@@ -1777,30 +1963,42 @@ impl Allocator {
             self.set_pinned_locked(&mut p, seg, false);
         }
     }
-    /// Cut a contiguous free tail from the segment file. The caller holds the
-    /// compaction lock and has no session that can reach the blocks being cut
-    /// (`force_defrag` requires no user sessions; `close` has no session at all).
+    /// Cut a contiguous free tail from the segment file, after taking back what
+    /// the compactor emptied and no reader holds any more.
     pub(crate) fn truncate_free_tail(&self) -> Result<()> {
         self.recycle_segments()?;
+        self.truncate_free_tail_recycled()
+    }
+    /// [`Allocator::truncate_free_tail`] once emptied segments are recycled
+    /// (`close_impl` has reset the session locks and recycled them first).
+    /// The provider lock is held across the cut: `grow_locked` and
+    /// `claim_segments` serialize growth under it, so no segment can be added
+    /// to the file between choosing `keep` and truncating, and the file cannot
+    /// grow back over the cut. The caller has no live session able to reach the
+    /// cut blocks (force_defrag: no read/write sessions and the compaction lock;
+    /// close: no session alive).
+    fn truncate_free_tail_recycled(&self) -> Result<()> {
+        let mut p = self.provider();
         let mut keep = self.segment_count() as u32;
-        {
-            let mut p = self.provider();
-            while keep > 0 && p.free.contains(&(keep - 1)) {
-                keep -= 1;
+        while keep > 0 && p.free.contains(&(keep - 1)) {
+            keep -= 1;
+        }
+        p.free.retain(|&s| s < keep);
+        let cut: Vec<u32> = p.pinned.range(keep..).copied().collect();
+        for seg in cut {
+            if self.rw().mlock_pinned.load(Relaxed) {
+                self.unlock_segment(seg);
             }
-            p.free.retain(|&s| s < keep);
-            let cut: Vec<u32> = p.pinned.range(keep..).copied().collect();
-            for seg in cut {
-                if self.rw().mlock_pinned.load(Relaxed) {
-                    self.unlock_segment(seg);
-                }
-                self.set_pinned_locked(&mut p, seg, false);
-            }
+            self.set_pinned_locked(&mut p, seg, false);
         }
         if (keep as u64) < self.segment_count() {
             let health = Arc::clone(&self.health);
             let _held = health.hold_samples();
-            self.rw().segs.truncate(keep)?;
+            // SAFETY: the provider lock is held (no growth can add a segment
+            // under the cut); no read/write session is alive (force_defrag
+            // checked and holds the compaction lock; close has none) and health
+            // samples are held off above.
+            unsafe { self.rw().segs.truncate(keep)? };
             let len = self.rw().segs.file_size();
             self.segs_len.store(len, Release);
             self.health.segs_len.store(len as u64, Relaxed);
@@ -2378,37 +2576,14 @@ impl Allocator {
         // queued comes back before the free tail is cut.
         self.read_lock_queue().reset_all_session_locks();
         self.recycle_segments()?;
-        // truncate_free_tail_stopped
-        let mut keep = self.segment_count() as u32;
-        {
-            let mut p = self.provider();
-            while keep > 0 && p.free.contains(&(keep - 1)) {
-                keep -= 1;
-            }
-            p.free.retain(|&s| s < keep);
-            let cut: Vec<u32> = p.pinned.range(keep..).copied().collect();
-            for seg in cut {
-                if self.rw().mlock_pinned.load(Relaxed) {
-                    self.unlock_segment(seg);
-                }
-                self.set_pinned_locked(&mut p, seg, false);
-            }
-        }
-        if (keep as u64) < self.segment_count() {
-            // The tail's pages are unmapped here. A health sample may be
-            // reading the close time in a segment's footer
-            // (`compactor::sealed_ms_for`, with a wait since sealing set), of a
-            // segment it saw read-only a moment ago: none is under way while
-            // the tail is cut, and one that comes meanwhile waits and counts
-            // the segments that are left. (After `close_in_place` a reader
-            // goes on answering, as before.)
-            let health = Arc::clone(&self.health);
-            let _held = health.hold_samples();
-            self.rw().segs.truncate(keep)?;
-            let len = self.rw().segs.file_size();
-            self.segs_len.store(len, Release);
-            self.health.segs_len.store(len as u64, Relaxed);
-        }
+        // truncate_free_tail_stopped: the tail's pages are unmapped here. A
+        // health sample may be reading the close time in a segment's footer
+        // (`compactor::sealed_ms_for`, with a wait since sealing set), of a
+        // segment it saw read-only a moment ago: none is under way while the
+        // tail is cut, and one that comes meanwhile waits and counts the
+        // segments that are left. (After `close_in_place` a reader goes on
+        // answering, as before.)
+        self.truncate_free_tail_recycled()?;
         // sync_control_state
         let st = SyncType::from_raw(self.rw().cfg.sync_mode).unwrap_or(SyncType::None);
         if st >= SyncType::Fsync {

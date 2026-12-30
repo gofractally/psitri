@@ -275,10 +275,15 @@ impl BlockAllocator {
     }
 
     /// `truncate`: shrinks the file to `blocks` blocks; the address range goes back
-    /// to the reservation. The caller guarantees no thread can reach the blocks
-    /// being cut (the allocator's compaction lock and quiescent sessions in
-    /// `force_defrag`, or `close` with no session alive).
-    pub(crate) fn truncate(&self, blocks: u32) -> Result<()> {
+    /// to the reservation.
+    ///
+    /// # Safety
+    ///
+    /// The caller must serialize this with `grow` (the allocator holds its
+    /// provider lock across the cut), and must guarantee no session or reader
+    /// can reach the blocks being cut (the allocator's compaction lock with
+    /// quiescent sessions in `force_defrag`, or `close` with no session alive).
+    pub(crate) unsafe fn truncate(&self, blocks: u32) -> Result<()> {
         let new_size = blocks as usize * self.block_size;
         let file_size = self.file_size();
         if new_size >= file_size {

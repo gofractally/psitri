@@ -1172,6 +1172,24 @@ impl Database {
     pub fn compact_min_sealed_ms(&self) -> u64 {
         self.alloc.compact_min_sealed_ms()
     }
+    /// The Rust-only hybrid compaction policy's process-memory configuration.
+    pub fn hybrid_compaction_config(&self) -> sal::HybridCompactionConfig {
+        self.alloc.hybrid_compaction_config()
+    }
+    /// Change the Rust-only hybrid compaction policy's process-memory
+    /// configuration. See [`sal::Allocator::set_hybrid_compaction_config`].
+    pub fn set_hybrid_compaction_config(
+        &self,
+        cfg: sal::HybridCompactionConfig,
+    ) -> sal::Result<()> {
+        self.alloc.set_hybrid_compaction_config(cfg)
+    }
+    /// Force defragmentation: pack all live objects into contiguous segments at
+    /// the head of the file and truncate the free tail. Requires a quiescent
+    /// store (no open read/write sessions). See [`sal::Allocator::force_defrag`].
+    pub fn force_defrag(&self) -> sal::Result<sal::DefragStats> {
+        self.alloc.force_defrag()
+    }
     /// Changes the read cache's settings of the open store (whether reads are
     /// sampled, the window, the pinned cache's size). See
     /// [`sal::Allocator::set_read_cache_settings`].

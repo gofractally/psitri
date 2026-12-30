@@ -1404,6 +1404,29 @@ impl Allocator {
     pub fn session_io_rows(&self, out: &mut [crate::SessionIoRow]) -> usize {
         self.health.io.rows(out)
     }
+    /// Bytes by which all sessions have advanced their segment allocation
+    /// positions since open, summed passively over the session I/O counters.
+    pub(crate) fn allocated_bytes_total(&self) -> u64 {
+        self.health.io.totals().0.allocated_bytes
+    }
+    /// Process-memory configuration of the Rust-only hybrid compaction policy.
+    pub fn hybrid_compaction_config(&self) -> crate::compactor::HybridCompactionConfig {
+        self.health.hybrid_compaction_config()
+    }
+    /// Change the process-memory configuration of the Rust-only hybrid
+    /// compaction policy. Refused on a read-only store.
+    pub fn set_hybrid_compaction_config(
+        &self,
+        cfg: crate::compactor::HybridCompactionConfig,
+    ) -> Result<()> {
+        if self.read_only() {
+            return Err(Error::InvalidArgument(
+                "the store is open read-only: it has no compactor to configure".into(),
+            ));
+        }
+        self.health.set_hybrid_compaction_config(cfg);
+        Ok(())
+    }
     /// As [`HealthReader::segment_reads`].
     pub fn segment_reads(&self, out: &mut [f64]) {
         self.health.io.segment_reads(out)
@@ -1733,6 +1756,56 @@ impl Allocator {
             .store(rw.segs.file_size() as u64, Relaxed);
         p.free.insert(n);
         Ok(true)
+    }
+    /// Active read, write and background session numbers (passive).
+    pub(crate) fn session_kinds(&self) -> [u32; 3] {
+        self.health.io.totals().1
+    }
+    /// Make the lowest-numbered free segment the one the next session takes:
+    /// force-defrag's destination choice must not prefer a higher pinned free
+    /// segment. This only clears the pinned flag on segments that are already
+    /// free (empty); the next use re-pins as configured.
+    pub(crate) fn defrag_clear_free_pins(&self) {
+        let mut p = self.provider();
+        let unpin: Vec<u32> = p
+            .pinned
+            .iter()
+            .copied()
+            .filter(|seg| p.free.contains(seg))
+            .collect();
+        for seg in unpin {
+            self.set_pinned_locked(&mut p, seg, false);
+        }
+    }
+    /// Cut a contiguous free tail from the segment file. The caller holds the
+    /// compaction lock and has no session that can reach the blocks being cut
+    /// (`force_defrag` requires no user sessions; `close` has no session at all).
+    pub(crate) fn truncate_free_tail(&self) -> Result<()> {
+        self.recycle_segments()?;
+        let mut keep = self.segment_count() as u32;
+        {
+            let mut p = self.provider();
+            while keep > 0 && p.free.contains(&(keep - 1)) {
+                keep -= 1;
+            }
+            p.free.retain(|&s| s < keep);
+            let cut: Vec<u32> = p.pinned.range(keep..).copied().collect();
+            for seg in cut {
+                if self.rw().mlock_pinned.load(Relaxed) {
+                    self.unlock_segment(seg);
+                }
+                self.set_pinned_locked(&mut p, seg, false);
+            }
+        }
+        if (keep as u64) < self.segment_count() {
+            let health = Arc::clone(&self.health);
+            let _held = health.hold_samples();
+            self.rw().segs.truncate(keep)?;
+            let len = self.rw().segs.file_size();
+            self.segs_len.store(len, Release);
+            self.health.segs_len.store(len as u64, Relaxed);
+        }
+        Ok(())
     }
     /// Segments that exist, are free and are promised to nobody, after taking
     /// back what the compactor emptied and no reader holds any more.
@@ -2331,7 +2404,7 @@ impl Allocator {
             // goes on answering, as before.)
             let health = Arc::clone(&self.health);
             let _held = health.hold_samples();
-            self.rw_mut().segs.truncate(keep)?;
+            self.rw().segs.truncate(keep)?;
             let len = self.rw().segs.file_size();
             self.segs_len.store(len, Release);
             self.health.segs_len.store(len as u64, Relaxed);
